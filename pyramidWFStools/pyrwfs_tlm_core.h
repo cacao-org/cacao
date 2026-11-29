@@ -1044,17 +1044,21 @@ static inline void pyrwfs_p_to_delta(const double p[6], double dx[4], double dy[
 }
 
 /* Measure Mode C offset (dx, dy) = 0.25*((c0+c3) - (c1+c2)) via soft-Sobel ZNCC
- * between the two tip-tilt-free, centrosymmetric diagonal-pair sums S03 and S12. */
-static inline int pyrwfs_align_diag_pair_sums(const float  *img_net,
-                                              uint32_t      nx,
-                                              uint32_t      ny,
-                                              double        cx0,
-                                              double        cy0,
-                                              const double  del_x[4],
-                                              const double  del_y[4],
-                                              double        sep_min,
-                                              double       *dx_out,
-                                              double       *dy_out)
+ * between the two tip-tilt-free, centrosymmetric diagonal-pair sums S03 and S12.
+ * When `log_balance != 0` (off-axis / strongly imbalanced pupils), each pupil patch is
+ * independently log1p-equalized before summing so a 20:1 brightness ratio cannot break
+ * centrosymmetry between opposing pupils. */
+static inline int pyrwfs_align_diag_pair_sums_ex(const float  *img_net,
+                                                 uint32_t      nx,
+                                                 uint32_t      ny,
+                                                 double        cx0,
+                                                 double        cy0,
+                                                 const double  del_x[4],
+                                                 const double  del_y[4],
+                                                 double        sep_min,
+                                                 int           log_balance,
+                                                 double       *dx_out,
+                                                 double       *dy_out)
 {
     *dx_out = 0.0;
     *dy_out = 0.0;
@@ -1068,66 +1072,140 @@ static inline int pyrwfs_align_diag_pair_sums(const float  *img_net,
     uint32_t P    = pyrwfs_next_pow2((uint32_t) (2 * W));
     size_t   np2  = (size_t) P * (size_t) P;
 
-    float  *s03 = (float *) calloc(nw2, sizeof(float));
-    float  *s12 = (float *) calloc(nw2, sizeof(float));
-    float  *e03 = (float *) calloc(nw2, sizeof(float));
-    float  *e12 = (float *) calloc(nw2, sizeof(float));
-    double *ar  = (double *) calloc(np2, sizeof(double));
-    double *ai  = (double *) calloc(np2, sizeof(double));
-    double *br  = (double *) calloc(np2, sizeof(double));
-    double *bi  = (double *) calloc(np2, sizeof(double));
-    double *tr  = (double *) malloc((size_t) P * sizeof(double));
-    double *ti  = (double *) malloc((size_t) P * sizeof(double));
+    float  *s03  = (float *) calloc(nw2, sizeof(float));
+    float  *s12  = (float *) calloc(nw2, sizeof(float));
+    float  *e03  = (float *) calloc(nw2, sizeof(float));
+    float  *e12  = (float *) calloc(nw2, sizeof(float));
+    float  *pq   = log_balance ? (float *) calloc(nw2, sizeof(float)) : NULL;
+    double *posv = log_balance ? (double *) malloc(nw2 * sizeof(double)) : NULL;
+    double *ar   = (double *) calloc(np2, sizeof(double));
+    double *ai   = (double *) calloc(np2, sizeof(double));
+    double *br   = (double *) calloc(np2, sizeof(double));
+    double *bi   = (double *) calloc(np2, sizeof(double));
+    double *tr   = (double *) malloc((size_t) P * sizeof(double));
+    double *ti   = (double *) malloc((size_t) P * sizeof(double));
 
-    if (!s03 || !s12 || !e03 || !e12 || !ar || !ai || !br || !bi || !tr || !ti)
+    if (!s03 || !s12 || !e03 || !e12 || !ar || !ai || !br || !bi || !tr || !ti ||
+        (log_balance && (!pq || !posv)))
     {
-        free(s03); free(s12); free(e03); free(e12);
+        free(s03); free(s12); free(e03); free(e12); free(pq); free(posv);
         free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
         return -1;
     }
 
-    for (int j = 0; j < W; j++)
+    if (log_balance)
     {
-        double v = (double) (j - r_c);
-        for (int i = 0; i < W; i++)
+        for (int q = 0; q < PYRWFS_NPUP; q++)
         {
-            double u   = (double) (i - r_c);
-            size_t idx = (size_t) j * (size_t) W + (size_t) i;
-            for (int q = 0; q < PYRWFS_NPUP; q++)
+            memset(pq, 0, nw2 * sizeof(float));
+            size_t npos = 0u;
+            for (int j = 0; j < W; j++)
             {
-                double xq = cx0 + del_x[q] + u;
-                double yq = cy0 + del_y[q] + v;
-                if (xq < 0.0 || xq > (double) (nx - 1u) || yq < 0.0 || yq > (double) (ny - 1u))
+                double v = (double) (j - r_c);
+                for (int i = 0; i < W; i++)
                 {
-                    continue;
-                }
-                int vor_ok = 1;
-                for (int r = 0; r < PYRWFS_NPUP; r++)
-                {
-                    if (r == q)
+                    double u  = (double) (i - r_c);
+                    double xq = cx0 + del_x[q] + u;
+                    double yq = cy0 + del_y[q] + v;
+                    if (xq < 0.0 || xq > (double) (nx - 1u) || yq < 0.0 ||
+                        yq > (double) (ny - 1u))
                     {
                         continue;
                     }
-                    double drx = del_x[r] - del_x[q];
-                    double dry = del_y[r] - del_y[q];
-                    if (u * drx + v * dry > 0.5 * (drx * drx + dry * dry) - 0.5)
+                    int vor_ok = 1;
+                    for (int r = 0; r < PYRWFS_NPUP; r++)
                     {
-                        vor_ok = 0;
-                        break;
+                        if (r == q)
+                        {
+                            continue;
+                        }
+                        double drx = del_x[r] - del_x[q];
+                        double dry = del_y[r] - del_y[q];
+                        if (u * drx + v * dry > 0.5 * (drx * drx + dry * dry) - 0.5)
+                        {
+                            vor_ok = 0;
+                            break;
+                        }
+                    }
+                    if (!vor_ok)
+                    {
+                        continue;
+                    }
+                    float val = pyrwfs_sample_bilinear(img_net, nx, ny, (float) xq, (float) yq);
+                    if (val > 0.0f)
+                    {
+                        pq[(size_t) j * (size_t) W + (size_t) i] = val;
+                        posv[npos++]                             = (double) val;
                     }
                 }
-                if (!vor_ok)
+            }
+            double p50 = (npos > 0u) ? pyrwfs_percentile_double(posv, npos, 0.50) : 1.0;
+            double slg = 0.25 * p50;
+            if (slg < 1e-6)
+            {
+                slg = 1e-6;
+            }
+            double inv_slg = 1.0 / slg;
+            float *dst     = (q == 0 || q == 3) ? s03 : s12;
+            for (size_t idx = 0; idx < nw2; idx++)
+            {
+                if (pq[idx] > 0.0f)
                 {
-                    continue;
+                    dst[idx] += (float) log1p((double) pq[idx] * inv_slg);
                 }
-                float val = pyrwfs_sample_bilinear(img_net, nx, ny, (float) xq, (float) yq);
-                if (q == 0 || q == 3)
+            }
+        }
+        free(pq);
+        free(posv);
+        pq   = NULL;
+        posv = NULL;
+    }
+    else
+    {
+        for (int j = 0; j < W; j++)
+        {
+            double v = (double) (j - r_c);
+            for (int i = 0; i < W; i++)
+            {
+                double u   = (double) (i - r_c);
+                size_t idx = (size_t) j * (size_t) W + (size_t) i;
+                for (int q = 0; q < PYRWFS_NPUP; q++)
                 {
-                    s03[idx] += val;
-                }
-                else
-                {
-                    s12[idx] += val;
+                    double xq = cx0 + del_x[q] + u;
+                    double yq = cy0 + del_y[q] + v;
+                    if (xq < 0.0 || xq > (double) (nx - 1u) || yq < 0.0 ||
+                        yq > (double) (ny - 1u))
+                    {
+                        continue;
+                    }
+                    int vor_ok = 1;
+                    for (int r = 0; r < PYRWFS_NPUP; r++)
+                    {
+                        if (r == q)
+                        {
+                            continue;
+                        }
+                        double drx = del_x[r] - del_x[q];
+                        double dry = del_y[r] - del_y[q];
+                        if (u * drx + v * dry > 0.5 * (drx * drx + dry * dry) - 0.5)
+                        {
+                            vor_ok = 0;
+                            break;
+                        }
+                    }
+                    if (!vor_ok)
+                    {
+                        continue;
+                    }
+                    float val = pyrwfs_sample_bilinear(img_net, nx, ny, (float) xq, (float) yq);
+                    if (q == 0 || q == 3)
+                    {
+                        s03[idx] += val;
+                    }
+                    else
+                    {
+                        s12[idx] += val;
+                    }
                 }
             }
         }
@@ -1356,6 +1434,623 @@ static inline int pyrwfs_align_diag_pair_sums(const float  *img_net,
     free(s03); free(s12); free(e03); free(e12);
     free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
     return ok;
+}
+
+static inline int pyrwfs_align_diag_pair_sums(const float  *img_net,
+                                              uint32_t      nx,
+                                              uint32_t      ny,
+                                              double        cx0,
+                                              double        cy0,
+                                              const double  del_x[4],
+                                              const double  del_y[4],
+                                              double        sep_min,
+                                              double       *dx_out,
+                                              double       *dy_out)
+{
+    return pyrwfs_align_diag_pair_sums_ex(img_net, nx, ny, cx0, cy0, del_x, del_y, sep_min, 0,
+                                          dx_out, dy_out);
+}
+
+/* Measure relative shift (du, dv) of pupil qB with respect to pupil qA directly from
+ * a background-subtracted mean image via log-compressed soft-Sobel ZNCC over Voronoi-clean
+ * patches. Log compression equalizes rim/obscuration/spider contrast across large flux
+ * imbalances (e.g. an open-loop / off-axis PyWFS where 1-2 pupils carry most of the flux). */
+static inline int pyrwfs_align_pupil_pair_zncc(const float *img_net,
+                                               uint32_t     nx,
+                                               uint32_t     ny,
+                                               const int    c0x[4],
+                                               const int    c0y[4],
+                                               int          qA,
+                                               int          qB,
+                                               double       sep_min,
+                                               double      *du_out,
+                                               double      *dv_out)
+{
+    *du_out = 0.0;
+    *dv_out = 0.0;
+    int r_c = (int) ceil(0.49 * sep_min) + 2;
+    if (r_c < 4)
+    {
+        return -1;
+    }
+    int      W   = 2 * r_c + 1;
+    size_t   nw2 = (size_t) W * (size_t) W;
+    uint32_t P   = pyrwfs_next_pow2((uint32_t) (2 * W));
+    size_t   np2 = (size_t) P * (size_t) P;
+
+    float  *pA   = (float *) calloc(nw2, sizeof(float));
+    float  *pB   = (float *) calloc(nw2, sizeof(float));
+    float  *eA   = (float *) calloc(nw2, sizeof(float));
+    float  *eB   = (float *) calloc(nw2, sizeof(float));
+    double *posv = (double *) malloc(nw2 * sizeof(double));
+    double *ar   = (double *) calloc(np2, sizeof(double));
+    double *ai   = (double *) calloc(np2, sizeof(double));
+    double *br   = (double *) calloc(np2, sizeof(double));
+    double *bi   = (double *) calloc(np2, sizeof(double));
+    double *tr   = (double *) malloc((size_t) P * sizeof(double));
+    double *ti   = (double *) malloc((size_t) P * sizeof(double));
+
+    if (!pA || !pB || !eA || !eB || !posv || !ar || !ai || !br || !bi || !tr || !ti)
+    {
+        free(pA); free(pB); free(eA); free(eB); free(posv);
+        free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
+        return -1;
+    }
+
+    int    qs[2]  = { qA, qB };
+    float *pbs[2] = { pA, pB };
+    float *ebs[2] = { eA, eB };
+
+    for (int side = 0; side < 2; side++)
+    {
+        int    q    = qs[side];
+        float *pb   = pbs[side];
+        float *eb   = ebs[side];
+        size_t npos = 0u;
+        for (int j = 0; j < W; j++)
+        {
+            double v = (double) (j - r_c);
+            for (int i = 0; i < W; i++)
+            {
+                double u  = (double) (i - r_c);
+                double xq = (double) c0x[q] + u;
+                double yq = (double) c0y[q] + v;
+                if (xq < 0.0 || xq > (double) (nx - 1u) || yq < 0.0 || yq > (double) (ny - 1u))
+                {
+                    continue;
+                }
+                int vor_ok = 1;
+                for (int r = 0; r < PYRWFS_NPUP; r++)
+                {
+                    if (r == q)
+                    {
+                        continue;
+                    }
+                    double drx = (double) (c0x[r] - c0x[q]);
+                    double dry = (double) (c0y[r] - c0y[q]);
+                    if (u * drx + v * dry > 0.5 * (drx * drx + dry * dry) - 0.5)
+                    {
+                        vor_ok = 0;
+                        break;
+                    }
+                }
+                if (!vor_ok)
+                {
+                    continue;
+                }
+                float val = pyrwfs_sample_bilinear(img_net, nx, ny, (float) xq, (float) yq);
+                if (val > 0.0f)
+                {
+                    pb[(size_t) j * (size_t) W + (size_t) i] = val;
+                    posv[npos++]                             = (double) val;
+                }
+            }
+        }
+        double p50 = (npos > 0u) ? pyrwfs_percentile_double(posv, npos, 0.50) : 1.0;
+        double slg = 0.25 * p50;
+        if (slg < 1e-6)
+        {
+            slg = 1e-6;
+        }
+        double inv_slg = 1.0 / slg;
+        for (size_t idx = 0; idx < nw2; idx++)
+        {
+            pb[idx] = (pb[idx] > 0.0f) ? (float) log1p((double) pb[idx] * inv_slg) : 0.0f;
+        }
+        double gsum = 0.0;
+        size_t gcnt = 0u;
+        for (int j = 1; j < W - 1; j++)
+        {
+            for (int i = 1; i < W - 1; i++)
+            {
+                size_t idx = (size_t) j * (size_t) W + (size_t) i;
+                float  gx  = (pb[idx - (size_t) W + 1u] + 2.0f * pb[idx + 1u] +
+                              pb[idx + (size_t) W + 1u]) -
+                             (pb[idx - (size_t) W - 1u] + 2.0f * pb[idx - 1u] +
+                              pb[idx + (size_t) W - 1u]);
+                float  gy  = (pb[idx + (size_t) W - 1u] + 2.0f * pb[idx + (size_t) W] +
+                              pb[idx + (size_t) W + 1u]) -
+                             (pb[idx - (size_t) W - 1u] + 2.0f * pb[idx - (size_t) W] +
+                              pb[idx - (size_t) W + 1u]);
+                float  g   = hypotf(gx, gy);
+                eb[idx]    = g;
+                if (g > 0.0f)
+                {
+                    gsum += (double) g;
+                    gcnt++;
+                }
+            }
+        }
+        float sc = (gcnt > 0u) ? (float) (gsum / (double) gcnt) : 1.0f;
+        if (sc < 1e-12f)
+        {
+            sc = 1.0f;
+        }
+        for (size_t idx = 0; idx < nw2; idx++)
+        {
+            eb[idx] = eb[idx] / (eb[idx] + sc);
+        }
+    }
+
+    double rlim2 = (0.48 * sep_min) * (0.48 * sep_min);
+    double m0 = 0.0, m1 = 0.0;
+    size_t mc = 0u;
+    for (int j = 0; j < W; j++)
+    {
+        double v = (double) (j - r_c);
+        for (int i = 0; i < W; i++)
+        {
+            double u = (double) (i - r_c);
+            if (u * u + v * v <= rlim2)
+            {
+                size_t idx = (size_t) j * (size_t) W + (size_t) i;
+                m0 += (double) eA[idx];
+                m1 += (double) eB[idx];
+                mc++;
+            }
+        }
+    }
+    if (mc < 16u)
+    {
+        free(pA); free(pB); free(eA); free(eB); free(posv);
+        free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
+        return -1;
+    }
+    m0 /= (double) mc;
+    m1 /= (double) mc;
+
+    double e0_n2 = 0.0, e1_n2 = 0.0;
+    for (int j = 0; j < W; j++)
+    {
+        double v = (double) (j - r_c);
+        for (int i = 0; i < W; i++)
+        {
+            double u = (double) (i - r_c);
+            if (u * u + v * v <= rlim2)
+            {
+                size_t src = (size_t) j * (size_t) W + (size_t) i;
+                size_t dst = (size_t) j * (size_t) P + (size_t) i;
+                double a   = (double) eA[src] - m0;
+                double b   = (double) eB[src] - m1;
+                ar[dst]    = a;
+                br[dst]    = b;
+                e0_n2 += a * a;
+                e1_n2 += b * b;
+            }
+        }
+    }
+    double norm_den = sqrt(e0_n2 * e1_n2);
+    if (norm_den < 1e-12)
+    {
+        free(pA); free(pB); free(eA); free(eB); free(posv);
+        free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
+        return -1;
+    }
+
+    pyrwfs_fft2d(ar, ai, P, P, 0, tr, ti);
+    pyrwfs_fft2d(br, bi, P, P, 0, tr, ti);
+    for (size_t i = 0; i < np2; i++)
+    {
+        double re = ar[i] * br[i] + ai[i] * bi[i];
+        double im = ar[i] * bi[i] - ai[i] * br[i];
+        ar[i]     = re;
+        ai[i]     = im;
+    }
+    pyrwfs_fft2d(ar, ai, P, P, 1, tr, ti);
+
+    int mlim = 8;
+    if (mlim > (int) (P / 2u) - 2)
+    {
+        mlim = (int) (P / 2u) - 2;
+    }
+    int    best_dx = 0;
+    int    best_dy = 0;
+    double best_v  = -1e30;
+    for (int dy = -mlim; dy <= mlim; dy++)
+    {
+        uint32_t ky = (dy >= 0) ? (uint32_t) dy : (P + (uint32_t) dy);
+        for (int dx = -mlim; dx <= mlim; dx++)
+        {
+            uint32_t kx = (dx >= 0) ? (uint32_t) dx : (P + (uint32_t) dx);
+            double   v  = ar[(size_t) ky * P + kx];
+            if (v > best_v)
+            {
+                best_v  = v;
+                best_dx = dx;
+                best_dy = dy;
+            }
+        }
+    }
+
+    double sub_x = 0.0;
+    double sub_y = 0.0;
+    if (best_dx > -mlim && best_dx < mlim)
+    {
+        uint32_t ky  = (best_dy >= 0) ? (uint32_t) best_dy : (P + (uint32_t) best_dy);
+        uint32_t kxm = (best_dx - 1 >= 0) ? (uint32_t) (best_dx - 1) : (P + (uint32_t) (best_dx - 1));
+        uint32_t kx0 = (best_dx >= 0) ? (uint32_t) best_dx : (P + (uint32_t) best_dx);
+        uint32_t kxp = (best_dx + 1 >= 0) ? (uint32_t) (best_dx + 1) : (P + (uint32_t) (best_dx + 1));
+        double   cm  = ar[(size_t) ky * P + kxm];
+        double   c0  = ar[(size_t) ky * P + kx0];
+        double   cp  = ar[(size_t) ky * P + kxp];
+        double   den = cm - 2.0 * c0 + cp;
+        if (den < -1e-12)
+        {
+            sub_x = 0.5 * (cm - cp) / den;
+            if (sub_x > 0.5) sub_x = 0.5;
+            else if (sub_x < -0.5) sub_x = -0.5;
+        }
+    }
+    if (best_dy > -mlim && best_dy < mlim)
+    {
+        uint32_t kx  = (best_dx >= 0) ? (uint32_t) best_dx : (P + (uint32_t) best_dx);
+        uint32_t kym = (best_dy - 1 >= 0) ? (uint32_t) (best_dy - 1) : (P + (uint32_t) (best_dy - 1));
+        uint32_t ky0 = (best_dy >= 0) ? (uint32_t) best_dy : (P + (uint32_t) best_dy);
+        uint32_t kyp = (best_dy + 1 >= 0) ? (uint32_t) (best_dy + 1) : (P + (uint32_t) (best_dy + 1));
+        double   cm  = ar[(size_t) kym * P + kx];
+        double   c0  = ar[(size_t) ky0 * P + kx];
+        double   cp  = ar[(size_t) kyp * P + kx];
+        double   den = cm - 2.0 * c0 + cp;
+        if (den < -1e-12)
+        {
+            sub_y = 0.5 * (cm - cp) / den;
+            if (sub_y > 0.5) sub_y = 0.5;
+            else if (sub_y < -0.5) sub_y = -0.5;
+        }
+    }
+
+    double zncc = best_v / norm_den;
+    int    ok   = (zncc > 0.20) ? 0 : -1;
+    if (ok == 0)
+    {
+        double du_e = (double) best_dx + sub_x;
+        double dv_e = (double) best_dy + sub_y;
+        if (du_e > 6.0) du_e = 6.0;
+        else if (du_e < -6.0) du_e = -6.0;
+        if (dv_e > 6.0) dv_e = 6.0;
+        else if (dv_e < -6.0) dv_e = -6.0;
+        *du_out = du_e;
+        *dv_out = dv_e;
+    }
+
+    free(pA); free(pB); free(eA); free(eB); free(posv);
+    free(ar); free(ai); free(br); free(bi); free(tr); free(ti);
+    return ok;
+}
+
+/* Normalized 2D spatial autocorrelation of log-compressed soft-Sobel edges on (nxb, nyb)
+ * padded to (px, py). Produces strong positive peaks at all 4 inter-pupil lattice lags
+ * (dH, dV, dH+dV, dH-dV) even under extreme off-axis illumination imbalance while staying
+ * near zero/negative at intra-pupil lags. */
+static inline int pyrwfs_edge_autocorr(const float *mean_net,
+                                       uint32_t     nx,
+                                       uint32_t     ny,
+                                       int          bin2,
+                                       uint32_t     px,
+                                       uint32_t     py,
+                                       double      *r_edge_out)
+{
+    uint32_t nxb  = bin2 ? (nx / 2u) : nx;
+    uint32_t nyb  = bin2 ? (ny / 2u) : ny;
+    size_t   nb   = (size_t) nxb * (size_t) nyb;
+    size_t   np   = (size_t) px * (size_t) py;
+    size_t   nt   = (size_t) ((px > py) ? px : py);
+
+    float  *src  = (float *) calloc(nb, sizeof(float));
+    float  *edg  = (float *) calloc(nb, sizeof(float));
+    double *posv = (double *) malloc(nb * sizeof(double));
+    double *im   = (double *) calloc(np, sizeof(double));
+    double *tr   = (double *) malloc(nt * sizeof(double));
+    double *ti   = (double *) malloc(nt * sizeof(double));
+    if (!src || !edg || !posv || !im || !tr || !ti)
+    {
+        free(src); free(edg); free(posv); free(im); free(tr); free(ti);
+        return -1;
+    }
+
+    size_t npos = 0u;
+    for (uint32_t y = 0u; y < nyb; y++)
+    {
+        for (uint32_t x = 0u; x < nxb; x++)
+        {
+            float v;
+            if (bin2)
+            {
+                const float *r0 = mean_net + (size_t) (2u * y) * nx;
+                const float *r1 = mean_net + (size_t) (2u * y + 1u) * nx;
+                v               = 0.25f * (r0[2u * x] + r0[2u * x + 1u] +
+                                           r1[2u * x] + r1[2u * x + 1u]);
+            }
+            else
+            {
+                v = mean_net[(size_t) y * nx + x];
+            }
+            if (v > 0.0f)
+            {
+                src[(size_t) y * nxb + x] = v;
+                posv[npos++]              = (double) v;
+            }
+        }
+    }
+    if (npos < 16u)
+    {
+        free(src); free(edg); free(posv); free(im); free(tr); free(ti);
+        return -1;
+    }
+
+    double p50 = pyrwfs_percentile_double(posv, npos, 0.50);
+    double slg = 0.25 * p50;
+    if (slg < 1e-6)
+    {
+        slg = 1e-6;
+    }
+    double inv_slg = 1.0 / slg;
+    for (size_t i = 0; i < nb; i++)
+    {
+        src[i] = (src[i] > 0.0f) ? (float) log1p((double) src[i] * inv_slg) : 0.0f;
+    }
+    free(posv);
+
+    double gsum = 0.0;
+    size_t gcnt = 0u;
+    for (uint32_t y = 1u; y + 1u < nyb; y++)
+    {
+        const float *rm = src + (size_t) (y - 1u) * nxb;
+        const float *r0 = src + (size_t) y * nxb;
+        const float *rp = src + (size_t) (y + 1u) * nxb;
+        float       *eo = edg + (size_t) y * nxb;
+        for (uint32_t x = 1u; x + 1u < nxb; x++)
+        {
+            float gx = (rm[x + 1u] + 2.0f * r0[x + 1u] + rp[x + 1u]) -
+                       (rm[x - 1u] + 2.0f * r0[x - 1u] + rp[x - 1u]);
+            float gy = (rp[x - 1u] + 2.0f * rp[x] + rp[x + 1u]) -
+                       (rm[x - 1u] + 2.0f * rm[x] + rm[x + 1u]);
+            float g  = hypotf(gx, gy);
+            eo[x]    = g;
+            if (g > 0.0f)
+            {
+                gsum += (double) g;
+                gcnt++;
+            }
+        }
+    }
+    float sc = (gcnt > 0u) ? (float) (gsum / (double) gcnt) : 1.0f;
+    if (sc < 1e-12f)
+    {
+        sc = 1.0f;
+    }
+    double emean = 0.0;
+    for (size_t i = 0; i < nb; i++)
+    {
+        edg[i] = edg[i] / (edg[i] + sc);
+        emean += (double) edg[i];
+    }
+    emean /= (double) nb;
+
+    memset(r_edge_out, 0, np * sizeof(double));
+    for (uint32_t y = 0u; y < nyb; y++)
+    {
+        const float *er = edg + (size_t) y * nxb;
+        double      *dr = r_edge_out + (size_t) y * px;
+        for (uint32_t x = 0u; x < nxb; x++)
+        {
+            dr[x] = (double) er[x] - emean;
+        }
+    }
+    pyrwfs_fft2d(r_edge_out, im, px, py, 0, tr, ti);
+    for (size_t i = 0; i < np; i++)
+    {
+        r_edge_out[i] = r_edge_out[i] * r_edge_out[i] + im[i] * im[i];
+        im[i]         = 0.0;
+    }
+    pyrwfs_fft2d(r_edge_out, im, px, py, 1, tr, ti);
+
+    double r0 = r_edge_out[0];
+    if (r0 > 1e-12)
+    {
+        double inv_r0 = 1.0 / r0;
+        for (size_t i = 0; i < np; i++)
+        {
+            r_edge_out[i] *= inv_r0;
+        }
+    }
+
+    free(src); free(edg); free(im); free(tr); free(ti);
+    return (r0 > 1e-12) ? 0 : -1;
+}
+
+static inline int pyrwfs_lattice_valid_hv(int hx, int hy, int vx, int vy,
+                                          uint32_t nxb, uint32_t nyb)
+{
+    double rh = hypot((double) hx, (double) hy);
+    double rv = hypot((double) vx, (double) vy);
+    if (rh < 0.22 * (double) nxb || rv < 0.22 * (double) nyb ||
+        rh > 0.80 * (double) nxb || rv > 0.80 * (double) nyb)
+    {
+        return 0;
+    }
+    double rmin = (rh < rv) ? rh : rv;
+    double rmax = (rh > rv) ? rh : rv;
+    if (rmin < 0.55 * rmax)
+    {
+        return 0;
+    }
+    double cos_t = fabs((double) hx * (double) vx + (double) hy * (double) vy) / (rh * rv);
+    if (cos_t > 0.35)
+    {
+        return 0;
+    }
+    int d03x = hx + vx;
+    int d03y = hy + vy;
+    int d12x = hx - vx;
+    int d12y = hy - vy;
+    if (d03x <= 0 || (double) d03x > 0.90 * (double) nxb ||
+        d03y <= 0 || (double) d03y > 0.90 * (double) nyb ||
+        d12x <= 0 || (double) d12x > 0.90 * (double) nxb ||
+        d12y >= 0 || (double) (-d12y) > 0.90 * (double) nyb)
+    {
+        return 0;
+    }
+    return 1;
+}
+
+static inline double pyrwfs_edge_locmax2(const double *r_edge,
+                                         uint32_t      px,
+                                         uint32_t      py,
+                                         int           cx,
+                                         int           cy)
+{
+    double best = -1e9;
+    for (int oy = -2; oy <= 2; oy++)
+    {
+        int      yy = cy + oy;
+        uint32_t ky = (yy >= 0) ? ((uint32_t) yy % py) : (py - ((uint32_t) (-yy) % py)) % py;
+        for (int ox = -2; ox <= 2; ox++)
+        {
+            int      xx = cx + ox;
+            uint32_t kx = (xx >= 0) ? ((uint32_t) xx % px) : (px - ((uint32_t) (-xx) % px)) % px;
+            double   v  = r_edge[(size_t) ky * px + kx];
+            if (v > best)
+            {
+                best = v;
+            }
+        }
+    }
+    return (best > 0.0) ? best : 0.0;
+}
+
+static inline double pyrwfs_lattice_score(const double *re_a,
+                                          const double *r_edge,
+                                          uint32_t      px,
+                                          uint32_t      py,
+                                          double        a_rms,
+                                          double        e_peak,
+                                          int           hx,
+                                          int           hy,
+                                          int           vx,
+                                          int           vy)
+{
+    uint32_t khx  = (hx >= 0) ? (uint32_t) hx : (px + (uint32_t) hx);
+    uint32_t khy  = (hy >= 0) ? (uint32_t) hy : (py + (uint32_t) hy);
+    uint32_t kvx  = (vx >= 0) ? (uint32_t) vx : (px + (uint32_t) vx);
+    uint32_t kvy  = (vy >= 0) ? (uint32_t) vy : (py + (uint32_t) vy);
+    int      d03x = hx + vx;
+    int      d03y = hy + vy;
+    int      d12x = hx - vx;
+    int      d12y = hy - vy;
+    uint32_t k03x = (d03x >= 0) ? (uint32_t) d03x : (px + (uint32_t) d03x);
+    uint32_t k03y = (d03y >= 0) ? (uint32_t) d03y : (py + (uint32_t) d03y);
+    uint32_t k12x = (d12x >= 0) ? (uint32_t) d12x : (px + (uint32_t) d12x);
+    uint32_t k12y = (d12y >= 0) ? (uint32_t) d12y : (py + (uint32_t) d12y);
+
+    double vH  = re_a[(size_t) khy * px + khx];
+    double vV  = re_a[(size_t) kvy * px + kvx];
+    double v03 = re_a[(size_t) k03y * px + k03x];
+    double v12 = re_a[(size_t) k12y * px + k12x];
+    double s_t = ((vH < 0.0 ? vH : 0.0) + (vV < 0.0 ? vV : 0.0) +
+                  (v03 < 0.0 ? v03 : 0.0) + (v12 < 0.0 ? v12 : 0.0)) /
+                 (a_rms + 1e-12);
+
+    if (r_edge != NULL && e_peak >= 0.06)
+    {
+        double rH   = pyrwfs_edge_locmax2(r_edge, px, py, hx, hy);
+        double rV   = pyrwfs_edge_locmax2(r_edge, px, py, vx, vy);
+        double r03  = pyrwfs_edge_locmax2(r_edge, px, py, d03x, d03y);
+        double r12  = pyrwfs_edge_locmax2(r_edge, px, py, d12x, d12y);
+        double rlat = rH + rV + r03 + r12;
+        double gate = (rH > 0.04 && rV > 0.04) ? 1.0 : 0.15;
+        return s_t * (0.05 + rlat) * gate - 25.0 * rlat * gate;
+    }
+    return s_t;
+}
+
+static inline double pyrwfs_lattice_polish(const double *re_a,
+                                           const double *r_edge,
+                                           uint32_t      px,
+                                           uint32_t      py,
+                                           uint32_t      nxb,
+                                           uint32_t      nyb,
+                                           double        a_rms,
+                                           double        e_peak,
+                                           int          *hx_io,
+                                           int          *hy_io,
+                                           int          *vx_io,
+                                           int          *vy_io)
+{
+    int hx = *hx_io, hy = *hy_io, vx = *vx_io, vy = *vy_io;
+    if (!pyrwfs_lattice_valid_hv(hx, hy, vx, vy, nxb, nyb))
+    {
+        return 1e30;
+    }
+    double best_s = pyrwfs_lattice_score(re_a, r_edge, px, py, a_rms, e_peak, hx, hy, vx, vy);
+    for (int pass = 0; pass < 2; pass++)
+    {
+        int bhx = hx, bhy = hy;
+        for (int oy = -2; oy <= 2; oy++)
+        {
+            for (int ox = -2; ox <= 2; ox++)
+            {
+                if (pyrwfs_lattice_valid_hv(hx + ox, hy + oy, vx, vy, nxb, nyb))
+                {
+                    double sc = pyrwfs_lattice_score(re_a, r_edge, px, py, a_rms, e_peak,
+                                                     hx + ox, hy + oy, vx, vy);
+                    if (sc < best_s)
+                    {
+                        best_s = sc;
+                        bhx    = hx + ox;
+                        bhy    = hy + oy;
+                    }
+                }
+            }
+        }
+        hx = bhx;
+        hy = bhy;
+        int bvx = vx, bvy = vy;
+        for (int oy = -2; oy <= 2; oy++)
+        {
+            for (int ox = -2; ox <= 2; ox++)
+            {
+                if (pyrwfs_lattice_valid_hv(hx, hy, vx + ox, vy + oy, nxb, nyb))
+                {
+                    double sc = pyrwfs_lattice_score(re_a, r_edge, px, py, a_rms, e_peak,
+                                                     hx, hy, vx + ox, vy + oy);
+                    if (sc < best_s)
+                    {
+                        best_s = sc;
+                        bvx    = vx + ox;
+                        bvy    = vy + oy;
+                    }
+                }
+            }
+        }
+        vx = bvx;
+        vy = bvy;
+    }
+    *hx_io = hx;
+    *hy_io = hy;
+    *vx_io = vx;
+    *vy_io = vy;
+    return best_s;
 }
 
 /* Fit global center (cx, cy) and outer/inner radii (rout, rin) on the Voronoi-clean
@@ -2419,11 +3114,33 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
     free(tr_a);
     free(ti_a);
 
-    /* Find top-16 strict 2D local negative minima in Q1 (d03) and Q4 (d12) */
+    /* Step 1b: Log-compressed soft-Sobel spatial edge autocorrelation R_edge(dx, dy) of mean_net.
+     * Complements temporal autocovariance A(dx, dy) across all operating regimes: when the beam
+     * sits off-axis (open Stage-2 loop / no TTM), one diagonal of A(dx, dy) can turn positive
+     * while cardinal lags and R_edge remain strongly locked at the true 4-pupil lattice. */
+    double *r_edge = (double *) malloc(np_a * sizeof(double));
+    int     has_re = 0;
+    if (r_edge != NULL)
+    {
+        if (pyrwfs_edge_autocorr(mean_net, nx, ny, bin2, px, py, r_edge) == 0)
+        {
+            has_re = 1;
+        }
+        else
+        {
+            free(r_edge);
+            r_edge = NULL;
+        }
+    }
+
+    /* Collect top local negative minima of A in Q1 (d03), Q4 (d12), H (dH), V (dV),
+     * plus top local positive maxima of R_edge in H and V. */
     int dx_lo = (int) ceil(0.20 * (double) nxb);
     int dx_hi = (int) floor(0.85 * (double) nxb);
     int dy_lo = (int) ceil(0.20 * (double) nyb);
     int dy_hi = (int) floor(0.85 * (double) nyb);
+    int hx_hi = (int) floor(0.75 * (double) nxb);
+    int hy_hi = (int) floor(0.75 * (double) nyb);
     if (dx_hi > (int) (px / 2u) - 2)
     {
         dx_hi = (int) (px / 2u) - 2;
@@ -2432,11 +3149,25 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
     {
         dy_hi = (int) (py / 2u) - 2;
     }
+    if (hx_hi > (int) (px / 2u) - 2)
+    {
+        hx_hi = (int) (px / 2u) - 2;
+    }
+    if (hy_hi > (int) (py / 2u) - 2)
+    {
+        hy_hi = (int) (py / 2u) - 2;
+    }
 
     int    c03_x[16], c03_y[16], c12_x[16], c12_y[16];
     double c03_v[16], c12_v[16];
     int    n03 = 0, n12 = 0;
-    double a_s2 = 0.0;
+    int    cH_x[12], cH_y[12], cV_x[12], cV_y[12];
+    double cH_v[12], cV_v[12];
+    int    nH = 0, nV = 0;
+    int    eH_x[10], eH_y[10], eV_x[10], eV_y[10];
+    double eH_v[10], eV_v[10];
+    int    neH = 0, neV = 0;
+    double a_s2  = 0.0;
     size_t a_cnt = 0u;
 
     for (int quad = 0; quad < 2; quad++)
@@ -2469,8 +3200,7 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
                     int    *cy_arr = (quad == 0) ? c03_y : c12_y;
                     double *cv_arr = (quad == 0) ? c03_v : c12_v;
                     int    *nc     = (quad == 0) ? &n03 : &n12;
-                    /* Insert sorted ascending (most negative first) */
-                    int pos = *nc;
+                    int     pos    = *nc;
                     if (pos < 16)
                     {
                         (*nc)++;
@@ -2498,99 +3228,430 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
         }
     }
 
-    /* Select geometrically consistent diagonal pair (d03, d12):
-     * Pass 0 enforces tight symmetry (4% length, 6% axis) among strong peaks so periodic
-     * DM ripple/waffle sidelobes cannot override the true pupil separation; passes 1-2
-     * relax progressively for strongly anamorphic or sheared optical layouts. */
-    int    b_i = -1, b_j = -1;
-    double best_sc = 1e30;
-    for (int pass = 0; pass < 3 && b_i < 0; pass++)
+    /* Cardinal H sector (dx in [dx_lo..hx_hi], |dy| <= 0.45*dx) */
+    for (int dx = dx_lo; dx <= hx_hi; dx++)
     {
-        double r_tol    = (pass == 0) ? 0.04 : ((pass == 1) ? 0.16 : 0.30);
-        double axis_tol = (pass == 0) ? 0.06 : 0.35;
-        double str_min  = (pass == 0) ? 0.45 : 0.0;
-        for (int i = 0; i < n03; i++)
+        int limy = (int) floor(0.45 * (double) dx);
+        if (limy > (int) (py / 2u) - 2)
         {
-            if (str_min > 0.0 && (-c03_v[i]) < str_min * (-c03_v[0]))
+            limy = (int) (py / 2u) - 2;
+        }
+        uint32_t kx0 = (uint32_t) dx;
+        uint32_t kxm = (uint32_t) (dx - 1);
+        uint32_t kxp = (uint32_t) (dx + 1);
+        for (int dy = -limy; dy <= limy; dy++)
+        {
+            uint32_t ky0 = (dy >= 0) ? (uint32_t) dy : (py + (uint32_t) dy);
+            uint32_t kym = (dy - 1 >= 0) ? (uint32_t) (dy - 1) : (py + (uint32_t) (dy - 1));
+            uint32_t kyp = (dy + 1 >= 0) ? (uint32_t) (dy + 1) : (py + (uint32_t) (dy + 1));
+            double   va  = re_a[(size_t) ky0 * px + kx0];
+            if (va < 0.0 && va < re_a[(size_t) kym * px + kx0] &&
+                va < re_a[(size_t) kyp * px + kx0] && va < re_a[(size_t) ky0 * px + kxm] &&
+                va < re_a[(size_t) ky0 * px + kxp] && va <= re_a[(size_t) kym * px + kxm] &&
+                va <= re_a[(size_t) kym * px + kxp] && va <= re_a[(size_t) kyp * px + kxm] &&
+                va <= re_a[(size_t) kyp * px + kxp])
             {
-                continue;
+                int pos = nH;
+                if (pos < 12)
+                {
+                    nH++;
+                }
+                else if (va >= cH_v[11])
+                {
+                    pos = -1;
+                }
+                else
+                {
+                    pos = 11;
+                }
+                if (pos >= 0)
+                {
+                    while (pos > 0 && va < cH_v[pos - 1])
+                    {
+                        cH_x[pos] = cH_x[pos - 1];
+                        cH_y[pos] = cH_y[pos - 1];
+                        cH_v[pos] = cH_v[pos - 1];
+                        pos--;
+                    }
+                    cH_x[pos] = dx;
+                    cH_y[pos] = dy;
+                    cH_v[pos] = va;
+                }
             }
-            double r1 = hypot((double) c03_x[i], (double) c03_y[i]);
-            for (int j = 0; j < n12; j++)
+            if (has_re)
             {
-                if (str_min > 0.0 && (-c12_v[j]) < str_min * (-c12_v[0]))
+                double ve = r_edge[(size_t) ky0 * px + kx0];
+                if (ve > 0.0 && ve > r_edge[(size_t) kym * px + kx0] &&
+                    ve > r_edge[(size_t) kyp * px + kx0] && ve > r_edge[(size_t) ky0 * px + kxm] &&
+                    ve > r_edge[(size_t) ky0 * px + kxp] && ve >= r_edge[(size_t) kym * px + kxm] &&
+                    ve >= r_edge[(size_t) kym * px + kxp] && ve >= r_edge[(size_t) kyp * px + kxm] &&
+                    ve >= r_edge[(size_t) kyp * px + kxp])
                 {
-                    continue;
-                }
-                double r2   = hypot((double) c12_x[j], (double) c12_y[j]);
-                double rmax = (r1 > r2) ? r1 : r2;
-                if (fabs(r1 - r2) > r_tol * rmax)
-                {
-                    continue;
-                }
-                if (fabs((double) (c03_x[i] - c12_x[j])) >
-                    axis_tol * (double) (c03_x[i] + c12_x[j]))
-                {
-                    continue;
-                }
-                if (fabs((double) (c03_y[i] + c12_y[j])) >
-                    axis_tol * (double) (c03_y[i] - c12_y[j]))
-                {
-                    continue;
-                }
-                double sc = c03_v[i] + c12_v[j];
-                if (sc < best_sc)
-                {
-                    best_sc = sc;
-                    b_i     = i;
-                    b_j     = j;
+                    int pos = neH;
+                    if (pos < 10)
+                    {
+                        neH++;
+                    }
+                    else if (ve <= eH_v[9])
+                    {
+                        pos = -1;
+                    }
+                    else
+                    {
+                        pos = 9;
+                    }
+                    if (pos >= 0)
+                    {
+                        while (pos > 0 && ve > eH_v[pos - 1])
+                        {
+                            eH_x[pos] = eH_x[pos - 1];
+                            eH_y[pos] = eH_y[pos - 1];
+                            eH_v[pos] = eH_v[pos - 1];
+                            pos--;
+                        }
+                        eH_x[pos] = dx;
+                        eH_y[pos] = dy;
+                        eH_v[pos] = ve;
+                    }
                 }
             }
         }
     }
 
-    double a_rms = (a_cnt > 0u) ? sqrt(a_s2 / (double) a_cnt) : 0.0;
-    if (b_i < 0 || b_j < 0 || (-c03_v[b_i]) < 2.2 * a_rms || (-c12_v[b_j]) < 2.2 * a_rms)
+    /* Cardinal V sector (dy in [dy_lo..hy_hi], |dx| <= 0.45*dy) */
+    for (int dy = dy_lo; dy <= hy_hi; dy++)
     {
-        /* No significant cross-pupil anti-correlation (e.g. pure noise): fallback */
+        int limx = (int) floor(0.45 * (double) dy);
+        if (limx > (int) (px / 2u) - 2)
+        {
+            limx = (int) (px / 2u) - 2;
+        }
+        uint32_t ky0 = (uint32_t) dy;
+        uint32_t kym = (uint32_t) (dy - 1);
+        uint32_t kyp = (uint32_t) (dy + 1);
+        for (int dx = -limx; dx <= limx; dx++)
+        {
+            uint32_t kx0 = (dx >= 0) ? (uint32_t) dx : (px + (uint32_t) dx);
+            uint32_t kxm = (dx - 1 >= 0) ? (uint32_t) (dx - 1) : (px + (uint32_t) (dx - 1));
+            uint32_t kxp = (dx + 1 >= 0) ? (uint32_t) (dx + 1) : (px + (uint32_t) (dx + 1));
+            double   va  = re_a[(size_t) ky0 * px + kx0];
+            if (va < 0.0 && va < re_a[(size_t) kym * px + kx0] &&
+                va < re_a[(size_t) kyp * px + kx0] && va < re_a[(size_t) ky0 * px + kxm] &&
+                va < re_a[(size_t) ky0 * px + kxp] && va <= re_a[(size_t) kym * px + kxm] &&
+                va <= re_a[(size_t) kym * px + kxp] && va <= re_a[(size_t) kyp * px + kxm] &&
+                va <= re_a[(size_t) kyp * px + kxp])
+            {
+                int pos = nV;
+                if (pos < 12)
+                {
+                    nV++;
+                }
+                else if (va >= cV_v[11])
+                {
+                    pos = -1;
+                }
+                else
+                {
+                    pos = 11;
+                }
+                if (pos >= 0)
+                {
+                    while (pos > 0 && va < cV_v[pos - 1])
+                    {
+                        cV_x[pos] = cV_x[pos - 1];
+                        cV_y[pos] = cV_y[pos - 1];
+                        cV_v[pos] = cV_v[pos - 1];
+                        pos--;
+                    }
+                    cV_x[pos] = dx;
+                    cV_y[pos] = dy;
+                    cV_v[pos] = va;
+                }
+            }
+            if (has_re)
+            {
+                double ve = r_edge[(size_t) ky0 * px + kx0];
+                if (ve > 0.0 && ve > r_edge[(size_t) kym * px + kx0] &&
+                    ve > r_edge[(size_t) kyp * px + kx0] && ve > r_edge[(size_t) ky0 * px + kxm] &&
+                    ve > r_edge[(size_t) ky0 * px + kxp] && ve >= r_edge[(size_t) kym * px + kxm] &&
+                    ve >= r_edge[(size_t) kym * px + kxp] && ve >= r_edge[(size_t) kyp * px + kxm] &&
+                    ve >= r_edge[(size_t) kyp * px + kxp])
+                {
+                    int pos = neV;
+                    if (pos < 10)
+                    {
+                        neV++;
+                    }
+                    else if (ve <= eV_v[9])
+                    {
+                        pos = -1;
+                    }
+                    else
+                    {
+                        pos = 9;
+                    }
+                    if (pos >= 0)
+                    {
+                        while (pos > 0 && ve > eV_v[pos - 1])
+                        {
+                            eV_x[pos] = eV_x[pos - 1];
+                            eV_y[pos] = eV_y[pos - 1];
+                            eV_v[pos] = eV_v[pos - 1];
+                            pos--;
+                        }
+                        eV_x[pos] = dx;
+                        eV_y[pos] = dy;
+                        eV_v[pos] = ve;
+                    }
+                }
+            }
+        }
+    }
+
+    double a_rms  = (a_cnt > 0u) ? sqrt(a_s2 / (double) a_cnt) : 0.0;
+    double e_peak = 0.0;
+    if (neH > 0 && eH_v[0] > e_peak)
+    {
+        e_peak = eH_v[0];
+    }
+    if (neV > 0 && eV_v[0] > e_peak)
+    {
+        e_peak = eV_v[0];
+    }
+
+    /* Evaluate candidate 4-pupil basis lattices (dH, dV) from temporal diagonals,
+     * temporal cardinals, spatial edge cardinals, and mixed diagonal+cardinal pairs. */
+    int    best_hx = 0, best_hy = 0, best_vx = 0, best_vy = 0;
+    int    found_lat = 0;
+    double best_sc   = 1e30;
+
+    /* Gen A: temporal diagonal pairs (d03, d12) */
+    for (int i = 0; i < n03; i++)
+    {
+        for (int j = 0; j < n12; j++)
+        {
+            int    hx = (int) lround(0.5 * (double) (c03_x[i] + c12_x[j]));
+            int    hy = (int) lround(0.5 * (double) (c03_y[i] + c12_y[j]));
+            int    vx = (int) lround(0.5 * (double) (c03_x[i] - c12_x[j]));
+            int    vy = (int) lround(0.5 * (double) (c03_y[i] - c12_y[j]));
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc   = sc;
+                best_hx   = hx;
+                best_hy   = hy;
+                best_vx   = vx;
+                best_vy   = vy;
+                found_lat = 1;
+            }
+        }
+    }
+    /* Gen B: temporal cardinal pairs (dH, dV) */
+    for (int i = 0; i < nH; i++)
+    {
+        for (int j = 0; j < nV; j++)
+        {
+            int    hx = cH_x[i], hy = cH_y[i], vx = cV_x[j], vy = cV_y[j];
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc   = sc;
+                best_hx   = hx;
+                best_hy   = hy;
+                best_vx   = vx;
+                best_vy   = vy;
+                found_lat = 1;
+            }
+        }
+    }
+    /* Gen C: spatial edge cardinal pairs (eH, eV) */
+    int neH_use = (neH < 8) ? neH : 8;
+    int neV_use = (neV < 8) ? neV : 8;
+    for (int i = 0; i < neH_use; i++)
+    {
+        for (int j = 0; j < neV_use; j++)
+        {
+            int    hx = eH_x[i], hy = eH_y[i], vx = eV_x[j], vy = eV_y[j];
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc   = sc;
+                best_hx   = hx;
+                best_hy   = hy;
+                best_vx   = vx;
+                best_vy   = vy;
+                found_lat = 1;
+            }
+        }
+    }
+    /* Gen D: mixed temporal diagonal + cardinal pairs */
+    int n03_m = (n03 < 6) ? n03 : 6;
+    int n12_m = (n12 < 6) ? n12 : 6;
+    int nH_m  = (nH < 6) ? nH : 6;
+    int nV_m  = (nV < 6) ? nV : 6;
+    for (int i = 0; i < n03_m; i++)
+    {
+        for (int j = 0; j < nH_m; j++)
+        {
+            int    hx = cH_x[j], hy = cH_y[j];
+            int    vx = c03_x[i] - hx, vy = c03_y[i] - hy;
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc = sc; best_hx = hx; best_hy = hy; best_vx = vx; best_vy = vy;
+                found_lat = 1;
+            }
+        }
+        for (int j = 0; j < nV_m; j++)
+        {
+            int    vx = cV_x[j], vy = cV_y[j];
+            int    hx = c03_x[i] - vx, hy = c03_y[i] - vy;
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc = sc; best_hx = hx; best_hy = hy; best_vx = vx; best_vy = vy;
+                found_lat = 1;
+            }
+        }
+    }
+    for (int i = 0; i < n12_m; i++)
+    {
+        for (int j = 0; j < nH_m; j++)
+        {
+            int    hx = cH_x[j], hy = cH_y[j];
+            int    vx = hx - c12_x[i], vy = hy - c12_y[i];
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc = sc; best_hx = hx; best_hy = hy; best_vx = vx; best_vy = vy;
+                found_lat = 1;
+            }
+        }
+        for (int j = 0; j < nV_m; j++)
+        {
+            int    vx = cV_x[j], vy = cV_y[j];
+            int    hx = c12_x[i] + vx, hy = c12_y[i] + vy;
+            double sc = pyrwfs_lattice_polish(re_a, r_edge, px, py, nxb, nyb, a_rms, e_peak,
+                                              &hx, &hy, &vx, &vy);
+            if (sc < best_sc)
+            {
+                best_sc = sc; best_hx = hx; best_hy = hy; best_vx = vx; best_vy = vy;
+                found_lat = 1;
+            }
+        }
+    }
+
+    /* Check significance of best lattice (either genuine cross-pupil anti-correlation or strong
+     * 4-pupil geometric edge lattice) so pure noise falls back cleanly. */
+    double min_lat_a = 0.0;
+    if (found_lat)
+    {
+        int ls_x[4] = { best_hx, best_vx, best_hx + best_vx, best_hx - best_vx };
+        int ls_y[4] = { best_hy, best_vy, best_hy + best_vy, best_hy - best_vy };
+        for (int k = 0; k < 4; k++)
+        {
+            uint32_t kx = (ls_x[k] >= 0) ? (uint32_t) ls_x[k] : (px + (uint32_t) ls_x[k]);
+            uint32_t ky = (ls_y[k] >= 0) ? (uint32_t) ls_y[k] : (py + (uint32_t) ls_y[k]);
+            double   v  = re_a[(size_t) ky * px + kx];
+            if (v < min_lat_a)
+            {
+                min_lat_a = v;
+            }
+        }
+    }
+    free(r_edge);
+
+    if (!found_lat || ((-min_lat_a) < 2.2 * a_rms && e_peak < 0.08))
+    {
+        /* No significant cross-pupil anti-correlation or edge lattice (e.g. pure noise): fallback */
         free(re_a);
         int rc_fb = pyrwfs_detect_pupils((ref_im != NULL) ? ref_im : mean_im, nx, ny, 0.25f, out);
         free(mean_im); free(mean_net); free(dX); free(keep_t);
         return rc_fb;
     }
 
-    /* Parabolic sub-pixel refinement of global diagonal peaks */
-    double d_diag[2][2];
-    int    pk_x[2] = { c03_x[b_i], c12_x[b_j] };
-    int    pk_y[2] = { c03_y[b_i], c12_y[b_j] };
+    /* Independently refine each diagonal vector (d03, d12) on re_a within +-2 px of the
+     * lattice prediction when a strong local negative minimum exists (preserves non-rigid
+     * wedge shifts and sub-pixel precision while keeping the lattice vector if a diagonal
+     * turned positive off-axis). */
+    double d_diag[2][2] = {
+        { (double) (best_hx + best_vx) * scale_b, (double) (best_hy + best_vy) * scale_b },
+        { (double) (best_hx - best_vx) * scale_b, (double) (best_hy - best_vy) * scale_b }
+    };
+    int lat_dx[2] = { best_hx + best_vx, best_hx - best_vx };
+    int lat_dy[2] = { best_hy + best_vy, best_hy - best_vy };
     for (int k = 0; k < 2; k++)
     {
-        int      ix  = pk_x[k];
-        int      iy  = pk_y[k];
-        uint32_t ky0 = (iy >= 0) ? (uint32_t) iy : (py + (uint32_t) iy);
-        uint32_t kym = (iy - 1 >= 0) ? (uint32_t) (iy - 1) : (py + (uint32_t) (iy - 1));
-        uint32_t kyp = (iy + 1 >= 0) ? (uint32_t) (iy + 1) : (py + (uint32_t) (iy + 1));
-        uint32_t kx0 = (uint32_t) ix;
-        uint32_t kxm = (uint32_t) (ix - 1);
-        uint32_t kxp = (uint32_t) (ix + 1);
-        double   c0  = re_a[(size_t) ky0 * px + kx0];
-        double   sx  = 0.0, sy = 0.0;
-        double   denx = re_a[(size_t) ky0 * px + kxm] - 2.0 * c0 + re_a[(size_t) ky0 * px + kxp];
-        double   deny = re_a[(size_t) kym * px + kx0] - 2.0 * c0 + re_a[(size_t) kyp * px + kx0];
-        if (denx > 1e-12)
+        int    bx = lat_dx[k], by = lat_dy[k];
+        double bv    = 0.0;
+        int    has_m = 0;
+        for (int oy = -2; oy <= 2; oy++)
         {
-            sx = 0.5 * (re_a[(size_t) ky0 * px + kxm] - re_a[(size_t) ky0 * px + kxp]) / denx;
-            if (sx > 0.5) sx = 0.5;
-            else if (sx < -0.5) sx = -0.5;
+            int iy = lat_dy[k] + oy;
+            if (iy < -((int) (py / 2u) - 2) || iy > (int) (py / 2u) - 2)
+            {
+                continue;
+            }
+            uint32_t ky0 = (iy >= 0) ? (uint32_t) iy : (py + (uint32_t) iy);
+            uint32_t kym = (iy - 1 >= 0) ? (uint32_t) (iy - 1) : (py + (uint32_t) (iy - 1));
+            uint32_t kyp = (iy + 1 >= 0) ? (uint32_t) (iy + 1) : (py + (uint32_t) (iy + 1));
+            for (int ox = -2; ox <= 2; ox++)
+            {
+                int ix = lat_dx[k] + ox;
+                if (ix < 2 || ix > (int) (px / 2u) - 2)
+                {
+                    continue;
+                }
+                uint32_t kx0 = (uint32_t) ix;
+                uint32_t kxm = (uint32_t) (ix - 1);
+                uint32_t kxp = (uint32_t) (ix + 1);
+                double   v   = re_a[(size_t) ky0 * px + kx0];
+                if (v < bv &&
+                    v < re_a[(size_t) kym * px + kx0] && v < re_a[(size_t) kyp * px + kx0] &&
+                    v < re_a[(size_t) ky0 * px + kxm] && v < re_a[(size_t) ky0 * px + kxp] &&
+                    v <= re_a[(size_t) kym * px + kxm] && v <= re_a[(size_t) kym * px + kxp] &&
+                    v <= re_a[(size_t) kyp * px + kxm] && v <= re_a[(size_t) kyp * px + kxp])
+                {
+                    bv    = v;
+                    bx    = ix;
+                    by    = iy;
+                    has_m = 1;
+                }
+            }
         }
-        if (deny > 1e-12)
+        if (has_m && (-bv) >= 2.2 * a_rms)
         {
-            sy = 0.5 * (re_a[(size_t) kym * px + kx0] - re_a[(size_t) kyp * px + kx0]) / deny;
-            if (sy > 0.5) sy = 0.5;
-            else if (sy < -0.5) sy = -0.5;
+            uint32_t ky0  = (by >= 0) ? (uint32_t) by : (py + (uint32_t) by);
+            uint32_t kym  = (by - 1 >= 0) ? (uint32_t) (by - 1) : (py + (uint32_t) (by - 1));
+            uint32_t kyp  = (by + 1 >= 0) ? (uint32_t) (by + 1) : (py + (uint32_t) (by + 1));
+            uint32_t kx0  = (uint32_t) bx;
+            uint32_t kxm  = (uint32_t) (bx - 1);
+            uint32_t kxp  = (uint32_t) (bx + 1);
+            double   c0   = re_a[(size_t) ky0 * px + kx0];
+            double   sx   = 0.0, sy = 0.0;
+            double   denx = re_a[(size_t) ky0 * px + kxm] - 2.0 * c0 + re_a[(size_t) ky0 * px + kxp];
+            double   deny = re_a[(size_t) kym * px + kx0] - 2.0 * c0 + re_a[(size_t) kyp * px + kx0];
+            if (denx > 1e-12)
+            {
+                sx = 0.5 * (re_a[(size_t) ky0 * px + kxm] - re_a[(size_t) ky0 * px + kxp]) / denx;
+                if (sx > 0.5) sx = 0.5;
+                else if (sx < -0.5) sx = -0.5;
+            }
+            if (deny > 1e-12)
+            {
+                sy = 0.5 * (re_a[(size_t) kym * px + kx0] - re_a[(size_t) kyp * px + kx0]) / deny;
+                if (sy > 0.5) sy = 0.5;
+                else if (sy < -0.5) sy = -0.5;
+            }
+            d_diag[k][0] = ((double) bx + sx) * scale_b;
+            d_diag[k][1] = ((double) by + sy) * scale_b;
         }
-        d_diag[k][0] = ((double) ix + sx) * scale_b;
-        d_diag[k][1] = ((double) iy + sy) * scale_b;
     }
     free(re_a);
 
@@ -3089,10 +4150,100 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
     /* Step 3a: Globally-seeded decoupled opposite-diagonal refinement (K_03 and K_12).
      * Both W_x and W_y anti-correlate identically in opposite pairs (0,3) and (1,2),
      * uniquely fixing p[0..3] without adjacent-pair anisotropy or Mode-C scintillation
-     * double-well bias. */
+     * double-well bias. When the beam sits off-axis (e.g. open Stage-2 loop / no TTM),
+     * the perpendicular opposite diagonal can turn positive or weak; detect that cleanly
+     * and measure the missing diagonal directly via log-compressed soft-Sobel ZNCC. */
     double u03 = 0.0, v03 = 0.0, u12 = 0.0, v12 = 0.0;
     pyrwfs_min2d_bicubic(xobj.K_tabs[2], M2, &u03, &v03);
     pyrwfs_min2d_bicubic(xobj.K_tabs[3], M2, &u12, &v12);
+
+    double f03 = 0.0, f12 = 0.0, g_tmp0 = 0.0, g_tmp1 = 0.0;
+    pyrwfs_bicubic_eval(xobj.K_tabs[2], tab_w, tab_w, 2.0 * u03 + (double) M2,
+                        2.0 * v03 + (double) M2, &f03, &g_tmp0, &g_tmp1);
+    pyrwfs_bicubic_eval(xobj.K_tabs[3], tab_w, tab_w, 2.0 * u12 + (double) M2,
+                        2.0 * v12 + (double) M2, &f12, &g_tmp0, &g_tmp1);
+
+    /* Outer-border RMS of K_03 and K_12 plus strongest negative trough across all 6 pairs */
+    double brms03 = 0.0, brms12 = 0.0;
+    {
+        double s03_b = 0.0, s12_b = 0.0;
+        size_t nb_b = 0u;
+        int    ring = (tab_w > 12) ? 4 : 2;
+        for (int j = 0; j < tab_w; j++)
+        {
+            for (int i = 0; i < tab_w; i++)
+            {
+                if (j < ring || j >= tab_w - ring || i < ring || i >= tab_w - ring)
+                {
+                    double v2 = xobj.K_tabs[2][(size_t) j * (size_t) tab_w + (size_t) i];
+                    double v3 = xobj.K_tabs[3][(size_t) j * (size_t) tab_w + (size_t) i];
+                    s03_b += v2 * v2;
+                    s12_b += v3 * v3;
+                    nb_b++;
+                }
+            }
+        }
+        brms03 = (nb_b > 0u) ? sqrt(s03_b / (double) nb_b) : 0.0;
+        brms12 = (nb_b > 0u) ? sqrt(s12_b / (double) nb_b) : 0.0;
+    }
+    double strong_all = 1e-12;
+    {
+        int lim_s = (M2 > 2) ? (M2 - 2) : 1;
+        for (int k = 0; k < 6; k++)
+        {
+            const double *tk = xobj.K_tabs[k];
+            for (int dv = -lim_s; dv <= lim_s; dv++)
+            {
+                const double *row = tk + (size_t) (dv + M2) * (size_t) tab_w;
+                for (int du = -lim_s; du <= lim_s; du++)
+                {
+                    double neg = -row[du + M2];
+                    if (neg > strong_all)
+                    {
+                        strong_all = neg;
+                    }
+                }
+            }
+        }
+    }
+
+    int ok03 = (f03 < 0.0) && ((-f03) >= 2.2 * brms03) &&
+               ((-f03) >= 0.22 * strong_all) && (hypot(u03, v03) < 4.5);
+    int ok12 = (f12 < 0.0) && ((-f12) >= 2.2 * brms12) &&
+               ((-f12) >= 0.22 * strong_all) && (hypot(u12, v12) < 4.5);
+    int both_diag = (ok03 && ok12);
+
+    /* When either opposite diagonal collapses (off-axis / open-loop beam breaking 4-fold
+     * symmetry), the surviving diagonal can also experience an off-axis diffraction shift
+     * under extreme (>10:1) opposite-pupil flux imbalance. Measure both diagonals via
+     * log-compressed soft-Sobel ZNCC (falling back to any healthy temporal diagonal if
+     * edge contrast is absent). */
+    if (!both_diag)
+    {
+        double du_e = 0.0, dv_e = 0.0;
+        if (pyrwfs_align_pupil_pair_zncc(mean_net, nx, ny, c0x, c0y, 0, 3, sep_min, &du_e, &dv_e) ==
+            0)
+        {
+            u03 = du_e;
+            v03 = dv_e;
+        }
+        else if (!ok03)
+        {
+            u03 = 0.0;
+            v03 = 0.0;
+        }
+        if (pyrwfs_align_pupil_pair_zncc(mean_net, nx, ny, c0x, c0y, 1, 2, sep_min, &du_e, &dv_e) ==
+            0)
+        {
+            u12 = du_e;
+            v12 = dv_e;
+        }
+        else if (!ok12)
+        {
+            u12 = 0.0;
+            v12 = 0.0;
+        }
+    }
 
     double d03_x = (double) (c0x[3] - c0x[0]) + u03;
     double d03_y = (double) (c0y[3] - c0y[0]) + v03;
@@ -3109,16 +4260,17 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
     };
 
     /* Step 3b: Mode C (p[4], p[5]) from centrosymmetric diagonal-pair sums S03 <-> S12
-     * evaluated at the sub-pixel refined diagonal vectors p[0..3]. */
+     * evaluated at the sub-pixel refined diagonal vectors p[0..3]. Use per-pupil log
+     * equalization when !both_diag so large off-axis flux imbalances stay centrosymmetric. */
     double del_d_x[4], del_d_y[4];
     pyrwfs_p_to_delta(p, del_d_x, del_d_y);
     double sep_ad   = hypot(2.0 * p[0], 2.0 * p[1]);
     double sep_bd   = hypot(2.0 * p[2], 2.0 * p[3]);
     double sep_mind = (sep_ad < sep_bd) ? sep_ad : sep_bd;
     double dx_e = 0.0, dy_e = 0.0;
-    int    rc_mc = pyrwfs_align_diag_pair_sums(mean_net, nx, ny, cx0, cy0, del_d_x, del_d_y,
-                                               (sep_mind >= 8.0) ? sep_mind : sep_min, &dx_e,
-                                               &dy_e);
+    int    rc_mc = pyrwfs_align_diag_pair_sums_ex(mean_net, nx, ny, cx0, cy0, del_d_x, del_d_y,
+                                                  (sep_mind >= 8.0) ? sep_mind : sep_min,
+                                                  both_diag ? 0 : 1, &dx_e, &dy_e);
     xobj.dx_e  = dx_e;
     xobj.dy_e  = dy_e;
     xobj.lam_c = 0.0;
@@ -3155,8 +4307,12 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
         }
     }
 
-    /* Step 3c: Remove isotropic scintillation radial bias via quadrupole f_Q */
-    pyrwfs_debias_radial_quadrupole(&xobj, p);
+    /* Step 3c: Remove isotropic scintillation radial bias via quadrupole f_Q
+     * (only valid when both opposite diagonals have genuine negative temporal peaks). */
+    if (ok03 && ok12)
+    {
+        pyrwfs_debias_radial_quadrupole(&xobj, p);
+    }
 
     for (int k = 0; k < 6; k++)
     {
@@ -3232,6 +4388,52 @@ static inline int pyrwfs_detect_pupils_cube(const float      *cube,
             }
             free(ref_net);
         }
+    }
+
+    /* Final geometric sanity guard: reject degenerate radius/separation collapse */
+    int geom_ok = (rout >= 3.0 && rout <= 0.52 * sep_min);
+    for (int q = 0; q < PYRWFS_NPUP && geom_ok; q++)
+    {
+        double xq = cx + del_x[q];
+        double yq = cy + del_y[q];
+        if (xq < 1.0 || xq > (double) nx - 2.0 || yq < 1.0 || yq > (double) ny - 2.0)
+        {
+            geom_ok = 0;
+        }
+    }
+    if (geom_ok && ref_im != NULL)
+    {
+        pyrwfs_pupgeom_t g_ref;
+        if (pyrwfs_detect_pupils(ref_im, nx, ny, 0.25f, &g_ref) == 0)
+        {
+            double r_ref = 0.25 * ((double) g_ref.rout[0] + (double) g_ref.rout[1] +
+                                   (double) g_ref.rout[2] + (double) g_ref.rout[3]);
+            double sh_r  = hypot(0.5 * ((double) (g_ref.xc[2] + g_ref.xc[3]) -
+                                        (double) (g_ref.xc[0] + g_ref.xc[1])),
+                                 0.5 * ((double) (g_ref.yc[2] + g_ref.yc[3]) -
+                                        (double) (g_ref.yc[0] + g_ref.yc[1])));
+            double sv_r  = hypot(0.5 * ((double) (g_ref.xc[1] + g_ref.xc[3]) -
+                                        (double) (g_ref.xc[0] + g_ref.xc[2])),
+                                 0.5 * ((double) (g_ref.yc[1] + g_ref.yc[3]) -
+                                        (double) (g_ref.yc[0] + g_ref.yc[2])));
+            if (r_ref >= 4.0 &&
+                (rout < 0.72 * r_ref || rout > 1.30 * r_ref ||
+                 (sh_r >= 8.0 && (sep_a < 0.72 * sh_r || sep_a > 1.30 * sh_r)) ||
+                 (sv_r >= 8.0 && (sep_b < 0.72 * sv_r || sep_b > 1.30 * sv_r))))
+            {
+                free(mean_im);
+                free(mean_net);
+                *out = g_ref;
+                return 0;
+            }
+        }
+    }
+    if (!geom_ok)
+    {
+        int rc_fb = pyrwfs_detect_pupils((ref_im != NULL) ? ref_im : mean_im, nx, ny, 0.25f, out);
+        free(mean_im);
+        free(mean_net);
+        return rc_fb;
     }
 
     free(mean_im);

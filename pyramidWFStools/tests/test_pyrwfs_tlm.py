@@ -720,3 +720,74 @@ iofits.saveFITS p120_pupgeom p120_pupgeom.fits
         assert np.all(np.abs(geom[:, 2] - R) < 1.0), f"{tag}: Rout {geom[:, 2]} vs {R}"
 
 
+def test_offaxis_open_loop_120x120_pupil_detection(tmp_path: Path):
+    """Regression test: off-axis open-loop Stage-2 PyWFS (Stage-1-only sim, Vis TTM off).
+
+    When the beam sits ~2 lambda/D off the pyramid tip, 1-2 pupils carry most of the flux and
+    the perpendicular opposite-diagonal covariance (K_12 or K_03) turns positive. Both blind
+    cube detection (@calc pyrwfs_detect) and pyWFStlm with .inref must lock accurately without
+    collapsing pupil radius or shearing the parallelogram.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    N, R, s, T = 120, 27.5, 30.0, 48
+    rng = np.random.default_rng(2027)
+
+    y, x = np.mgrid[-N // 2 : N // 2, -N // 2 : N // 2].astype(np.float64)
+    r = np.hypot(x, y)
+    P = ((r <= R) & (r >= 0.30 * R)).astype(np.float64)
+    P[(np.abs((x + y) * 0.7071) < 0.8) | (np.abs((-x + y) * 0.7071) < 0.8)] = 0.0
+    fy, fx = np.mgrid[-N // 2 : N // 2, -N // 2 : N // 2] / float(N)
+    M = np.exp(-1j * 2.0 * np.pi * s * (np.abs(fx) + np.abs(fy)) + 1j * 2.0 * np.pi * (-0.5 * fx - 0.5 * fy))
+
+    F_flat = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(P)))
+    I_ref = np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(F_flat * M)))) ** 2
+    I_ref = (I_ref / I_ref.sum() * 1.0e5 + 100.0).astype(np.float32)
+    fits.writeto(work / "ref_oa.fits", I_ref, overwrite=True)
+
+    exp_x = np.array([29.5, 29.5, 89.5, 89.5])
+    exp_y = np.array([29.5, 89.5, 29.5, 89.5])
+
+    # Test 3 off-axis open-loop directions: (+1.8,+1.8) breaks K_12, (-1.8,+1.8) breaks K_03, (+3.0,0) cardinal
+    cases = [
+        ("diag_pp", 1.8, 1.8),
+        ("diag_mp", -1.8, 1.8),
+        ("card_px", 3.0, 0.0),
+    ]
+    cmds = ["iofits.loadfits ref_oa.fits @S:refoa 1"]
+    for idx, (tag, ttx, tty) in enumerate(cases):
+        cube = np.empty((T, N, N), dtype=np.float32)
+        for k in range(T):
+            ph = make_kolm_phase(N, R, rms=0.85, seed=9000 + 100 * idx + k, fmin=1.0, fmax=22.0)
+            ph += 2.0 * np.pi * (ttx * (x / (2.0 * R)) + tty * (y / (2.0 * R)))
+            F_p = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(P * np.exp(1j * ph))))
+            I0 = np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(F_p * M)))) ** 2
+            cube[k] = (I0 / I0.sum() * 1.0e5 + 100.0 + rng.normal(0.0, 0.45, (N, N))).astype(np.float32)
+        fits.writeto(work / f"cb_{tag}.fits", cube, overwrite=True)
+        cmds.append(f"iofits.loadfits cb_{tag}.fits @S:cb_{tag} 1")
+        cmds.append(f"@calc 'S:gd_{tag} = pyrwfs_detect(cb_{tag})'")
+        cmds.append(
+            f"cacao-fpsexec-pyrwfstlm --no-procinfo -n oa_{tag} exec "
+            f".inwfs=cb_{tag} .inref=refoa .outprefix=oa_{tag} .sub_bg=OFF .bg_const=100.0 "
+            f".reg_stride=0 .pub_maps=OFF"
+        )
+        cmds.append(f"iofits.saveFITS gd_{tag} gd_{tag}.fits")
+        cmds.append(f"iofits.saveFITS oa_{tag}_pupgeom oa_{tag}_pupgeom.fits")
+
+    run_cli("\n".join(cmds), env, work)
+
+    for tag, _, _ in cases:
+        for mode, fname in [("blind", f"gd_{tag}.fits"), ("tlm_ref", f"oa_{tag}_pupgeom.fits")]:
+            geom = fits.getdata(work / fname)
+            err_x = geom[:, 0] - exp_x
+            err_y = geom[:, 1] - exp_y
+            rel_x = err_x - np.mean(err_x)
+            rel_y = err_y - np.mean(err_y)
+            assert np.max(np.abs(err_x)) < 0.45, f"{tag}/{mode}: abs X err {err_x}"
+            assert np.max(np.abs(err_y)) < 0.45, f"{tag}/{mode}: abs Y err {err_y}"
+            assert np.max(np.abs(rel_x)) < 0.30, f"{tag}/{mode}: rel X err {rel_x}"
+            assert np.max(np.abs(rel_y)) < 0.30, f"{tag}/{mode}: rel Y err {rel_y}"
+            assert np.all(np.abs(geom[:, 2] - R) < 1.2), f"{tag}/{mode}: Rout {geom[:, 2]} vs {R}"
+
+
+
