@@ -114,4 +114,7 @@ Python users can read/write milk/cacao's data streams using additional packages:
 - [xaosim](https://github.com/fmartinache/xaosim) includes a python interface to data streams.. and much more
   Both stream interfaces above are cross-compatible.
 
+The `pycacao` package in this repository is deprecated and frozen: its numerics (poke bases, DM
+masks, control matrices) now live in `moka.aoalg`, in milk's `python/` folder.
+
 ---
