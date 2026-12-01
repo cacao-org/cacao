@@ -30,13 +30,13 @@ static float    WFStaveragegain                           = 0;
 static float    WFStaveragemult                           = 0;
 static float    WFSrefcgain                               = 0;
 static float    WFSrefcmult                               = 0;
-static int32_t  compWFSsubdark                            = 0;
-static int32_t  compWFSnormalize                          = 0;
-static int32_t  compWFSmask                               = 0;
-static int32_t  compWFSrefsub                             = 0;
-static int32_t  compWFSsigav                              = 0;
-static int32_t  compWFSrefc                               = 0;
-static int32_t  resetWFSrefc                              = 0;
+static int64_t  compWFSsubdark                            = 0;
+static int64_t  compWFSnormalize                          = 0;
+static int64_t  compWFSmask                               = 0;
+static int64_t  compWFSrefsub                             = 0;
+static int64_t  compWFSsigav                              = 0;
+static int64_t  compWFSrefc                               = 0;
+static int64_t  resetWFSrefc                              = 0;
 static char     wfszposname[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
 

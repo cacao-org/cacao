@@ -51,7 +51,7 @@ static float    timing_latencyfr                        = 0.0f;
 static uint32_t NBave                                   = 0;
 static uint32_t NBexcl                                  = 0;
 static uint32_t NBinnerCycle                            = 0;
-static int32_t  saveALL                                 = 0;
+static int64_t  saveALL                                 = 0;
 
 
 #define FPS_PARAMS(X)                                                                              \

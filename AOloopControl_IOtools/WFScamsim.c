@@ -17,15 +17,15 @@
 #include "statistic/statistic.h"
 
 // Local variables
-static char     wfssignal_in[FUNCTION_PARAMETER_STRMAXLEN];
-static char     wfsim_out[FUNCTION_PARAMETER_STRMAXLEN];
-static uint64_t compdarkadd;
-static char     wfsdark[FUNCTION_PARAMETER_STRMAXLEN];
-static float    zerolevel = 0.0f;
-static float    fluxtotal;
-static float    camgain;
-static uint64_t compphnoise;
-static float    camRON;
+static char    wfssignal_in[FUNCTION_PARAMETER_STRMAXLEN];
+static char    wfsim_out[FUNCTION_PARAMETER_STRMAXLEN];
+static int64_t compdarkadd;
+static char    wfsdark[FUNCTION_PARAMETER_STRMAXLEN];
+static float   zerolevel = 0.0f;
+static float   fluxtotal;
+static float   camgain;
+static int64_t compphnoise;
+static float   camRON;
 
 #define FPS_PARAMS(X)                                                                              \
     X(".wfssignal", wfssignal_in, FPTYPE_STREAMNAME, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT), \

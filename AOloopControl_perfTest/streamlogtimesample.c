@@ -108,7 +108,7 @@ static float slatency[4];
 
 // Force linear timing
 // Assumes input stream is acquired with regular timing
-static int32_t lintiming[4];
+static int64_t lintiming[4];
 
 #define FPS_PARAMS(X)                                                                      \
     X(".tstartsec", &tstartsec, FPTYPE_UINT32, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \

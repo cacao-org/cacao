@@ -40,8 +40,8 @@ static float    refdtoffset                             = 0.0f;
 static float    dtoffset                                = 0.0f;
 static float    framerateHz                             = 0.0f;
 static float    latencyfr                               = 0.0f;
-static int32_t  saveraw                                 = 0;
-static int32_t  saveseq                                 = 0;
+static int64_t  saveraw                                 = 0;
+static int64_t  saveseq                                 = 0;
 static uint32_t seqNBframe                              = 0;
 static float    seqdtframe                              = 0.0f;
 

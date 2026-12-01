@@ -21,9 +21,9 @@ static char     specmask_shm_name[FUNCTION_PARAMETER_STRMAXLEN];
 static uint32_t binning;
 static uint32_t AOloopindex;
 static uint32_t semindex;
-static uint64_t compWFSsubdark;
-static uint64_t compWFSnormalize;
-static uint64_t compWFSrefsub;
+static int64_t  compWFSsubdark;
+static int64_t  compWFSnormalize;
+static int64_t  compWFSrefsub;
 
 #define FPS_PARAMS(X)                                                                            \
     X(".wfsin", input_shm_name, FPTYPE_STREAMNAME, 1,                                            \

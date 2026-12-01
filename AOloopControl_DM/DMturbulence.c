@@ -34,15 +34,15 @@
  * 2.  LOCAL PARAMETER VARIABLES
  * ============================================================= */
 
-static uint64_t turbON                                 = 0;
-static uint64_t turbZERO                               = 0;
-static uint64_t seedZERO                               = 0;
+static int64_t  turbON                                 = 0;
+static int64_t  turbZERO                               = 0;
+static int64_t  seedZERO                               = 0;
 static char     dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static float    DMpixscale                             = 0;
 static float    turbwspeed                             = 0;
 static float    turbwangle                             = 0;
 static float    turbampl                               = 0;
-static uint64_t compTurbSeed                           = 0;
+static int64_t  compTurbSeed                           = 0;
 static uint32_t turbseedsize                           = 0;
 static float    turbseedpixscale                       = 0;
 static float    turbseedinnerscale                     = 0;

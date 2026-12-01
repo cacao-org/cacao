@@ -21,8 +21,8 @@
 
 
 // Local variables pointers
-static uint32_t *AOloopindex;
-static float    *pokeampl;
+static uint32_t AOloopindex = 0;
+static float    pokeampl    = 0;
 
 static char dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
@@ -30,54 +30,54 @@ static char dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static FPS FPS_mlat;
 
 // Toggles
-static uint64_t *update_mlat;
-static uint64_t *update_RMDMmask;
+static int64_t update_mlat     = 0;
+static int64_t update_RMDMmask = 0;
 
 // WFS frame rate [Hz]
-static float *WFSfrequ;
+static float WFSfrequ = 0;
 
 // Hardware latency in unit of WFS frame
-static float *hardwlatfr;
+static float hardwlatfr = 0;
 
-static uint32_t *delayfr;
-static uint32_t *delayRM1us;
-static uint32_t *NBave;
-static uint32_t *NBexcl;
-static uint32_t *NBcycle;
-static uint32_t *NBinnerCycle;
+static uint32_t delayfr      = 0;
+static uint32_t delayRM1us   = 0;
+static uint32_t NBave        = 0;
+static uint32_t NBexcl       = 0;
+static uint32_t NBcycle      = 0;
+static uint32_t NBinnerCycle = 0;
 
-static uint64_t *MaskMode;
+static int64_t MaskMode = 0;
 
 static FPS FPS_DMcomb;
 
-static uint32_t *DMMODE;
+static uint32_t DMMODE = 0;
 
-static float *maskDMp0;
-static float *maskDMc0;
-static float *maskDMp1;
-static float *maskDMc1;
+static float maskDMp0 = 0;
+static float maskDMc0 = 0;
+static float maskDMp1 = 0;
+static float maskDMc1 = 0;
 
-static float *DMproxrad;
+static float DMproxrad = 0;
 
-static float *maskWFSp0;
-static float *maskWFSc0;
-static float *maskWFSp1;
-static float *maskWFSc1;
+static float maskWFSp0 = 0;
+static float maskWFSc0 = 0;
+static float maskWFSp1 = 0;
+static float maskWFSc1 = 0;
 
 static char fn_pokeC[FUNCTION_PARAMETER_STRMAXLEN]    = "";
 static char fn_RMDMmask[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
-static float *RMDMmaskCx;
-static float *RMDMmaskCy;
-static float *RMDMmaskR;
+static float RMDMmaskCx = 0;
+static float RMDMmaskCy = 0;
+static float RMDMmaskR  = 0;
 
-static uint64_t *normalize;
+static int64_t normalize = 0;
 
-static uint64_t *Hpokemode;
+static int64_t Hpokemode = 0;
 
-static uint64_t *autotiming;
+static int64_t autotiming = 0;
 
-static uint64_t *compPokeMat;
+static int64_t compPokeMat = 0;
 
 // executable scripts
 static char exec_post_RMdecode[FUNCTION_PARAMETER_STRMAXLEN]     = "";
@@ -262,21 +262,21 @@ static errno_t customCONFcheck()
             // long delayfr = (long) (1000000.0*latfr);
 
             // RMdelay = hardwlaten - 0.5 - excl/2
-            double RMdelay = *hardwlatfr - 0.5 - 0.5 * (*NBexcl);
+            double RMdelay = hardwlatfr - 0.5 - 0.5 * (NBexcl);
 
-            int val_RMdelayfr = ((int) ((*hardwlatfr) - 0.5 - 0.5 * (*NBexcl) + 10.0)) + 1 - 10;
+            int val_RMdelayfr = ((int) ((hardwlatfr) -0.5 - 0.5 * (NBexcl) + 10.0)) + 1 - 10;
 
-            int val_delayRM1us = (int) ((1.0 * val_RMdelayfr - RMdelay) / (*WFSfrequ) * 1000000.0);
+            int val_delayRM1us = (int) ((1.0 * val_RMdelayfr - RMdelay) / (WFSfrequ) * 1000000.0);
 
             if (RMdelay > 0)
             {
-                *delayfr    = val_RMdelayfr;
-                *delayRM1us = val_delayRM1us;
+                delayfr    = val_RMdelayfr;
+                delayRM1us = val_delayRM1us;
             }
             else
             {
-                *delayfr    = 0;
-                *delayRM1us = 0;
+                delayfr    = 0;
+                delayRM1us = 0;
             }
         }
 
@@ -333,13 +333,13 @@ static errno_t customCONFcheck()
                     {
                         // create it
                         //
-                        if (*DMMODE == 0)
+                        if (DMMODE == 0)
                         {
                             // spatial DM
                             // make centered disk
                             //
-                            make_disk("RMDMmask", DMxsize, DMysize, *RMDMmaskCx, *RMDMmaskCy,
-                                      *RMDMmaskR);
+                            make_disk("RMDMmask", DMxsize, DMysize, RMDMmaskCx, RMDMmaskCy,
+                                      RMDMmaskR);
                             //0.5 * (DMxsize) + 0.6);
                         }
                         else
@@ -469,7 +469,7 @@ static MILK_HOT errno_t acqWFSlincal_compute(const MILK_RUNNABLE *self)
     {
         // Compute Poke Matrix if required
         //
-        if (*compPokeMat)
+        if (compPokeMat)
         {
             printf("Computing Poke Matrix\n");
 
