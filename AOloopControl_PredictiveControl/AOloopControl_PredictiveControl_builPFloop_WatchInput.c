@@ -47,6 +47,7 @@
 #include "COREMOD_memory/COREMOD_memory.h"
 
 #include "processinfo_setup.h"
+#include "processinfo_signals.h"
 
 #include "AOloopControl/AOloopControl.h"
 #include "AOloopControl_PredictiveControl/AOloopControl_PredictiveControl.h"
@@ -387,69 +388,10 @@ imageID AOloopControl_PredictiveControl_builPFloop_WatchInput(long loop,
 
         usleep(twaitus);
 
-        // process signals
-
-        if (milk_data.signal_TERM == 1)
+        // stop signal (fpsexec: processinfo_CatchSignals in fps_generic_run)
+        if (processinfo_stop_signal() != 0)
         {
             loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGTERM);
-            }
-        }
-
-        if (milk_data.signal_INT == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGINT);
-            }
-        }
-
-        if (milk_data.signal_ABRT == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGABRT);
-            }
-        }
-
-        if (milk_data.signal_BUS == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGBUS);
-            }
-        }
-
-        if (milk_data.signal_SEGV == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGSEGV);
-            }
-        }
-
-        if (milk_data.signal_HUP == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGHUP);
-            }
-        }
-
-        if (milk_data.signal_PIPE == 1)
-        {
-            loopOK = 0;
-            if (milk_data.processinfo == 1)
-            {
-                processinfo_SIGexit(processinfo, SIGPIPE);
-            }
         }
 
         loopcnt++;
