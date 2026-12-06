@@ -39,6 +39,12 @@ static int32_t  compWFSrefc                                 = 1;
 static int32_t  resetWFSrefc                                = 0;
 static float    WFSzpogain                                  = 1.0f;
 static char     wfszposname[FUNCTION_PARAMETER_STRMAXLEN] = "aolX_wfszpo";
+static int32_t  compWFSbias                                 = 0;
+static float    WFSbias_gain                                = 1.0f;
+static float    WFSbias_ema                                 = 0.02f;
+static float    WFSbias_max                                 = 1.3f;
+static float    WFSbias_alpha                               = 0.0f;
+static float    WFSbias_alpha_raw                           = 0.0f;
 
 
 /* ================================================================
@@ -80,7 +86,19 @@ static char     wfszposname[FUNCTION_PARAMETER_STRMAXLEN] = "aolX_wfszpo";
       (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "reset WFS reference correction")                   \
     X(".WFSzpogain", &WFSzpogain, FPTYPE_FLOAT32, 0, (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),      \
       "optical-gain scale applied to wfszpo")                                                       \
-    X(".wfszpo", wfszposname, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT, "WFS zero point offset")
+    X(".wfszpo", wfszposname, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT, "WFS zero point offset")  \
+    X(".comp.WFSbias", &compWFSbias, FPTYPE_ONOFF, 0,                                               \
+      (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "dynamic unmod-PyWFS diffraction bias comp")        \
+    X(".WFSbias_gain", &WFSbias_gain, FPTYPE_FLOAT32, 0,                                            \
+      (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "gain multiplier on WFS bias reference shift")      \
+    X(".WFSbias_ema", &WFSbias_ema, FPTYPE_FLOAT32, 0,                                              \
+      (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "EMA rate per frame for WFS bias alpha")            \
+    X(".WFSbias_max", &WFSbias_max, FPTYPE_FLOAT32, 0,                                              \
+      (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "upper clamp on estimated bias alpha")              \
+    X(".out.WFSbias_alpha", &WFSbias_alpha, FPTYPE_FLOAT32, 0,                                      \
+      (FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN), "EMA-smoothed WFS bias alpha (1-S)")               \
+    X(".out.WFSbias_alpha_raw", &WFSbias_alpha_raw, FPTYPE_FLOAT32, 0,                              \
+      (FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN), "instantaneous outer-cross WFS bias alpha")
 
 
 MILK_PARAMS_DEFINE(acquireWFSim, FPS_PARAMS);
@@ -193,6 +211,27 @@ static MILK_HOT errno_t acquireWFSim_compute(const MILK_RUNNABLE *self)
     {
         imgdispzpo = stream_connect_create_2Df32(wfszposname, sizexWFS, sizeyWFS);
     }
+
+    // Dynamic unmodulated-PyWFS diffraction-washout bias reference streams
+    //
+    IMGID imgwfsreffull;
+    IMGID imgwfsbiasin;
+    IMGID imgwfsbiasout;
+    {
+        char name[STRINGMAXLEN_IMGNAME];
+
+        WRITE_IMAGENAME(name, "aol%u_wfsref_full", AOloopindex);
+        imgwfsreffull = stream_connect_create_2Df32(name, sizexWFS, sizeyWFS);
+
+        WRITE_IMAGENAME(name, "aol%u_wfsbias_in", AOloopindex);
+        imgwfsbiasin = stream_connect_create_2Df32(name, sizexWFS, sizeyWFS);
+
+        WRITE_IMAGENAME(name, "aol%u_wfsbias_out", AOloopindex);
+        imgwfsbiasout = stream_connect_create_2Df32(name, sizexWFS, sizeyWFS);
+    }
+
+    float bias_alpha_state = 0.0f;
+    int   bias_primed      = 0;
 
 
     struct timespec time1, time2;
@@ -538,10 +577,81 @@ static MILK_HOT errno_t acquireWFSim_compute(const MILK_RUNNABLE *self)
                 imgdispzpo.im->array.F[ii] = 0.0;
                 imgimWFS3.im->array.F[ii]  = 0.0;
             }
+            bias_alpha_state  = 0.0f;
+            bias_primed       = 0;
+            WFSbias_alpha     = 0.0f;
+            WFSbias_alpha_raw = 0.0f;
 
             // toggle back to OFF
             resetWFSrefc = 0;
             functionparameter_SetParamValue_ONOFF(milk_data.fpsptr, ".comp.resetWFSrefc", 0);
+        }
+
+        // Estimate dynamic unmodulated-PyWFS diffraction-washout scalar alpha(t) from
+        // unclipped dark-subtracted imWFS0 outside wfsmask (disjoint from slope pixels).
+        float bias_scale = 0.0f;
+        if (compWFSbias && imgwfsreffull.ID != -1 && imgwfsbiasout.ID != -1 &&
+            imgwfsbiasin.ID != -1)
+        {
+            const float *wf0      = imgimWFS0.im->array.F;
+            const float *rfull    = imgwfsreffull.im->array.F;
+            const float *wout     = imgwfsbiasout.im->array.F;
+            double       full_sum = 0.0;
+            for (uint64_t ii = 0; ii < sizeWFS; ii++)
+            {
+                full_sum += (double) wf0[ii];
+            }
+            double flux_min = (double) WFSnormfloor * (double) sizeWFS;
+            if (full_sum > flux_min && full_sum > 1e-12)
+            {
+                double inv_full = 1.0 / full_sum;
+                double a_raw    = 0.0;
+                for (uint64_t ii = 0; ii < sizeWFS; ii++)
+                {
+                    float w = wout[ii];
+                    if (w != 0.0f)
+                    {
+                        a_raw += ((double) wf0[ii] * inv_full - (double) rfull[ii]) * (double) w;
+                    }
+                }
+                if (!isfinite(a_raw))
+                {
+                    a_raw = 0.0;
+                }
+                WFSbias_alpha_raw = (float) a_raw;
+                float amax = (isfinite(WFSbias_max) && WFSbias_max > 0.0f) ? WFSbias_max : 1.3f;
+                float a_cl = (float) a_raw;
+                if (a_cl < 0.0f)
+                {
+                    a_cl = 0.0f;
+                }
+                else if (a_cl > amax)
+                {
+                    a_cl = amax;
+                }
+                float ema = (isfinite(WFSbias_ema) && WFSbias_ema > 0.0f && WFSbias_ema <= 1.0f)
+                                ? WFSbias_ema
+                                : 0.02f;
+                if (!bias_primed)
+                {
+                    bias_alpha_state = a_cl;
+                    bias_primed      = 1;
+                }
+                else
+                {
+                    bias_alpha_state = (1.0f - ema) * bias_alpha_state + ema * a_cl;
+                }
+                WFSbias_alpha = bias_alpha_state;
+                float bgain   = isfinite(WFSbias_gain) ? WFSbias_gain : 1.0f;
+                bias_scale    = bgain * bias_alpha_state;
+            }
+        }
+        else if (!compWFSbias && bias_primed)
+        {
+            bias_alpha_state  = 0.0f;
+            bias_primed       = 0;
+            WFSbias_alpha     = 0.0f;
+            WFSbias_alpha_raw = 0.0f;
         }
 
         if (compWFSrefc)
@@ -553,14 +663,20 @@ static MILK_HOT errno_t acquireWFSim_compute(const MILK_RUNNABLE *self)
             float zpogain        = isfinite(WFSzpogain) ? WFSzpogain : 1.0f;
             if (imgwfsref.ID != -1)
             {
-                // refcmult is pulling refc toward ref + zpogain*wfszpo
-                // if refcmult = 1, then refc = mask * (ref + zpogain*wfszpo)
+                // refcmult is pulling refc toward ref + bias_scale*wfsbias_in + zpogain*wfszpo
+                const float *bias_in = (bias_scale != 0.0f && imgwfsbiasin.ID != -1)
+                                           ? imgwfsbiasin.im->array.F
+                                           : NULL;
                 for (uint64_t ii = 0; ii < sizeWFS; ii++)
                 {
+                    float ref_eff = imgwfsref.im->array.F[ii] + zpogain * imgdispzpo.im->array.F[ii];
+                    if (bias_in != NULL)
+                    {
+                        ref_eff += bias_scale * bias_in[ii];
+                    }
                     imgwfsrefc.im->array.F[ii] =
-                        imgwfsmask.im->array.F[ii] * refcmult *
-                            (imgwfsref.im->array.F[ii] + zpogain * imgdispzpo.im->array.F[ii]) +
-                        (1.0 - refcmult) * imgwfsrefc.im->array.F[ii];
+                        imgwfsmask.im->array.F[ii] * refcmult * ref_eff +
+                        (1.0f - refcmult) * imgwfsrefc.im->array.F[ii];
                 }
             }
 

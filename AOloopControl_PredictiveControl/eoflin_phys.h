@@ -22,6 +22,9 @@ extern "C"
 #define EOFPF_MAX_WL_LAYER 8
 #define EOFPF_REG_MAX_K    16
 #define EOFPF_REG_DIM      4
+#define EOFPF_REGTBL_COLS  13
+#define EOFPF_REGHIST_COLS 48
+#define EOFPF_REGHIST_MAX  2048
 
     typedef struct
     {
@@ -35,9 +38,10 @@ extern "C"
 
     typedef struct
     {
-        int      ready;       /* 1 if dmmodes dual Fourier basis is initialized */
-        int      has_layers;  /* 1 if valid wind layers have populated unit Grams */
-        uint32_t n_modes;     /* Modes covered by physics prior (<= eff_modes) */
+        int      ready;            /* 1 if dmmodes dual Fourier basis is initialized */
+        int      has_layers;       /* 1 if valid wind layers have populated unit Grams */
+        int      has_wind_summary; /* 1 if vbar_x/y/v_std parsed from wl_layers (even w/o dmmodes) */
+        uint32_t n_modes;          /* Modes covered by physics prior (<= eff_modes) */
         uint32_t B;           /* Block size */
         uint32_t P;           /* EOF tap order */
         uint32_t nblocks;     /* Number of blocks covered */
@@ -73,6 +77,9 @@ extern "C"
         double   w_eff[EOFPF_REG_MAX_K];
         double   y2_sum[EOFPF_REG_MAX_K];
         double   zoh2_sum[EOFPF_REG_MAX_K];
+        uint64_t cum_frames[EOFPF_REG_MAX_K];
+        uint32_t n_assigns[EOFPF_REG_MAX_K];
+        uint64_t first_frame[EOFPF_REG_MAX_K];
         double  *G[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*D_blk] per anchor */
         double  *R[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*b_blk] per anchor */
         size_t  *g_off;              /* [nblocks] offset into G[k] */
@@ -103,6 +110,11 @@ extern "C"
                          float             dm_dx,
                          float             l0_m);
     void eofpf_phys_free(EOFPF_PHYS_PRIOR *pp);
+    int  eofpf_phys_parse_wind_summary(EOFPF_PHYS_PRIOR *pp,
+                                       const float      *wl_tbl,
+                                       uint32_t          ncol,
+                                       uint32_t          nrow,
+                                       int              *wind_switched_out);
     int  eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
                                   const float      *wl_tbl,
                                   uint32_t          ncol,
@@ -145,6 +157,14 @@ extern "C"
                                 double                 *G_out,
                                 double                 *R_out,
                                 double                 *w_out);
+    void eofpf_gram_compute_weights(const EOFPF_GRAM_STATE *gs,
+                                    const double            desc_now[EOFPF_REG_DIM],
+                                    double                  kappa,
+                                    double                  bw,
+                                    double                  wk_out[EOFPF_REG_MAX_K],
+                                    double                  share_out[EOFPF_REG_MAX_K],
+                                    double                 *w_emp_out,
+                                    double                 *w_tot_out);
 
 #ifdef __cplusplus
 }

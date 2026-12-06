@@ -730,7 +730,11 @@ static MILK_HOT errno_t modalog_compute(const MILK_RUNNABLE *self)
         for (uint32_t m = 0; m < NBmode; m++)
         {
             double g_est = (double) g_ema[m];
-            if (m < n_free || bw <= 1.0e-6)
+            if (m < n_free && m_valid[m])
+            {
+                g_est = g_raw[m];
+            }
+            else if (bw <= 1.0e-6)
             {
                 if (m_valid[m])
                 {

@@ -642,6 +642,95 @@ int eofpf_phys_init(EOFPF_PHYS_PRIOR *pp,
 #endif
 }
 
+int eofpf_phys_parse_wind_summary(EOFPF_PHYS_PRIOR *pp,
+                                  const float      *wl_tbl,
+                                  uint32_t          ncol,
+                                  uint32_t          nrow,
+                                  int              *wind_switched_out)
+{
+    if (wind_switched_out != NULL)
+    {
+        *wind_switched_out = 0;
+    }
+    if (pp == NULL || wl_tbl == NULL || ncol < 16 || nrow == 0)
+    {
+        return 0;
+    }
+
+    double   vx[EOFPF_MAX_WL_LAYER];
+    double   vy[EOFPF_MAX_WL_LAYER];
+    double   wt[EOFPF_MAX_WL_LAYER];
+    int      nl    = 0;
+    double   w_sum = 0.0;
+    uint32_t nr    = (nrow < EOFPF_MAX_WL_LAYER) ? nrow : EOFPF_MAX_WL_LAYER;
+
+    for (uint32_t r = 0; r < nr; r++)
+    {
+        const float *row = wl_tbl + (size_t) r * ncol;
+        if (row[15] < 0.5f)
+        {
+            continue;
+        }
+        double lx = (double) row[0];
+        double ly = (double) row[1];
+        double lw = (double) row[8]; /* frac_k */
+        if (!isfinite(lw) || lw <= 0.005)
+        {
+            lw = (double) row[5]; /* pk_k fallback */
+        }
+        if (!isfinite(lx) || !isfinite(ly) || !isfinite(lw) || lw <= 0.005)
+        {
+            continue;
+        }
+        if (hypot(lx, ly) < 0.15)
+        {
+            continue; /* skip static pattern */
+        }
+        vx[nl] = lx;
+        vy[nl] = ly;
+        wt[nl] = lw;
+        w_sum += lw;
+        nl++;
+    }
+    if (nl == 0 || w_sum <= 1.0e-12)
+    {
+        return 0;
+    }
+
+    double vbx = 0.0;
+    double vby = 0.0;
+    for (int l = 0; l < nl; l++)
+    {
+        wt[l] /= w_sum;
+        vbx   += wt[l] * vx[l];
+        vby   += wt[l] * vy[l];
+    }
+    double vvar = 0.0;
+    for (int l = 0; l < nl; l++)
+    {
+        double dxv = vx[l] - vbx;
+        double dyv = vy[l] - vby;
+        vvar += wt[l] * (dxv * dxv + dyv * dyv);
+    }
+
+    if ((pp->has_wind_summary || pp->has_layers) && wind_switched_out != NULL)
+    {
+        double dv   = hypot(vbx - pp->vbar_x, vby - pp->vbar_y);
+        double vref = hypot(pp->vbar_x, pp->vbar_y);
+        double thr  = (3.0 > 0.25 * vref) ? 3.0 : (0.25 * vref);
+        if (dv > thr)
+        {
+            *wind_switched_out = 1;
+        }
+    }
+    pp->vbar_x           = vbx;
+    pp->vbar_y           = vby;
+    pp->v_std            = sqrt(vvar);
+    pp->n_layers         = nl;
+    pp->has_wind_summary = 1;
+    return 1;
+}
+
 int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
                              const float      *wl_tbl,
                              uint32_t          ncol,
@@ -715,7 +804,7 @@ int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
         vvar += wt[l] * (dxv * dxv + dyv * dyv);
     }
 
-    if (pp->has_layers && wind_switched_out != NULL)
+    if ((pp->has_wind_summary || pp->has_layers) && wind_switched_out != NULL)
     {
         double dv   = hypot(vbx - pp->vbar_x, vby - pp->vbar_y);
         double vref = hypot(pp->vbar_x, pp->vbar_y);
@@ -725,10 +814,11 @@ int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
             *wind_switched_out = 1;
         }
     }
-    pp->vbar_x   = vbx;
-    pp->vbar_y   = vby;
-    pp->v_std    = sqrt(vvar);
-    pp->n_layers = nl;
+    pp->vbar_x           = vbx;
+    pp->vbar_y           = vby;
+    pp->v_std            = sqrt(vvar);
+    pp->n_layers         = nl;
+    pp->has_wind_summary = 1;
 
     uint32_t P       = pp->P;
     uint32_t li      = (uint32_t) ((lat_fr >= 0.0f) ? lat_fr : 2.0f);
@@ -1078,13 +1168,19 @@ void eofpf_gram_discount_all(EOFPF_GRAM_STATE *gs, double factor)
         gs->w_eff[k]    *= factor;
         gs->y2_sum[k]   *= factor;
         gs->zoh2_sum[k] *= factor;
-        for (size_t i = 0; i < gs->g_tot; i++)
+        double *gk       = gs->G[k];
+        double *rk       = gs->R[k];
+        size_t  gt       = gs->g_tot;
+        size_t  rt       = gs->r_tot;
+#pragma omp parallel for schedule(static) if (gt > 65536)
+        for (size_t i = 0; i < gt; i++)
         {
-            gs->G[k][i] *= factor;
+            gk[i] *= factor;
         }
-        for (size_t i = 0; i < gs->r_tot; i++)
+#pragma omp parallel for schedule(static) if (rt > 65536)
+        for (size_t i = 0; i < rt; i++)
         {
-            gs->R[k][i] *= factor;
+            rk[i] *= factor;
         }
     }
 }
@@ -1165,6 +1261,7 @@ void eofpf_gram_accum_block(EOFPF_GRAM_STATE *gs,
 
     if (decay < 0.999999)
     {
+#pragma omp parallel for schedule(static) if (ng > 65536)
         for (size_t i = 0; i < ng; i++)
         {
             gptr[i] = decay * gptr[i] + dG[i];
@@ -1176,6 +1273,7 @@ void eofpf_gram_accum_block(EOFPF_GRAM_STATE *gs,
     }
     else
     {
+#pragma omp parallel for schedule(static) if (ng > 65536)
         for (size_t i = 0; i < ng; i++)
         {
             gptr[i] += dG[i];
@@ -1230,6 +1328,7 @@ void eofpf_gram_blend_block(const EOFPF_GRAM_STATE *gs,
         }
         const double *gk = gs->G[k] + gs->g_off[blk];
         const double *rk = gs->R[k] + gs->r_off[blk];
+#pragma omp parallel for schedule(static) if (ng > 65536)
         for (size_t i = 0; i < ng; i++)
         {
             G_out[i] += wk * gk[i];
@@ -1243,5 +1342,83 @@ void eofpf_gram_blend_block(const EOFPF_GRAM_STATE *gs,
     if (w_out != NULL)
     {
         *w_out = w_tot;
+    }
+}
+
+void eofpf_gram_compute_weights(const EOFPF_GRAM_STATE *gs,
+                                const double            desc_now[EOFPF_REG_DIM],
+                                double                  kappa,
+                                double                  bw,
+                                double                  wk_out[EOFPF_REG_MAX_K],
+                                double                  share_out[EOFPF_REG_MAX_K],
+                                double                 *w_emp_out,
+                                double                 *w_tot_out)
+{
+    for (uint32_t k = 0; k < EOFPF_REG_MAX_K; k++)
+    {
+        if (wk_out != NULL)
+        {
+            wk_out[k] = 0.0;
+        }
+        if (share_out != NULL)
+        {
+            share_out[k] = 0.0;
+        }
+    }
+    double w_emp = 0.0;
+    double w_tot = 0.0;
+    if (gs == NULL || gs->k_used == 0u)
+    {
+        if (w_emp_out != NULL)
+        {
+            *w_emp_out = 0.0;
+        }
+        if (w_tot_out != NULL)
+        {
+            *w_tot_out = 0.0;
+        }
+        return;
+    }
+    if (kappa < 0.0)
+    {
+        kappa = 0.0;
+    }
+    if (kappa > 1.0)
+    {
+        kappa = 1.0;
+    }
+    double inv_2bw2 = (bw > 1.0e-6) ? (0.5 / (bw * bw)) : 0.0;
+    double contrib[EOFPF_REG_MAX_K];
+    for (uint32_t k = 0; k < gs->k_used; k++)
+    {
+        double wk = 1.0;
+        if (gs->k_used > 1u && inv_2bw2 > 0.0)
+        {
+            double d2 = desc_dist2(desc_now, gs->desc[k]);
+            wk        = kappa + (1.0 - kappa) * exp(-d2 * inv_2bw2);
+        }
+        if (wk_out != NULL)
+        {
+            wk_out[k] = wk;
+        }
+        double we  = (gs->w_eff[k] > 0.0) ? gs->w_eff[k] : 0.0;
+        contrib[k] = wk * we;
+        w_emp     += contrib[k];
+        w_tot     += we;
+    }
+    if (share_out != NULL && w_emp > 1.0e-12)
+    {
+        for (uint32_t k = 0; k < gs->k_used; k++)
+        {
+            share_out[k] = contrib[k] / w_emp;
+        }
+    }
+    if (w_emp_out != NULL)
+    {
+        *w_emp_out = w_emp;
+    }
+    if (w_tot_out != NULL)
+    {
+        *w_tot_out = w_tot;
     }
 }

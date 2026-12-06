@@ -87,6 +87,7 @@ static float    o_eff_samples   = 0.0f;
 static uint32_t o_phys_active   = 0;
 static uint32_t o_fx_active     = 0;
 static uint32_t o_regime_k      = 0;
+static int32_t  o_regime_cur_k  = -1;
 static uint64_t o_wl_switches   = 0;
 static float    o_rms_ol        = 0.0f;
 static float    o_rms_zoh       = 0.0f;
@@ -100,6 +101,8 @@ static float    o_var_red_oos   = 0.0f;
 static float    o_overfit_ratio = 0.0f;
 static float    o_oos_rho_d_b0  = 0.0f;
 static float    o_mr_vel_rms    = 0.0f;
+static uint64_t o_total_frames  = 0;
+static uint32_t o_reghist_rows  = 0;
 
 #define FPS_PARAMS_MKEOFPF(X)                                                                     \
     X(".AOloopindex", &p_loopindex, FPTYPE_UINT64, 1,                                             \
@@ -217,6 +220,8 @@ static float    o_mr_vel_rms    = 0.0f;
       "1 when Filtered-X Pass-2 dm_kernel is active")                                             \
     X(".out.regime_k", &o_regime_k, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                      \
       "active regime Gram anchors")                                                               \
+    X(".out.regime_cur_k", &o_regime_cur_k, FPTYPE_INT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "active regime anchor index (-1=off)")                                                      \
     X(".out.wl_switches", &o_wl_switches, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
       "detected wind-layer switch events")                                                        \
     X(".out.rms_ol", &o_rms_ol, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
@@ -242,7 +247,11 @@ static float    o_mr_vel_rms    = 0.0f;
     X(".out.oos_rho_d_b0", &o_oos_rho_d_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,             \
       "Block-0 lag-d autocorr of OOS pred residual")                                              \
     X(".out.mr_vel_rms", &o_mr_vel_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
-      "RMS velocity target amplitude for multi-rate ramp")
+      "RMS velocity target amplitude for multi-rate ramp")                                        \
+    X(".out.total_frames", &o_total_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "cumulative PSOL input frames ingested")                                                    \
+    X(".out.reghist_rows", &o_reghist_rows, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "valid rows written to <outPF>_reghist")
 
 MILK_PARAMS_DEFINE(cacaopc_mkEOFPF, FPS_PARAMS_MKEOFPF);
 
@@ -836,14 +845,21 @@ static void solve_diff_loworder(const float *hist_x,
 
         if (tr > 1.0e-26)
         {
+            double g_self     = Gm[0];
+            double diag_floor = (g_self > 0.0) ? (1.0e-2 * g_self) : (1.0e-3 * tr);
+            if (diag_floor < 1.0e-4 * tr)
+            {
+                diag_floor = 1.0e-4 * tr;
+            }
             double lam_rel = reg_init;
             for (int attempt = 0; attempt < 12; attempt++)
             {
                 memcpy(Am, Gm, sizeof(double) * (size_t) D_m * D_m);
-                double lam_abs = lam_rel * tr;
                 for (uint32_t i = 0; i < D_m; i++)
                 {
-                    Am[(size_t) i * D_m + i] += lam_abs;
+                    double gi = Gm[(size_t) i * D_m + i];
+                    double di = (gi > diag_floor) ? gi : diag_floor;
+                    Am[(size_t) i * D_m + i] += lam_rel * di;
                 }
                 memcpy(vm, rm, sizeof(double) * (size_t) D_m);
                 if (LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'L', (lapack_int) D_m, Am, (lapack_int) D_m) !=
@@ -1102,21 +1118,23 @@ static void compute_chunk_descriptor(const float            *hist_fm,
             }
         }
     }
-    double l_lo = log(sqrt(e_lo / (double) (n * m1)) + 1.0e-6);
+    double l_lo  = log(sqrt(e_lo / (double) (n * m1)) + 1.0e-6);
+    double l_mid = (m2 > m1) ? log(sqrt(e_mid / (double) (n * (m2 - m1))) + 1.0e-6) : l_lo;
 
-    if (phys != NULL && phys->has_layers)
+    if (phys != NULL && (phys->has_layers || phys->has_wind_summary))
     {
         desc_out[0] = phys->vbar_x;
         desc_out[1] = phys->vbar_y;
         desc_out[2] = phys->v_std;
-        desc_out[3] = l_lo;
+        /* Use mid-order band log-RMS (immune to low-order TT/vib/LWE petaling, low chunk
+         * variance) scaled by 1.5x so seeing/SNR shifts refine wind [m/s] without false splits. */
+        desc_out[3] = 1.5 * l_mid;
         return;
     }
 
-    double ac1   = (c0 > 1.0e-24) ? (c1 / c0) : 0.0;
-    double l_mid = (m2 > m1) ? log(sqrt(e_mid / (double) (n * (m2 - m1))) + 1.0e-6) : l_lo;
-    double l_hi  = (eff_modes > m2) ? log(sqrt(e_hi / (double) (n * (eff_modes - m2))) + 1.0e-6)
-                                    : l_mid;
+    double ac1  = (c0 > 1.0e-24) ? (c1 / c0) : 0.0;
+    double l_hi = (eff_modes > m2) ? log(sqrt(e_hi / (double) (n * (eff_modes - m2))) + 1.0e-6)
+                                   : l_mid;
     desc_out[0]  = 10.0 * ac1;
     desc_out[1]  = l_lo;
     desc_out[2]  = l_mid;
@@ -1216,6 +1234,23 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
         snprintf(out_vel_name, sizeof(out_vel_name), "%s_vel", p_outPF);
     }
     IMGID imgoutPFvel = stream_connect_create_2Df32(out_vel_name, stride, NBmode);
+
+    char regtbl_name[FUNCTION_PARAMETER_STRMAXLEN + 16];
+    char reghist_name[FUNCTION_PARAMETER_STRMAXLEN + 16];
+    snprintf(regtbl_name, sizeof(regtbl_name), "%s_regtbl", p_outPF);
+    snprintf(reghist_name, sizeof(reghist_name), "%s_reghist", p_outPF);
+    IMGID imgregtbl  = stream_connect_create_2Df32(regtbl_name, EOFPF_REGTBL_COLS, EOFPF_REG_MAX_K);
+    IMGID imgreghist = stream_connect_create_2Df32(reghist_name, EOFPF_REGHIST_COLS, EOFPF_REGHIST_MAX);
+    if (imgregtbl.ID != -1 && imgregtbl.im != NULL)
+    {
+        memset(imgregtbl.im->array.F, 0,
+               sizeof(float) * (size_t) EOFPF_REGTBL_COLS * EOFPF_REG_MAX_K);
+    }
+    if (imgreghist.ID != -1 && imgreghist.im != NULL)
+    {
+        memset(imgreghist.im->array.F, 0,
+               sizeof(float) * (size_t) EOFPF_REGHIST_COLS * EOFPF_REGHIST_MAX);
+    }
 
     uint32_t max_slice_frames = 1;
     if (imgin.md[0].naxis == 3 && imgin.md[0].size[2] == 2 && imgin.md[0].size[1] > 1)
@@ -1333,31 +1368,36 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
         return RETURN_FAILURE;
     }
 
-    uint32_t n_valid       = 0;
-    uint32_t bufs_since_ef = 0;
-    uint64_t total_g_rows  = 0;
-    uint64_t prev_wl_cnt   = 0;
-    int      wl_synced     = 0;
-    o_n_updates            = 0;
-    o_n_eof_updates        = 0;
-    o_eof_active           = 0;
-    o_n_samples            = 0;
-    o_eff_samples          = 0.0f;
-    o_phys_active          = 0;
-    o_fx_active            = (dm_kern.mode > 0) ? 1u : 0u;
-    o_regime_k             = 0;
-    o_wl_switches          = 0;
-    o_rms_ol               = 0.0f;
-    o_rms_zoh              = 0.0f;
-    o_rms_pred             = 0.0f;
-    o_var_red_pct          = 0.0f;
-    o_offdiag_frac         = 0.0f;
-    o_last_lam             = 0.0f;
-    o_rms_zoh_oos          = 0.0f;
-    o_rms_pred_oos         = 0.0f;
-    o_var_red_oos          = 0.0f;
-    o_overfit_ratio        = 0.0f;
-    o_oos_rho_d_b0         = 0.0f;
+    uint32_t n_valid         = 0;
+    uint32_t bufs_since_ef   = 0;
+    uint64_t total_g_rows    = 0;
+    uint64_t total_in_frames = 0;
+    uint32_t reghist_cnt     = 0;
+    uint64_t prev_wl_cnt     = 0;
+    int      wl_synced       = 0;
+    o_n_updates              = 0;
+    o_n_eof_updates          = 0;
+    o_eof_active             = 0;
+    o_n_samples              = 0;
+    o_eff_samples            = 0.0f;
+    o_phys_active            = 0;
+    o_fx_active              = (dm_kern.mode > 0) ? 1u : 0u;
+    o_regime_k               = 0;
+    o_regime_cur_k           = -1;
+    o_wl_switches            = 0;
+    o_rms_ol                 = 0.0f;
+    o_rms_zoh                = 0.0f;
+    o_rms_pred               = 0.0f;
+    o_var_red_pct            = 0.0f;
+    o_offdiag_frac           = 0.0f;
+    o_last_lam               = 0.0f;
+    o_rms_zoh_oos            = 0.0f;
+    o_rms_pred_oos           = 0.0f;
+    o_var_red_oos            = 0.0f;
+    o_overfit_ratio          = 0.0f;
+    o_oos_rho_d_b0           = 0.0f;
+    o_total_frames           = 0;
+    o_reghist_rows           = 0;
 
     MILK_PROCINFO_INIT(self)
     MILK_PROCINFO_LOOPSTART(self)
@@ -1432,9 +1472,11 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             uint32_t old_valid = n_valid;
             memcpy(&hist_fm[(size_t) n_valid * NBmode], &tmp_in[(size_t) first_nz * NBmode],
                    sizeof(float) * (size_t) n_add * NBmode);
-            n_valid    += n_add;
-            n_added     = n_add;
-            o_n_samples = n_valid;
+            n_valid         += n_add;
+            n_added          = n_add;
+            total_in_frames += n_add;
+            o_n_samples      = n_valid;
+            o_total_frames   = total_in_frames;
             if (hist_fx != NULL)
             {
                 uint32_t c_start = (old_valid > fx_t0) ? old_valid : fx_t0;
@@ -1482,6 +1524,11 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     (void) eofpf_phys_update_layers(&phys, img_wl.im->array.F, w_nc, w_nr, lat_use,
                                                     p_frate_hz, &switched);
                 }
+                else
+                {
+                    (void) eofpf_phys_parse_wind_summary(&phys, img_wl.im->array.F, w_nc, w_nr,
+                                                         &switched);
+                }
                 wl_synced   = 1;
                 prev_wl_cnt = wl_c;
                 if (switched)
@@ -1493,7 +1540,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     {
                         if (use_gram)
                         {
-                            eofpf_gram_discount_all(&gstate, disc);
+                            /* Preserve multi-anchor EOF/REG library across wind switches;
+                             * only discount when running single-anchor extended memory. */
+                            if (gstate.k_max <= 1u)
+                            {
+                                eofpf_gram_discount_all(&gstate, disc);
+                            }
                         }
                         else if (n_valid > P + lat_i + fx_t0 + 64u)
                         {
@@ -1964,8 +2016,120 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 gstate.w_eff[anc]    = anc_dec * gstate.w_eff[anc] + (double) n_chunk;
                 gstate.y2_sum[anc]   = anc_dec * gstate.y2_sum[anc] + ch_y2;
                 gstate.zoh2_sum[anc] = anc_dec * gstate.zoh2_sum[anc] + ch_zoh2;
+                gstate.cum_frames[anc] += n_chunk;
+                gstate.n_assigns[anc]++;
+                if (gstate.n_assigns[anc] == 1u)
+                {
+                    gstate.first_frame[anc] = total_in_frames;
+                }
                 total_g_rows        += n_chunk;
                 o_regime_k           = gstate.k_used;
+                o_regime_cur_k       = (int32_t) gstate.cur_k;
+            }
+        }
+
+        /* 2b. Publish live EOF/MEM + EOF/REG anchor table & append chunk-resolution history row. */
+        int32_t cur_hist_row = -1;
+        if (n_added > 0u)
+        {
+            double wk_now[EOFPF_REG_MAX_K];
+            double sh_now[EOFPF_REG_MAX_K];
+            double w_emp_now = (double) n_valid;
+            double w_tot_now = (double) n_valid;
+            if (use_gram)
+            {
+                eofpf_gram_compute_weights(&gstate, desc_now, (double) p_regime_kappa,
+                                           (double) p_regime_bw, wk_now, sh_now, &w_emp_now,
+                                           &w_tot_now);
+            }
+            else
+            {
+                memset(wk_now, 0, sizeof(wk_now));
+                memset(sh_now, 0, sizeof(sh_now));
+            }
+            float desc_mode = (img_reg.ID != -1 && img_reg.im != NULL)
+                                  ? 2.0f
+                                  : ((phys.has_layers || phys.has_wind_summary) ? 1.0f : 0.0f);
+            float w_pri_now = o_phys_active ? p_n_prior : 0.0f;
+
+            if (imgregtbl.ID != -1 && imgregtbl.im != NULL)
+            {
+                imgregtbl.md[0].write = 1;
+                float *tbl            = imgregtbl.im->array.F;
+                memset(tbl, 0, sizeof(float) * (size_t) EOFPF_REGTBL_COLS * EOFPF_REG_MAX_K);
+                if (use_gram)
+                {
+                    for (uint32_t k = 0; k < gstate.k_used && k < EOFPF_REG_MAX_K; k++)
+                    {
+                        float *row = &tbl[(size_t) k * EOFPF_REGTBL_COLS];
+                        double we  = gstate.w_eff[k];
+                        row[0]     = 1.0f;
+                        row[1]     = (float) gstate.desc[k][0];
+                        row[2]     = (float) gstate.desc[k][1];
+                        row[3]     = (float) gstate.desc[k][2];
+                        row[4]     = (float) gstate.desc[k][3];
+                        row[5]     = (float) we;
+                        row[6]     = (float) gstate.cum_frames[k];
+                        row[7]     = (float) wk_now[k];
+                        row[8]     = (float) sh_now[k];
+                        row[9]     = (we > 1.0e-9 && gstate.y2_sum[k] > 0.0)
+                                         ? (float) sqrt(gstate.y2_sum[k] / we)
+                                         : 0.0f;
+                        row[10]    = (we > 1.0e-9 && gstate.zoh2_sum[k] > 0.0)
+                                         ? (float) sqrt(gstate.zoh2_sum[k] / we)
+                                         : 0.0f;
+                        row[11]    = (float) gstate.n_assigns[k];
+                        row[12]    = (float) gstate.first_frame[k];
+                    }
+                }
+                imgregtbl.md[0].cnt0++;
+                imgregtbl.md[0].write = 0;
+            }
+
+            if (imgreghist.ID != -1 && imgreghist.im != NULL)
+            {
+                imgreghist.md[0].write = 1;
+                float *hbuf            = imgreghist.im->array.F;
+                if (reghist_cnt >= EOFPF_REGHIST_MAX)
+                {
+                    memmove(hbuf, &hbuf[EOFPF_REGHIST_COLS],
+                            sizeof(float) * (size_t) (EOFPF_REGHIST_MAX - 1u) * EOFPF_REGHIST_COLS);
+                    cur_hist_row = (int32_t) (EOFPF_REGHIST_MAX - 1u);
+                }
+                else
+                {
+                    cur_hist_row = (int32_t) reghist_cnt;
+                    reghist_cnt++;
+                }
+                float *hrow = &hbuf[(size_t) cur_hist_row * EOFPF_REGHIST_COLS];
+                memset(hrow, 0, sizeof(float) * EOFPF_REGHIST_COLS);
+                hrow[0]  = (float) total_in_frames;
+                hrow[1]  = (float) o_eof_active;
+                hrow[2]  = (float) (use_gram ? gstate.k_used : 0u);
+                hrow[3]  = (float) (use_gram ? (int32_t) gstate.cur_k : -1);
+                hrow[4]  = (float) desc_now[0];
+                hrow[5]  = (float) desc_now[1];
+                hrow[6]  = (float) desc_now[2];
+                hrow[7]  = (float) desc_now[3];
+                hrow[8]  = desc_mode;
+                hrow[9]  = (float) w_emp_now;
+                hrow[10] = w_pri_now;
+                hrow[11] = (float) w_tot_now;
+                hrow[12] = o_var_red_pct;
+                hrow[13] = o_var_red_oos;
+                hrow[14] = o_overfit_ratio;
+                hrow[15] = (float) o_wl_switches;
+                if (use_gram)
+                {
+                    for (uint32_t k = 0; k < gstate.k_used && k < EOFPF_REG_MAX_K; k++)
+                    {
+                        hrow[16u + k] = (float) sh_now[k];
+                        hrow[32u + k] = (float) gstate.w_eff[k];
+                    }
+                }
+                imgreghist.md[0].cnt0  = reghist_cnt;
+                imgreghist.md[0].write = 0;
+                o_reghist_rows         = reghist_cnt;
             }
         }
 
@@ -2202,6 +2366,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 }
                 tr /= (double) D;
 
+                uint32_t j_start = 0u;
+                if (s0 < n_diff_eff)
+                {
+                    j_start = ((n_diff_eff - s0) < b) ? (n_diff_eff - s0) : b;
+                }
+
                 double lam_rel_used = reg_init;
                 int    solved       = 0;
                 double n2_col[EOFPF_MAX_BLOCK];
@@ -2209,21 +2379,25 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
 
                 if (tr > 1.0e-26)
                 {
-                    double lam_rel = reg_init;
+                    double diag_floor = 1.0e-3 * tr;
+                    double lam_rel    = reg_init;
                     for (int attempt = 0; attempt < 12; attempt++)
                     {
                         memcpy(A_blk, G_blk, sizeof(double) * (size_t) D * D);
-                        double lam_abs = lam_rel * tr;
                         for (uint32_t i = 0; i < D; i++)
                         {
-                            A_blk[(size_t) i * D + i] += lam_abs;
+                            double gi = G_blk[(size_t) i * D + i];
+                            double di = (gi > diag_floor) ? gi : diag_floor;
+                            A_blk[(size_t) i * D + i] += lam_rel * di;
                         }
                         memcpy(W_blk, R_blk, sizeof(double) * (size_t) D * b);
                         if (p_zoh_ridge)
                         {
                             for (uint32_t j = 0; j < b; j++)
                             {
-                                W_blk[(size_t) j * b + j] += lam_abs;
+                                double gj = G_blk[(size_t) j * D + j];
+                                double dj = (gj > diag_floor) ? gj : diag_floor;
+                                W_blk[(size_t) j * b + j] += lam_rel * dj;
                             }
                         }
 
@@ -2244,6 +2418,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                             continue;
                         }
 
+                        uint32_t n_chk = 0u;
                         for (uint32_t j = 0; j < b; j++)
                         {
                             double n2 = 0.0;
@@ -2252,16 +2427,23 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                                 double wv = W_blk[(size_t) d * b + j];
                                 n2 += wv * wv;
                             }
-                            n2_col[j]    = n2;
-                            n2_sorted[j] = n2;
+                            n2_col[j] = n2;
+                            if (j >= j_start)
+                            {
+                                n2_sorted[n_chk++] = n2;
+                            }
                         }
-                        qsort(n2_sorted, b, sizeof(double), cmp_double_asc);
-                        uint32_t idx95 = (b > 1) ? (uint32_t) (0.95 * (double) (b - 1)) : 0;
-                        double   p95   = n2_sorted[idx95];
-                        double   mx    = n2_sorted[b - 1];
-
                         solved       = 1;
                         lam_rel_used = lam_rel;
+                        if (n_chk == 0u)
+                        {
+                            break;
+                        }
+                        qsort(n2_sorted, n_chk, sizeof(double), cmp_double_asc);
+                        uint32_t idx95 = (n_chk > 1u) ? (uint32_t) (0.95 * (double) (n_chk - 1u)) : 0u;
+                        double   p95   = n2_sorted[idx95];
+                        double   mx    = n2_sorted[n_chk - 1u];
+
                         if (p95 <= max_norm2 && mx <= 1.75 * max_norm2)
                         {
                             break;
@@ -2312,11 +2494,6 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 }
 
                 // Exact training-window residual: ||Y||_F^2 - 2 <W, R> + <W, G W>
-                uint32_t j_start = 0u;
-                if (s0 < n_diff_eff)
-                {
-                    j_start = ((n_diff_eff - s0) < b) ? (n_diff_eff - s0) : b;
-                }
                 cblas_dsymm(CblasRowMajor, CblasLeft, CblasLower, (int) D, (int) b, 1.0, G_blk,
                             (int) D, W_blk, (int) b, 0.0, GW, (int) b);
                 double w_den      = use_gram ? ((w_emp > 1.0) ? w_emp : 1.0) : (double) nrows;
@@ -2402,6 +2579,31 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     sum_var_zoh  += rem_zoh2 * inv_n;
                     sum_var_pred += rem_pred2 * inv_n;
                 }
+                else if (j_start < b && use_gram)
+                {
+                    double rem_y2  = 0.0;
+                    double wr_rem  = 0.0;
+                    double wGw_rem = 0.0;
+                    for (uint32_t j = j_start; j < b; j++)
+                    {
+                        rem_y2 += G_blk[(size_t) j * D + j];
+                    }
+                    for (uint32_t d = 0; d < D; d++)
+                    {
+                        for (uint32_t j = j_start; j < b; j++)
+                        {
+                            size_t idx = (size_t) d * b + j;
+                            wr_rem    += W_blk[idx] * R_blk[idx];
+                            wGw_rem   += W_blk[idx] * GW[idx];
+                        }
+                    }
+                    double rem_pred2 = rem_y2 - 2.0 * wr_rem + wGw_rem;
+                    if (rem_pred2 < 0.0)
+                    {
+                        rem_pred2 = 0.0;
+                    }
+                    sum_var_pred += rem_pred2 * inv_n_post;
+                }
 
                 // Pack block matrix into row-major [NBmode x (P*B)] staging array
                 for (uint32_t j = j_start; j < b; j++)
@@ -2482,8 +2684,9 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                                 (int) nrows_vel, 1.0, X_blk, (int) D_d, Y_blk, (int) b, 0.0, R_blk,
                                 (int) b);
 
-                    int    solved_v     = 0;
-                    double lam_v_abs_ok = 0.0;
+                    int    solved_v       = 0;
+                    double lam_v_rel_ok   = 0.0;
+                    double diag_floor_v   = 1.0e-3 * tr_d;
                     if (tr_d > 1.0e-26)
                     {
                         double lam_v = lam_rel_used * vel_rmult;
@@ -2494,10 +2697,11 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                         for (int attempt = 0; attempt < 10; attempt++)
                         {
                             memcpy(A_blk, G_blk, sizeof(double) * (size_t) D_d * D_d);
-                            double lam_abs = lam_v * tr_d;
                             for (uint32_t i = 0; i < D_d; i++)
                             {
-                                A_blk[(size_t) i * D_d + i] += lam_abs;
+                                double gi = G_blk[(size_t) i * D_d + i];
+                                double di = (gi > diag_floor_v) ? gi : diag_floor_v;
+                                A_blk[(size_t) i * D_d + i] += lam_v * di;
                             }
                             memcpy(W_blk, R_blk, sizeof(double) * (size_t) D_d * b);
                             lapack_int info = LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'L', (lapack_int) D_d,
@@ -2528,7 +2732,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                             qsort(n2_sorted, b, sizeof(double), cmp_double_asc);
                             uint32_t idx95 = (b > 1) ? (uint32_t) (0.95 * (double) (b - 1)) : 0;
                             solved_v       = 1;
-                            lam_v_abs_ok   = lam_abs;
+                            lam_v_rel_ok   = lam_v;
                             if (n2_sorted[idx95] <= vel_n2cap &&
                                 n2_sorted[b - 1] <= 1.75 * vel_n2cap)
                             {
@@ -2543,19 +2747,21 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     }
                     else
                     {
-                        /* Exact effective DOF df = D_d - lam_abs * tr((G + lam_abs I)^-1)
+                        /* Exact effective DOF df = D_d - tr(diag(lam_i) (G + diag(lam_i))^-1)
                          * for per-mode James-Stein velocity shrinkage (zeroes pure white noise
                          * and low-SNR faint-star high-order modes while keeping >98% of wind). */
                         double df_eff = (double) D_d;
                         if (LAPACKE_dpotri(LAPACK_ROW_MAJOR, 'L', (lapack_int) D_d, A_blk,
                                            (lapack_int) D_d) == 0)
                         {
-                            double tr_inv = 0.0;
+                            double tr_lam_inv = 0.0;
                             for (uint32_t i = 0; i < D_d; i++)
                             {
-                                tr_inv += A_blk[(size_t) i * D_d + i];
+                                double gi = G_blk[(size_t) i * D_d + i];
+                                double di = (gi > diag_floor_v) ? gi : diag_floor_v;
+                                tr_lam_inv += (lam_v_rel_ok * di) * A_blk[(size_t) i * D_d + i];
                             }
-                            df_eff = (double) D_d - lam_v_abs_ok * tr_inv;
+                            df_eff = (double) D_d - tr_lam_inv;
                             if (df_eff < 1.0)
                             {
                                 df_eff = 1.0;
@@ -2647,8 +2853,9 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             if (n_diff_eff > 0u)
             {
                 solve_diff_loworder(hist_x, hist_fm, use_fx, fx_t0, NBmode, n_diff_eff, n_valid, P,
-                                    P_diff_cfg, B, stride, lat_i, lat_a, 1, w_stage, &sum_var_ol,
-                                    &sum_var_zoh, &sum_var_pred, &sum_e_tot, &sum_e_off);
+                                    P_diff_cfg, B, stride, lat_i, lat_a, 1, w_stage,
+                                    use_gram ? NULL : &sum_var_ol, use_gram ? NULL : &sum_var_zoh,
+                                    &sum_var_pred, &sum_e_tot, &sum_e_off);
             }
 
             // Smooth cross-fade from diag AR(P_diag) bootstrap into cross-mode EOF
@@ -2708,6 +2915,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                                  ? (float) ((1.0 - sum_var_pred / sum_var_zoh) * 100.0)
                                  : 0.0f;
             o_offdiag_frac = (sum_e_tot > 1.0e-24) ? (float) (sum_e_off / sum_e_tot) : 0.0f;
+            if (cur_hist_row >= 0 && imgreghist.ID != -1 && imgreghist.im != NULL)
+            {
+                float *hrow = &imgreghist.im->array.F[(size_t) cur_hist_row * EOFPF_REGHIST_COLS];
+                hrow[1]     = (float) o_eof_active;
+                hrow[12]    = o_var_red_pct;
+            }
         }
         else if (do_diag)
         {
@@ -2783,6 +2996,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                                  ? (float) ((1.0 - sum_var_pred / sum_var_zoh) * 100.0)
                                  : 0.0f;
             o_offdiag_frac = 0.0f;
+            if (cur_hist_row >= 0 && imgreghist.ID != -1 && imgreghist.im != NULL)
+            {
+                float *hrow = &imgreghist.im->array.F[(size_t) cur_hist_row * EOFPF_REGHIST_COLS];
+                hrow[1]     = (float) o_eof_active;
+                hrow[12]    = o_var_red_pct;
+            }
         }
     }
     MILK_PROCINFO_END(self)

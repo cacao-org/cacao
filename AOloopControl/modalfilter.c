@@ -66,10 +66,19 @@ static uint32_t dynpsol_ntaps                         = 0;
 static uint32_t dynpsol_nmode                         = 0;
 static int32_t  ogprobe_enable                        = 0;
 static float    ogprobe_ampl                          = 0.002f;
+static uint32_t ogprobe_start                         = 0;
 static uint32_t ogprobe_nbmode                        = 64;
 static uint32_t ogprobe_stride                        = 1;
 static uint32_t ogprobe_hold                          = 3;
 static uint64_t ogprobe_seed                          = 0x506F6B654F47ULL;
+static int32_t  dmclip_enable                         = 0;
+static float    dmclip_maxstroke                      = 8.0f;
+static float    dmclip_gain                           = 0.38f;
+static uint32_t dmclip_start                          = 0;
+static char     dmclip_dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     dmclip_cmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static uint64_t dmclip_clip_frames                    = 0;
+static float    dmclip_peak_um                        = 0.0f;
 static int32_t  comptbuff                             = 0;
 static int32_t  autolim                               = 0;
 static float    autolimprobegain                      = 0.1f;
@@ -83,6 +92,8 @@ static int32_t  enablePF                              = 0;
 static uint32_t PF_NBblock                            = 0;
 static uint32_t PF_maxwaitus                          = 500;
 static float    PFmixcoeff                            = 1.0f;
+static float    PFleak                                = 0.0f;
+static uint32_t PFleak_start                          = 64;
 static uint64_t PF_timeout_cnt                        = 0;
 static int32_t  PF_mr_enable                          = 0;
 static float    PF_mr_velgain                         = 1.0f;
@@ -248,6 +259,19 @@ typedef struct
     // External DM modeval update detection
     IMGID    imgmodevalDMf;
     uint64_t imgmodevalDMfcnt0old;
+
+    // Actuator-stroke back-calculation anti-windup & clipped-DM PSOL
+    IMGID     imgDMclip;
+    IMGID     imgCMdm;
+    int       dmclip_ready;
+    int       dmclip_have_prev;
+    uint32_t  dmclip_npix;
+    uint64_t  dmclip_cm_cnt0;
+    float    *dmclip_inv_norm2;
+    float    *dmclip_raw;
+    float    *dmclip_aw;
+    uint32_t *dmclip_idx;
+    float    *dmclip_du;
 
 } MFILT_STATE;
 
@@ -488,6 +512,11 @@ static void modal_filter_cleanup(MFILT_STATE *state)
     free(state->psOL_probe);
     free(state->psOL_wfs);
     free(state->psOL_dm);
+    free(state->dmclip_inv_norm2);
+    free(state->dmclip_raw);
+    free(state->dmclip_aw);
+    free(state->dmclip_idx);
+    free(state->dmclip_du);
     free(state);
 }
 
@@ -569,6 +598,28 @@ static void solve_and_apply_testOL(PROCESSINFO *processinfo, FPS *fps, MFILT_STA
     }
     processinfo_WriteMessage_fmt(processinfo, "testOL lag=%.3ffr WFSf=%.3f",
                                  latencyhardwfr + latencysoftwfr, psol_WFSfact);
+}
+
+static void mfilt_refresh_dmclip_norms(MFILT_STATE *state, uint32_t NBmode)
+{
+    if (!state->dmclip_ready || state->imgCMdm.ID == -1 || state->imgCMdm.im == NULL)
+    {
+        return;
+    }
+    const float *cm   = state->imgCMdm.im->array.F;
+    uint32_t     npix = state->dmclip_npix;
+    for (uint32_t mi = 0; mi < NBmode; mi++)
+    {
+        const float *row = &cm[(size_t) mi * npix];
+        double       s   = 0.0;
+        for (uint32_t p = 0; p < npix; p++)
+        {
+            double v = (double) row[p];
+            s += v * v;
+        }
+        state->dmclip_inv_norm2[mi] = (s > 1.0e-12) ? (float) (1.0 / s) : 0.0f;
+    }
+    state->dmclip_cm_cnt0 = state->imgCMdm.md[0].cnt0;
 }
 
 /**
@@ -794,6 +845,9 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         memset(state->mvalDMOL, 0, sizeof(float) * NBmode);
         memset(state->ogprobecmd, 0, sizeof(float) * NBmode);
         state->ogprobe_hold_cnt = 0;
+        state->dmclip_have_prev = 0;
+        dmclip_clip_frames      = 0;
+        dmclip_peak_um          = 0.0f;
         imgout->md[0].write = 1;
         memset(imgout->array.F, 0, sizeof(float) * NBmode);
         processinfo_update_output_stream(processinfo, imgout, NULL);
@@ -906,11 +960,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             {
                 uint32_t eff_nb =
                     (ogprobe_nbmode > 0 && ogprobe_nbmode < NBmode) ? ogprobe_nbmode : NBmode;
-                uint32_t st = (ogprobe_stride >= 1) ? ogprobe_stride : 1;
+                uint32_t start = (ogprobe_start < eff_nb) ? ogprobe_start : eff_nb;
+                uint32_t st    = (ogprobe_stride >= 1) ? ogprobe_stride : 1;
                 const float *restrict pw = state->imgmogprobew.im->array.F;
                 memset(state->ogprobecmd, 0, sizeof(float) * NBmode);
                 uint64_t rng = state->ogprobe_rng;
-                for (uint32_t mi = 0; mi < eff_nb; mi += st)
+                for (uint32_t mi = start; mi < eff_nb; mi += st)
                 {
                     float w = pw[mi];
                     if (w == 0.0f)
@@ -934,6 +989,99 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             memset(state->ogprobecmd, 0, sizeof(float) * NBmode);
             state->ogprobe_hold_cnt = 0;
             state->ogprobe_was_on   = 0;
+        }
+
+        // Optional actuator-stroke back-calculation anti-windup & clipped-DM PSOL
+        int dmclip_active = 0;
+        if (dmclip_enable == 1 && dmclip_maxstroke > 0.0f && state->dmclip_ready &&
+            testOL == 0 && selfRMenable == 0 && state->imgDMclip.im->md[0].cnt0 > 0)
+        {
+            if (state->imgCMdm.md[0].cnt0 != state->dmclip_cm_cnt0)
+            {
+                mfilt_refresh_dmclip_norms(state, NBmode);
+            }
+            const float *restrict u_disp = state->imgDMclip.im->array.F;
+            const uint32_t npix          = state->dmclip_npix;
+            const float    umax          = dmclip_maxstroke;
+            uint32_t       nclip         = 0;
+            float          pk            = 0.0f;
+
+            for (uint32_t p = 0; p < npix; p++)
+            {
+                float u  = u_disp[p];
+                float au = fabsf(u);
+                if (au > pk)
+                {
+                    pk = au;
+                }
+                if (u > umax)
+                {
+                    state->dmclip_idx[nclip] = p;
+                    state->dmclip_du[nclip]  = umax - u;
+                    nclip++;
+                }
+                else if (u < -umax)
+                {
+                    state->dmclip_idx[nclip] = p;
+                    state->dmclip_du[nclip]  = -umax - u;
+                    nclip++;
+                }
+            }
+            if (pk > dmclip_peak_um)
+            {
+                dmclip_peak_um = pk;
+            }
+            if (nclip > 0)
+            {
+                dmclip_clip_frames++;
+                float g_aw = dmclip_gain;
+                if (g_aw < 0.0f)
+                {
+                    g_aw = 0.0f;
+                }
+                else if (g_aw > 0.50f)
+                {
+                    g_aw = 0.50f;
+                }
+                float g_psol = 1.5f * g_aw;
+                if (g_psol > 0.70f)
+                {
+                    g_psol = 0.70f;
+                }
+                const float *restrict cm        = state->imgCMdm.im->array.F;
+                const float *restrict inv_norm2 = state->dmclip_inv_norm2;
+                const uint32_t *restrict cidx   = state->dmclip_idx;
+                const float *restrict    cdu    = state->dmclip_du;
+                int prev_slot = (state->DMtstep - 1 + MFILT_NBDMTSTEP) % MFILT_NBDMTSTEP;
+                float *restrict dm_prev =
+                    (compOL == 1 && state->dmclip_have_prev)
+                        ? &state->mvalDMbuff[(size_t) prev_slot * NBmode]
+                        : NULL;
+
+                uint32_t m_start = (dmclip_start < NBmode) ? dmclip_start : NBmode;
+                for (uint32_t mi = 0; mi < m_start; mi++)
+                {
+                    state->dmclip_aw[mi] = 0.0f;
+                }
+                for (uint32_t mi = m_start; mi < NBmode; mi++)
+                {
+                    const float *restrict row = &cm[(size_t) mi * npix];
+                    float acc = 0.0f;
+                    for (uint32_t j = 0; j < nclip; j++)
+                    {
+                        acc += row[cidx[j]] * cdu[j];
+                    }
+                    float raw = acc * inv_norm2[mi];
+                    float aw  = g_aw * raw;
+                    state->dmclip_aw[mi] = aw;
+                    state->mvalDMc[mi]  += aw;
+                    if (dm_prev != NULL)
+                    {
+                        dm_prev[mi] += g_psol * raw;
+                    }
+                }
+                dmclip_active = (m_start < NBmode);
+            }
         }
 
         // Standard Modal Leaky-Integrator Step
@@ -1229,6 +1377,23 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                         // PSOL modevalOL/PF has +phi_turb sign in DM units; scale WFS zpo by 1/g
                         float wfs_to_dm = psol_WFSfact * mwfsf[mi];
                         float cmd_pf    = wfs_to_dm * zpo[mi] - mval_pf[mi];
+                        if (PFleak > 0.0f && mi >= PFleak_start)
+                        {
+                            float pf_mm = 1.0f - PFleak * (1.0f - mm[mi]);
+                            if (pf_mm < 0.0f)
+                            {
+                                pf_mm = 0.0f;
+                            }
+                            else if (pf_mm > 1.0f)
+                            {
+                                pf_mm = 1.0f;
+                            }
+                            cmd_pf *= pf_mm;
+                        }
+                        if (dmclip_active)
+                        {
+                            cmd_pf += state->dmclip_aw[mi];
+                        }
                         float dmc_new   = mixf * cmd_pf + (1.0f - mixf) * state->mvalDMc[mi];
                         float limit     = ml[mi];
                         if (dmc_new > limit)
@@ -1330,7 +1495,8 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                    sizeof(float) * NBmode);
             memcpy(&state->mvalDMvelbuff[(size_t) state->DMtstep * NBmode], state->mvalvelapply,
                    sizeof(float) * NBmode);
-            state->DMtstep = next_tstep;
+            state->DMtstep          = next_tstep;
+            state->dmclip_have_prev = 1;
 
             // Optional testOL identification step
             if (testOL == 1 && state->psOL_probe != NULL)
@@ -1696,6 +1862,8 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "enable online OG DM probe")     \
     X(".comp.ogprobe.ampl", &ogprobe_ampl, FPTYPE_FLOAT32, 0,                                     \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "online OG probe amplitude")     \
+    X(".comp.ogprobe.start", &ogprobe_start, FPTYPE_UINT32, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "first mode index probed")       \
     X(".comp.ogprobe.nbmode", &ogprobe_nbmode, FPTYPE_UINT32, 0,                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "leading modes probed (0=all)")  \
     X(".comp.ogprobe.stride", &ogprobe_stride, FPTYPE_UINT32, 0,                                  \
@@ -1704,6 +1872,26 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "frames per probe chip (>=1)")   \
     X(".comp.ogprobe.seed", &ogprobe_seed, FPTYPE_UINT64, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "PRNG seed for Rademacher OG probe")               \
+    X(".comp.dmclip.enable", &dmclip_enable, FPTYPE_ONOFF, 0,                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "enable DM actuator-stroke anti-windup & clipped-DM PSOL")                                  \
+    X(".comp.dmclip.maxstroke", &dmclip_maxstroke, FPTYPE_FLOAT32, 0,                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "symmetric DM actuator stroke rail [+/- um]")                                               \
+    X(".comp.dmclip.gain", &dmclip_gain, FPTYPE_FLOAT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "modal anti-windup pullback gain [0..0.5]")                                                 \
+    X(".comp.dmclip.start", &dmclip_start, FPTYPE_UINT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "first mode index pulled back by dmclip (protects low-order/petal modes)")                  \
+    X(".comp.dmclip.dmstream", dmclip_dmstream, FPTYPE_STREAMNAME, 0,                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "total DM disp stream to monitor")                 \
+    X(".comp.dmclip.cmstream", dmclip_cmstream, FPTYPE_STREAMNAME, 0,                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "DM modal basis cube (def: aolN_CMmodesDM)")       \
+    X(".comp.dmclip.clip_frames", &dmclip_clip_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,   \
+      "cumulative frames with >= 1 clipped DM actuator")                                          \
+    X(".comp.dmclip.peak_um", &dmclip_peak_um, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,          \
+      "peak |dmstream| actuator command seen [um]")                                               \
     X(".comp.tbuff", &comptbuff, FPTYPE_ONOFF, 0,                                                 \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "compute telemetry buffers")     \
     X(".comp.autolim", &autolim, FPTYPE_ONOFF, 0,                                                 \
@@ -1730,6 +1918,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "max wait time blks [us]")       \
     X(".PF.mixcoeff", &PFmixcoeff, FPTYPE_FLOAT32, 0,                                             \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mixing coeff")                  \
+    X(".PF.leak", &PFleak, FPTYPE_FLOAT32, 0,                                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "PF modal leak scale on (1 - mmult) (0=off, 1=match integrator)")                           \
+    X(".PF.leak_start", &PFleak_start, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "first mode index where PF.leak applies")                                                   \
     X(".PF.mr_enable", &PF_mr_enable, FPTYPE_ONOFF, 0,                                            \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "enable multi-rate trajectory output and exposure-averaged PSOL")                           \
@@ -1811,6 +2005,45 @@ static MILK_HOT errno_t modalfilter_compute(const MILK_RUNNABLE *self)
     IMGID imgout = stream_connect_create_2Df32(outmval, NBmode, 1);
 
     MFILT_STATE *state = modal_filter_init(NBmode);
+
+    // Optional DM actuator-stroke anti-windup streams (dm01disp + aolN_CMmodesDM)
+    state->imgDMclip.ID = -1;
+    state->imgCMdm.ID   = -1;
+    if (dmclip_dmstream[0] != '\0' && strcmp(dmclip_dmstream, "none") != 0)
+    {
+        state->imgDMclip = imgid_make_from_fpskey(dmclip_dmstream, dcfpsname, ".comp.dmclip.dmstream");
+        resolveIMGID(&state->imgDMclip, ERRMODE_NULL, dcimg, dcnimg);
+
+        char cm_name[STRINGMAXLEN_STREAMNAME];
+        if (dmclip_cmstream[0] != '\0' && strcmp(dmclip_cmstream, "none") != 0)
+        {
+            snprintf(cm_name, sizeof(cm_name), "%s", dmclip_cmstream);
+        }
+        else
+        {
+            WRITE_IMAGENAME(cm_name, "aol%lu_CMmodesDM", AOloopindex);
+        }
+        state->imgCMdm = imgid_make_from_fpskey(cm_name, dcfpsname, ".comp.dmclip.cmstream");
+        resolveIMGID(&state->imgCMdm, ERRMODE_NULL, dcimg, dcnimg);
+
+        if (state->imgDMclip.ID != -1 && state->imgCMdm.ID != -1 &&
+            state->imgCMdm.md[0].naxis == 3 && state->imgCMdm.md[0].size[2] == NBmode)
+        {
+            uint32_t dm_npix = (uint32_t) state->imgDMclip.md[0].nelement;
+            uint32_t cm_npix = state->imgCMdm.md[0].size[0] * state->imgCMdm.md[0].size[1];
+            if (dm_npix > 0 && dm_npix == cm_npix)
+            {
+                state->dmclip_npix      = dm_npix;
+                state->dmclip_inv_norm2 = (float *) calloc(NBmode, sizeof(float));
+                state->dmclip_raw       = (float *) calloc(NBmode, sizeof(float));
+                state->dmclip_aw        = (float *) calloc(NBmode, sizeof(float));
+                state->dmclip_idx       = (uint32_t *) calloc(dm_npix, sizeof(uint32_t));
+                state->dmclip_du        = (float *) calloc(dm_npix, sizeof(float));
+                state->dmclip_ready     = 1;
+                mfilt_refresh_dmclip_norms(state, NBmode);
+            }
+        }
+    }
 
     MILK_PROCINFO_INIT(self)
     MILK_PROCINFO_LOOPSTART(self)
