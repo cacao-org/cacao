@@ -10,4 +10,4 @@ Pyramid wavefront sensor processing tools for cacao.
 
 ## Dependencies
 
-- Implicit standard: `milkdata`, `ImageStreamIO`, `CLIcore`
+- Implicit standard: `milkdata`, `ImageStreamIO`, `milk_runnable.h`

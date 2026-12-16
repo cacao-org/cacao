@@ -20,4 +20,4 @@ Module responsible for `AOloopControl_DM` functionality.
 
 ## Dependencies
 
-- Implicit standard: `milkdata`, `ImageStreamIO`, `CLIcore`
+- Implicit standard: `milkdata`, `ImageStreamIO`, `milk_runnable.h`

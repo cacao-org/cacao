@@ -127,7 +127,7 @@ imageID AOloopControl_PredictiveControl_builPFloop_WatchInput(long loop,
     if (milk_data.processinfo == 1)
     {
         // CREATE PROCESSINFO ENTRY
-        // see processtools.c in module CommandLineInterface for details
+        // see libprocessinfo/processtools.h for details
         //
 
         char pinfoname[200]; // short name for the processinfo instance
