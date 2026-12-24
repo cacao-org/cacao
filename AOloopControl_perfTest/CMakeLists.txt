@@ -18,12 +18,12 @@ include_directories("${PROJECT_SOURCE_DIR}/src")
 include_directories("${PROJECT_SOURCE_DIR}/..")
 
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milkstatistic_static
-                         cacaoAOloopControl_static)
+                         cacaoAOloopControl_static milkCOREMODiofits_static)
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
 milk_add_fpsexec_stubs(${LIBNAME})
 
 # CUSTOM ===========
-target_link_libraries(${LIBNAME} PUBLIC milkstatistic cacaoAOloopControl)
+target_link_libraries(${LIBNAME} PUBLIC milkstatistic cacaoAOloopControl milkCOREMODiofits)
 # ==================
 
 install(FILES ${INCLUDEFILES} DESTINATION include/${SRCNAME})

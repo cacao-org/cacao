@@ -55,6 +55,11 @@ static char     p_outmimo[FUNCTION_PARAMETER_STRMAXLEN]   = "H_mimo.fits";
 static char     p_outdiag[FUNCTION_PARAMETER_STRMAXLEN]   = "H_diag.fits";
 static char     p_outstatic[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_outstep[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char     p_outmask[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char     p_inmodes[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char     p_outlatmode[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     p_outlatpix[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char     p_outlatdm[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static float    p_svdlim                                  = 1.0e-4f;
 static uint32_t p_ntaps                                   = 12;
 static float    p_phase_fr                                = -1.0f;
@@ -70,6 +75,15 @@ static uint32_t o_n_repaired         = 0;
 static float    o_dt_us              = 0.0f;
 static float    o_wfsfreq_hz         = 0.0f;
 static float    o_lat_centroid_fr    = 0.0f;
+static float    o_lat_mode_min_fr    = 0.0f;
+static float    o_lat_mode_max_fr    = 0.0f;
+static float    o_lat_mode_std_fr    = 0.0f;
+static uint32_t o_lat_pix_valid      = 0;
+static float    o_lat_pix_med_fr     = 0.0f;
+static float    o_lat_pix_std_fr     = 0.0f;
+static float    o_lat_pix_span_fr    = 0.0f;
+static float    o_lat_pix_gradx_fr   = 0.0f;
+static float    o_lat_pix_grady_fr   = 0.0f;
 static float    o_peak_overshoot_pct = 0.0f;
 static float    o_peak_offdiag_pct   = 0.0f;
 static float    o_tail_err_pct       = 0.0f;
@@ -91,6 +105,17 @@ static float    o_psol_mimo_pct      = 0.0f;
       "optional output 2D static RM M_cal [N_out, N_in]")                                         \
     X(".outstep", p_outstep, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "optional output sub-frame modal step cube")                                                \
+    X(".outmask", p_outmask, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "optional 2D FITS WFS mask for 2D pixel latency map")                                       \
+    X(".inmodes", p_inmodes, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "optional 3D FITS DM poke modes [dmx, dmy, N_in] for DM latency map")                      \
+    X(".outlatmode", p_outlatmode, FPTYPE_FITSFILENAME, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "optional output 1D per-mode sub-frame latency [N_in] [fr]")                                \
+    X(".outlatpix", p_outlatpix, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
+      "optional output WFS pixel latency map [wfsx,wfsy] or [N_out] [fr]")                        \
+    X(".outlatdm", p_outlatdm, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
+      "optional output 2D DM actuator latency map [dmx,dmy] [fr]")                                \
     X(".svdlim", &p_svdlim, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,           \
       "relative SVD truncation threshold for M_cal+")                                             \
     X(".n_taps", &p_ntaps, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,             \
@@ -114,6 +139,24 @@ static float    o_psol_mimo_pct      = 0.0f;
       "WFS frame rate [Hz]")                                                                      \
     X(".out.lat_centroid_fr", &o_lat_centroid_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
       "mean impulse centroid latency [WFS frames]")                                               \
+    X(".out.lat_mode_min_fr", &o_lat_mode_min_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "min per-mode sub-frame latency [WFS frames]")                                              \
+    X(".out.lat_mode_max_fr", &o_lat_mode_max_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "max per-mode sub-frame latency [WFS frames]")                                              \
+    X(".out.lat_mode_std_fr", &o_lat_mode_std_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "std dev of per-mode sub-frame latency [WFS frames]")                                       \
+    X(".out.lat_pix_valid", &o_lat_pix_valid, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "valid WFS pixels in spatial latency map")                                                  \
+    X(".out.lat_pix_med_fr", &o_lat_pix_med_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
+      "median WFS pixel latency [WFS frames]")                                                    \
+    X(".out.lat_pix_std_fr", &o_lat_pix_std_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
+      "std dev of WFS pixel latency [WFS frames]")                                                \
+    X(".out.lat_pix_span_fr", &o_lat_pix_span_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "P90-P10 WFS pixel latency span [WFS frames]")                                              \
+    X(".out.lat_pix_gradx_fr", &o_lat_pix_gradx_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,     \
+      "linear X WFS pixel latency gradient [fr/width]")                                           \
+    X(".out.lat_pix_grady_fr", &o_lat_pix_grady_fr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,     \
+      "linear Y WFS pixel latency gradient [fr/height]")                                          \
     X(".out.peak_overshoot_pct", &o_peak_overshoot_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT, \
       "mean peak diagonal step overshoot [%]")                                                    \
     X(".out.peak_offdiag_pct", &o_peak_offdiag_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,     \
@@ -142,11 +185,17 @@ typedef struct
     long   q0_bin;
     long   nbsubfr;
     long   nbrespfr;
+    long   wfsx;
+    long   wfsy;
+    long   dmx;
+    long   dmy;
     int    has_dt;
     int    has_wfsfreq;
     int    has_q0;
     int    has_nsub;
     int    has_nresp;
+    int    has_wfssize;
+    int    has_dmsize;
 } FDR_HDR;
 
 static void fdr_mkdir_parent(const char *path)
@@ -231,6 +280,25 @@ static int fdr_load_fits_f64(const char *raw_path,
         if (fits_read_key(fptr, TLONG, "NBRESPFR", &hdr_opt->nbrespfr, NULL, &kst) == 0)
         {
             hdr_opt->has_nresp = 1;
+        }
+        long wx = 0, wy = 0;
+        int  kx = 0, ky = 0;
+        if (fits_read_key(fptr, TLONG, "WFSSIZEX", &wx, NULL, &kx) == 0 &&
+            fits_read_key(fptr, TLONG, "WFSSIZEY", &wy, NULL, &ky) == 0 && wx > 0 && wy > 0)
+        {
+            hdr_opt->wfsx        = wx;
+            hdr_opt->wfsy        = wy;
+            hdr_opt->has_wfssize = 1;
+        }
+        long dx = 0, dy = 0;
+        kx = 0;
+        ky = 0;
+        if (fits_read_key(fptr, TLONG, "DMSIZEX", &dx, NULL, &kx) == 0 &&
+            fits_read_key(fptr, TLONG, "DMSIZEY", &dy, NULL, &ky) == 0 && dx > 0 && dy > 0)
+        {
+            hdr_opt->dmx        = dx;
+            hdr_opt->dmy        = dy;
+            hdr_opt->has_dmsize = 1;
         }
     }
 
@@ -356,6 +424,104 @@ static int fdr_write_fits_f32(const char  *raw_path,
     (void) p2tap;
     (void) pdiag;
     (void) pmimo;
+    return -1;
+#endif
+}
+
+static int fdr_cmp_double(const void *a, const void *b)
+{
+    double da = *(const double *) a;
+    double db = *(const double *) b;
+    return (da > db) - (da < db);
+}
+
+static int fdr_write_lat_fits_f32(const char  *raw_path,
+                                  const float *data,
+                                  int          naxis,
+                                  const long   naxes[3],
+                                  int          hmode,
+                                  long         n_mode,
+                                  double       wfsfreq,
+                                  double       dt_sec,
+                                  long         nbsubfr,
+                                  double       lat_cent,
+                                  double       lat_mmin,
+                                  double       lat_mmax,
+                                  double       lat_mstd,
+                                  long         lat_pval,
+                                  double       lat_pmed,
+                                  double       lat_pstd,
+                                  double       lat_pspn,
+                                  double       lat_pgrx,
+                                  double       lat_pgry)
+{
+    if (raw_path == NULL || raw_path[0] == '\0')
+    {
+        return 0;
+    }
+    const char *path = (raw_path[0] == '!') ? (raw_path + 1) : raw_path;
+    fdr_mkdir_parent(path);
+
+#ifdef USE_CFITSIO
+    char bang[1040];
+    snprintf(bang, sizeof(bang), "!%s", path);
+    fitsfile *fptr   = NULL;
+    int       status = 0;
+    if (fits_create_file(&fptr, bang, &status) != 0)
+    {
+        return -1;
+    }
+    long ax[3] = { naxes[0], naxes[1], naxes[2] };
+    if (fits_create_img(fptr, FLOAT_IMG, naxis, ax, &status) != 0)
+    {
+        fits_close_file(fptr, &status);
+        return -1;
+    }
+    LONGLONG nelem = 1;
+    for (int i = 0; i < naxis; i++)
+    {
+        nelem *= (LONGLONG) ax[i];
+    }
+    fits_write_img(fptr, TFLOAT, 1, nelem, (void *) data, &status);
+
+    long hm = (long) hmode;
+    fits_update_key(fptr, TLONG, "HMODE", &hm, "4=LATMODE 5=LATPIX 6=LATDM", &status);
+    fits_update_key(fptr, TLONG, "NMODE", &n_mode, "Input/modal dimension N_in", &status);
+    fits_update_key(fptr, TDOUBLE, "WFSFREQ", &wfsfreq, "WFS frame rate [Hz]", &status);
+    fits_update_key(fptr, TDOUBLE, "DT_SEC", &dt_sec, "Sub-frame bin width [s]", &status);
+    fits_update_key(fptr, TLONG, "NBSUBFR", &nbsubfr, "Sub-frame bins per WFS frame", &status);
+    fits_update_key(fptr, TDOUBLE, "LATCENT", &lat_cent, "Mean impulse centroid [WFS fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATMMIN", &lat_mmin, "Min per-mode latency [WFS fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATMMAX", &lat_mmax, "Max per-mode latency [WFS fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATMSTD", &lat_mstd, "Std per-mode latency [WFS fr]", &status);
+    fits_update_key(fptr, TLONG, "LATPVAL", &lat_pval, "Valid WFS pixels in latency map", &status);
+    fits_update_key(fptr, TDOUBLE, "LATPMED", &lat_pmed, "Median WFS pixel latency [fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATPSTD", &lat_pstd, "Std WFS pixel latency [fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATPSPN", &lat_pspn, "P90-P10 WFS pixel span [fr]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATPGRX", &lat_pgrx, "WFS X latency gradient [fr/W]", &status);
+    fits_update_key(fptr, TDOUBLE, "LATPGRY", &lat_pgry, "WFS Y latency gradient [fr/H]", &status);
+
+    fits_close_file(fptr, &status);
+    return (status == 0) ? 0 : -1;
+#else
+    (void) data;
+    (void) naxis;
+    (void) naxes;
+    (void) hmode;
+    (void) n_mode;
+    (void) wfsfreq;
+    (void) dt_sec;
+    (void) nbsubfr;
+    (void) lat_cent;
+    (void) lat_mmin;
+    (void) lat_mmax;
+    (void) lat_mstd;
+    (void) lat_pval;
+    (void) lat_pmed;
+    (void) lat_pstd;
+    (void) lat_pspn;
+    (void) lat_pgrx;
+    (void) lat_pgry;
     return -1;
 #endif
 }
@@ -682,9 +848,16 @@ static errno_t factordynrm_compute(const MILK_RUNNABLE *self)
     double *s_sub   = NULL;
     double *S_wfs   = NULL;
     double *H_truth = NULL;
-    double *H_mimo  = NULL;
-    double *H_diag  = NULL;
-    errno_t ret     = RETURN_FAILURE;
+    double  *H_mimo      = NULL;
+    double  *H_diag      = NULL;
+    double  *lat_mode    = NULL;
+    double  *lat_pix_1d  = NULL;
+    uint8_t *pix_ok      = NULL;
+    double  *mask_data   = NULL;
+    double  *inmod_data  = NULL;
+    float   *lat_pix_2d  = NULL;
+    float   *lat_dm_2d   = NULL;
+    errno_t  ret         = RETURN_FAILURE;
 
     MILK_PROCINFO_LOOPSTART(self);
     {
@@ -1106,6 +1279,334 @@ static errno_t factordynrm_compute(const MILK_RUNNABLE *self)
         float p2tap = 0.0f, pdiag = 0.0f, pmimo = 0.0f;
         fdr_bench_psol(H_truth, L_truth, H_mimo, H_diag, L_kern, n_in, &p2tap, &pdiag, &pmimo);
 
+        // Sub-frame physical centroid latencies (per-mode, per-WFS-pixel, and optional 2D DM map)
+        uint32_t n_post = (n_t > q0_bin) ? (n_t - q0_bin) : 0;
+        uint32_t lat_tail_fr = (p_tail_fr >= 1) ? p_tail_fr : 2;
+        uint32_t lat_tail_bins = lat_tail_fr * nbsubfr;
+        if (n_post > 0 && lat_tail_bins > n_post / 4)
+        {
+            lat_tail_bins = n_post / 4;
+        }
+        if (lat_tail_bins < 1)
+        {
+            lat_tail_bins = 1;
+        }
+        if (lat_tail_bins > n_post && n_post > 0)
+        {
+            lat_tail_bins = n_post;
+        }
+        double inv_nsub = 1.0 / (double) nbsubfr;
+
+        lat_mode   = (double *) calloc((size_t) n_in, sizeof(double));
+        lat_pix_1d = (double *) calloc((size_t) n_out, sizeof(double));
+        pix_ok     = (uint8_t *) calloc((size_t) n_out, sizeof(uint8_t));
+        if (!lat_mode || !lat_pix_1d || !pix_ok)
+        {
+            goto cleanup;
+        }
+
+        double lat_mode_min  = 0.0;
+        double lat_mode_max  = 0.0;
+        double lat_mode_mean = 0.0;
+        double lat_mode_std  = 0.0;
+        if (n_in > 0 && n_post > 0)
+        {
+            uint32_t n_valid_m = 0;
+            for (uint32_t m = 0; m < n_in; m++)
+            {
+                double stail = 0.0;
+                for (uint32_t q = n_post - lat_tail_bins; q < n_post; q++)
+                {
+                    stail += s_sub[(size_t) (q0_bin + q) * nn + (size_t) m * n_in + m];
+                }
+                stail /= (double) lat_tail_bins;
+                double lm = 0.0;
+                if (fabs(stail) > 0.1)
+                {
+                    for (uint32_t q = 0; q < n_post; q++)
+                    {
+                        double sv = s_sub[(size_t) (q0_bin + q) * nn + (size_t) m * n_in + m] / stail;
+                        lm += 1.0 - sv;
+                    }
+                    lm *= inv_nsub;
+                }
+                lat_mode[m] = lm;
+                if (n_valid_m == 0)
+                {
+                    lat_mode_min = lm;
+                    lat_mode_max = lm;
+                }
+                else
+                {
+                    if (lm < lat_mode_min)
+                    {
+                        lat_mode_min = lm;
+                    }
+                    if (lm > lat_mode_max)
+                    {
+                        lat_mode_max = lm;
+                    }
+                }
+                lat_mode_mean += lm;
+                n_valid_m++;
+            }
+            lat_mode_mean /= (double) n_in;
+            double var_m = 0.0;
+            for (uint32_t m = 0; m < n_in; m++)
+            {
+                double d = lat_mode[m] - lat_mode_mean;
+                var_m   += d * d;
+            }
+            lat_mode_std = sqrt(var_m / (double) n_in);
+        }
+
+        // Per-WFS-pixel sub-frame matched-filter latency
+        double *ep_arr = (double *) calloc((size_t) n_out, sizeof(double));
+        if (ep_arr == NULL)
+        {
+            goto cleanup;
+        }
+        double e_max = 0.0;
+        for (uint32_t p = 0; p < n_out; p++)
+        {
+            double ep = 0.0;
+            for (uint32_t m = 0; m < n_in; m++)
+            {
+                double v = m_stat[(size_t) m * n_out + p];
+                ep      += v * v;
+            }
+            ep_arr[p] = ep;
+            if (ep > e_max)
+            {
+                e_max = ep;
+            }
+        }
+        double max_lat_bound = (double) n_post * inv_nsub;
+        if (n_post > 0 && e_max > 1.0e-30)
+        {
+            double *sp_buf = (double *) malloc(sizeof(double) * (size_t) n_post);
+            if (sp_buf == NULL)
+            {
+                free(ep_arr);
+                goto cleanup;
+            }
+            for (uint32_t p = 0; p < n_out; p++)
+            {
+                double ep = ep_arr[p];
+                if (ep < 1.0e-4 * e_max)
+                {
+                    lat_pix_1d[p] = 0.0;
+                    pix_ok[p]     = 0;
+                    continue;
+                }
+                for (uint32_t q = 0; q < n_post; q++)
+                {
+                    const double *rrow = &r3_raw[(size_t) (q0_bin + q) * n_in * n_out];
+                    double        dot  = 0.0;
+                    for (uint32_t m = 0; m < n_in; m++)
+                    {
+                        dot += m_stat[(size_t) m * n_out + p] * rrow[(size_t) m * n_out + p];
+                    }
+                    sp_buf[q] = dot / ep;
+                }
+                double tail_p = 0.0;
+                for (uint32_t q = n_post - lat_tail_bins; q < n_post; q++)
+                {
+                    tail_p += sp_buf[q];
+                }
+                tail_p /= (double) lat_tail_bins;
+                if (tail_p > 0.1)
+                {
+                    double lp = 0.0;
+                    for (uint32_t q = 0; q < n_post; q++)
+                    {
+                        lp += 1.0 - sp_buf[q] / tail_p;
+                    }
+                    lp *= inv_nsub;
+                    if (isfinite(lp) && lp > -0.5 && lp < max_lat_bound)
+                    {
+                        lat_pix_1d[p] = lp;
+                        pix_ok[p]     = 1;
+                    }
+                }
+            }
+            free(sp_buf);
+        }
+        free(ep_arr);
+
+        // Optional 2D WFS coordinate mapping (via .outmask or WFSSIZEX/Y) + OLS plane gradient
+        int      have_wfs_2d = 0;
+        uint32_t wfsx        = 0;
+        uint32_t wfsy        = 0;
+        if (p_outmask[0] != '\0' && strcmp(p_outmask, "none") != 0 && strcmp(p_outmask, "null") != 0)
+        {
+            int  na_m    = 0;
+            long ax_m[3] = { 1, 1, 1 };
+            if (fdr_load_fits_f64(p_outmask, &mask_data, &na_m, ax_m, NULL) != 0 || na_m != 2 ||
+                ax_m[0] <= 0 || ax_m[1] <= 0)
+            {
+                fprintf(stderr, "factordynrm: invalid 2D outmask '%s'\n", p_outmask);
+                goto cleanup;
+            }
+            wfsx            = (uint32_t) ax_m[0];
+            wfsy            = (uint32_t) ax_m[1];
+            uint64_t npix2d = (uint64_t) wfsx * (uint64_t) wfsy;
+            uint32_t n_act  = 0;
+            for (uint64_t a = 0; a < npix2d; a++)
+            {
+                if (mask_data[a] > 0.5)
+                {
+                    n_act++;
+                }
+            }
+            if (n_act != n_out)
+            {
+                fprintf(stderr, "factordynrm: outmask '%s' active pixels %u != N_out %u\n",
+                        p_outmask, n_act, n_out);
+                goto cleanup;
+            }
+            lat_pix_2d = (float *) calloc((size_t) npix2d, sizeof(float));
+            if (lat_pix_2d == NULL)
+            {
+                goto cleanup;
+            }
+            uint32_t pidx = 0;
+            for (uint64_t a = 0; a < npix2d; a++)
+            {
+                if (mask_data[a] > 0.5)
+                {
+                    lat_pix_2d[a] = pix_ok[pidx] ? (float) lat_pix_1d[pidx] : 0.0f;
+                    pidx++;
+                }
+            }
+            have_wfs_2d = 1;
+        }
+        else if (hdr.has_wfssize && hdr.wfsx > 0 && hdr.wfsy > 0 &&
+                 (uint64_t) hdr.wfsx * (uint64_t) hdr.wfsy == (uint64_t) n_out)
+        {
+            wfsx       = (uint32_t) hdr.wfsx;
+            wfsy       = (uint32_t) hdr.wfsy;
+            lat_pix_2d = (float *) calloc((size_t) n_out, sizeof(float));
+            if (lat_pix_2d == NULL)
+            {
+                goto cleanup;
+            }
+            for (uint32_t p = 0; p < n_out; p++)
+            {
+                lat_pix_2d[p] = pix_ok[p] ? (float) lat_pix_1d[p] : 0.0f;
+            }
+            have_wfs_2d = 1;
+        }
+
+        uint32_t lat_p_valid = 0;
+        double   lat_p_med   = 0.0;
+        double   lat_p_std   = 0.0;
+        double   lat_p_span  = 0.0;
+        double   lat_p_gradx = 0.0;
+        double   lat_p_grady = 0.0;
+        {
+            double *pvals = (double *) malloc(sizeof(double) * (size_t) n_out);
+            double *pxc   = (double *) malloc(sizeof(double) * (size_t) n_out);
+            double *pyc   = (double *) malloc(sizeof(double) * (size_t) n_out);
+            if (!pvals || !pxc || !pyc)
+            {
+                free(pvals);
+                free(pxc);
+                free(pyc);
+                goto cleanup;
+            }
+            if (have_wfs_2d && mask_data != NULL)
+            {
+                uint64_t npix2d = (uint64_t) wfsx * (uint64_t) wfsy;
+                uint32_t pidx   = 0;
+                for (uint64_t a = 0; a < npix2d; a++)
+                {
+                    if (mask_data[a] > 0.5)
+                    {
+                        if (pix_ok[pidx])
+                        {
+                            pvals[lat_p_valid] = lat_pix_1d[pidx];
+                            pxc[lat_p_valid]   = (double) (a % wfsx);
+                            pyc[lat_p_valid]   = (double) (a / wfsx);
+                            lat_p_valid++;
+                        }
+                        pidx++;
+                    }
+                }
+            }
+            else
+            {
+                for (uint32_t p = 0; p < n_out; p++)
+                {
+                    if (pix_ok[p])
+                    {
+                        pvals[lat_p_valid] = lat_pix_1d[p];
+                        if (have_wfs_2d)
+                        {
+                            pxc[lat_p_valid] = (double) (p % wfsx);
+                            pyc[lat_p_valid] = (double) (p / wfsx);
+                        }
+                        lat_p_valid++;
+                    }
+                }
+            }
+            if (lat_p_valid > 0)
+            {
+                double mean_p = 0.0, mean_x = 0.0, mean_y = 0.0;
+                for (uint32_t i = 0; i < lat_p_valid; i++)
+                {
+                    mean_p += pvals[i];
+                    if (have_wfs_2d)
+                    {
+                        mean_x += pxc[i];
+                        mean_y += pyc[i];
+                    }
+                }
+                mean_p /= (double) lat_p_valid;
+                mean_x /= (double) lat_p_valid;
+                mean_y /= (double) lat_p_valid;
+
+                double var_p = 0.0, sxx = 0.0, syy = 0.0, sxy = 0.0, sxt = 0.0, syt = 0.0;
+                for (uint32_t i = 0; i < lat_p_valid; i++)
+                {
+                    double dt = pvals[i] - mean_p;
+                    var_p    += dt * dt;
+                    if (have_wfs_2d)
+                    {
+                        double dx = pxc[i] - mean_x;
+                        double dy = pyc[i] - mean_y;
+                        sxx      += dx * dx;
+                        syy      += dy * dy;
+                        sxy      += dx * dy;
+                        sxt      += dx * dt;
+                        syt      += dy * dt;
+                    }
+                }
+                lat_p_std = sqrt(var_p / (double) lat_p_valid);
+                if (have_wfs_2d && lat_p_valid >= 3)
+                {
+                    double det = sxx * syy - sxy * sxy;
+                    if (fabs(det) > 1.0e-12)
+                    {
+                        double bx   = (syy * sxt - sxy * syt) / det;
+                        double by   = (sxx * syt - sxy * sxt) / det;
+                        lat_p_gradx = (wfsx > 1u) ? (bx * (double) (wfsx - 1u)) : 0.0;
+                        lat_p_grady = (wfsy > 1u) ? (by * (double) (wfsy - 1u)) : 0.0;
+                    }
+                }
+                qsort(pvals, (size_t) lat_p_valid, sizeof(double), fdr_cmp_double);
+                lat_p_med = (lat_p_valid % 2u == 1u)
+                                ? pvals[lat_p_valid / 2u]
+                                : 0.5 * (pvals[lat_p_valid / 2u - 1u] + pvals[lat_p_valid / 2u]);
+                size_t i10 = (size_t) floor(0.10 * (double) (lat_p_valid - 1u));
+                size_t i90 = (size_t) floor(0.90 * (double) (lat_p_valid - 1u));
+                lat_p_span = pvals[i90] - pvals[i10];
+            }
+            free(pvals);
+            free(pxc);
+            free(pyc);
+        }
+
         // Populate FPS outputs and sync back to FPS SHM
         o_n_in               = n_in;
         o_n_out              = n_out;
@@ -1115,6 +1616,15 @@ static errno_t factordynrm_compute(const MILK_RUNNABLE *self)
         o_dt_us              = (float) (dt_sec * 1.0e6);
         o_wfsfreq_hz         = (float) wfsfreq;
         o_lat_centroid_fr    = (float) lat_cent;
+        o_lat_mode_min_fr    = (float) lat_mode_min;
+        o_lat_mode_max_fr    = (float) lat_mode_max;
+        o_lat_mode_std_fr    = (float) lat_mode_std;
+        o_lat_pix_valid      = lat_p_valid;
+        o_lat_pix_med_fr     = (float) lat_p_med;
+        o_lat_pix_std_fr     = (float) lat_p_std;
+        o_lat_pix_span_fr    = (float) lat_p_span;
+        o_lat_pix_gradx_fr   = (float) lat_p_gradx;
+        o_lat_pix_grady_fr   = (float) lat_p_grady;
         o_peak_overshoot_pct = (float) mean_ov;
         o_peak_offdiag_pct   = (float) peak_off;
         o_tail_err_pct       = (float) tail_err_pct;
@@ -1224,6 +1734,177 @@ static errno_t factordynrm_compute(const MILK_RUNNABLE *self)
             }
         }
 
+        if (wr_rc == 0 && p_outlatmode[0] != '\0')
+        {
+            float *flm = (float *) malloc(sizeof(float) * (size_t) n_in);
+            if (flm != NULL)
+            {
+                for (uint32_t m = 0; m < n_in; m++)
+                {
+                    flm[m] = (float) lat_mode[m];
+                }
+                long ax_lm[3] = { (long) n_in, 1, 1 };
+                if (fdr_write_lat_fits_f32(p_outlatmode, flm, 1, ax_lm, 4, (long) n_in, wfsfreq,
+                                           dt_sec, (long) nbsubfr, lat_cent, lat_mode_min,
+                                           lat_mode_max, lat_mode_std, (long) lat_p_valid,
+                                           lat_p_med, lat_p_std, lat_p_span, lat_p_gradx,
+                                           lat_p_grady) != 0)
+                {
+                    wr_rc = -1;
+                }
+                free(flm);
+            }
+            else
+            {
+                wr_rc = -1;
+            }
+        }
+
+        if (wr_rc == 0 && p_outlatpix[0] != '\0')
+        {
+            if (have_wfs_2d && lat_pix_2d != NULL)
+            {
+                long ax_lp2[3] = { (long) wfsx, (long) wfsy, 1 };
+                if (fdr_write_lat_fits_f32(p_outlatpix, lat_pix_2d, 2, ax_lp2, 5, (long) n_in,
+                                           wfsfreq, dt_sec, (long) nbsubfr, lat_cent, lat_mode_min,
+                                           lat_mode_max, lat_mode_std, (long) lat_p_valid,
+                                           lat_p_med, lat_p_std, lat_p_span, lat_p_gradx,
+                                           lat_p_grady) != 0)
+                {
+                    wr_rc = -1;
+                }
+            }
+            else
+            {
+                float *flp1 = (float *) malloc(sizeof(float) * (size_t) n_out);
+                if (flp1 != NULL)
+                {
+                    for (uint32_t p = 0; p < n_out; p++)
+                    {
+                        flp1[p] = pix_ok[p] ? (float) lat_pix_1d[p] : 0.0f;
+                    }
+                    long ax_lp1[3] = { (long) n_out, 1, 1 };
+                    if (fdr_write_lat_fits_f32(p_outlatpix, flp1, 1, ax_lp1, 5, (long) n_in,
+                                               wfsfreq, dt_sec, (long) nbsubfr, lat_cent,
+                                               lat_mode_min, lat_mode_max, lat_mode_std,
+                                               (long) lat_p_valid, lat_p_med, lat_p_std, lat_p_span,
+                                               lat_p_gradx, lat_p_grady) != 0)
+                    {
+                        wr_rc = -1;
+                    }
+                    free(flp1);
+                }
+                else
+                {
+                    wr_rc = -1;
+                }
+            }
+        }
+
+        if (wr_rc == 0 && p_outlatdm[0] != '\0')
+        {
+            uint32_t dmx = 0, dmy = 0;
+            if (p_inmodes[0] != '\0' && strcmp(p_inmodes, "none") != 0 &&
+                strcmp(p_inmodes, "null") != 0)
+            {
+                int  na_i    = 0;
+                long ax_i[3] = { 1, 1, 1 };
+                if (fdr_load_fits_f64(p_inmodes, &inmod_data, &na_i, ax_i, NULL) != 0 ||
+                    na_i != 3 || ax_i[0] <= 0 || ax_i[1] <= 0 || (uint32_t) ax_i[2] != n_in)
+                {
+                    fprintf(stderr,
+                            "factordynrm: invalid 3D inmodes '%s' (expected [dmx, dmy, %u])\n",
+                            p_inmodes, n_in);
+                    wr_rc = -1;
+                }
+                else
+                {
+                    dmx            = (uint32_t) ax_i[0];
+                    dmy            = (uint32_t) ax_i[1];
+                    uint64_t n_act = (uint64_t) dmx * (uint64_t) dmy;
+                    lat_dm_2d      = (float *) calloc((size_t) n_act, sizeof(float));
+                    double *w_act  = (double *) calloc((size_t) n_act, sizeof(double));
+                    if (!lat_dm_2d || !w_act)
+                    {
+                        free(w_act);
+                        wr_rc = -1;
+                    }
+                    else
+                    {
+                        double w_max = 0.0;
+                        for (uint64_t a = 0; a < n_act; a++)
+                        {
+                            double w = 0.0;
+                            for (uint32_t m = 0; m < n_in; m++)
+                            {
+                                double b = inmod_data[(size_t) m * n_act + a];
+                                w       += b * b;
+                            }
+                            w_act[a] = w;
+                            if (w > w_max)
+                            {
+                                w_max = w;
+                            }
+                        }
+                        if (w_max > 0.0)
+                        {
+                            for (uint64_t a = 0; a < n_act; a++)
+                            {
+                                if (w_act[a] > 1.0e-6 * w_max)
+                                {
+                                    double num = 0.0;
+                                    for (uint32_t m = 0; m < n_in; m++)
+                                    {
+                                        double b = inmod_data[(size_t) m * n_act + a];
+                                        num     += (b * b) * lat_mode[m];
+                                    }
+                                    lat_dm_2d[a] = (float) (num / w_act[a]);
+                                }
+                            }
+                        }
+                        free(w_act);
+                    }
+                }
+            }
+            else if (hdr.has_dmsize && hdr.dmx > 0 && hdr.dmy > 0 &&
+                     (uint64_t) hdr.dmx * (uint64_t) hdr.dmy == (uint64_t) n_in)
+            {
+                dmx       = (uint32_t) hdr.dmx;
+                dmy       = (uint32_t) hdr.dmy;
+                lat_dm_2d = (float *) malloc(sizeof(float) * (size_t) n_in);
+                if (lat_dm_2d == NULL)
+                {
+                    wr_rc = -1;
+                }
+                else
+                {
+                    for (uint32_t a = 0; a < n_in; a++)
+                    {
+                        lat_dm_2d[a] = (float) lat_mode[a];
+                    }
+                }
+            }
+            else
+            {
+                fprintf(stderr,
+                        "factordynrm: outlatdm requires .inmodes [dmx,dmy,N_in] or zonal DMSIZEX*DMSIZEY==N_in\n");
+                wr_rc = -1;
+            }
+
+            if (wr_rc == 0 && lat_dm_2d != NULL)
+            {
+                long ax_dm[3] = { (long) dmx, (long) dmy, 1 };
+                if (fdr_write_lat_fits_f32(p_outlatdm, lat_dm_2d, 2, ax_dm, 6, (long) n_in,
+                                           wfsfreq, dt_sec, (long) nbsubfr, lat_cent, lat_mode_min,
+                                           lat_mode_max, lat_mode_std, (long) lat_p_valid,
+                                           lat_p_med, lat_p_std, lat_p_span, lat_p_gradx,
+                                           lat_p_grady) != 0)
+                {
+                    wr_rc = -1;
+                }
+            }
+        }
+
         if (processinfo != NULL)
         {
             processinfo_WriteMessage_fmt(
@@ -1250,6 +1931,13 @@ static errno_t factordynrm_compute(const MILK_RUNNABLE *self)
         free(H_truth);
         free(H_mimo);
         free(H_diag);
+        free(lat_mode);
+        free(lat_pix_1d);
+        free(pix_ok);
+        free(mask_data);
+        free(inmod_data);
+        free(lat_pix_2d);
+        free(lat_dm_2d);
         break;
     }
     MILK_PROCINFO_END(self);

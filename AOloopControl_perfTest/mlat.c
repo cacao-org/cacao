@@ -9,6 +9,7 @@
 
 
 #include <math.h>
+#include <stdlib.h>
 #include <time.h>
 
 #include "milk_runnable.h"
@@ -44,6 +45,14 @@ static int32_t  saveraw                                 = 0;
 static int32_t  saveseq                                 = 0;
 static uint32_t seqNBframe                              = 100;
 static float    seqdtframe                              = 0.1f;
+static int32_t  savepixlat                              = 1;
+static float    pixlat_snrmin                           = 5.0f;
+static uint32_t pixlat_valid                            = 0;
+static float    pixlat_med                              = 0.0f;
+static float    pixlat_std                              = 0.0f;
+static float    pixlat_span                             = 0.0f;
+static float    pixlat_gradx                            = 0.0f;
+static float    pixlat_grady                            = 0.0f;
 
 
 /* ================================================================
@@ -77,7 +86,24 @@ static float    seqdtframe                              = 0.1f;
     X(".option.seqNBframe", &seqNBframe, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT,                  \
       "Number of frames in seq cube")                                                             \
     X(".option.seqdtfr", &seqdtframe, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
-      "seq cube time resolution [fr]")
+      "seq cube time resolution [fr]")                                                            \
+    X(".option.savepixlat", &savepixlat, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
+      "Save 2D WFS pixel latency & SNR maps")                                                    \
+    X(".option.pixlat_snrmin", &pixlat_snrmin, FPTYPE_FLOAT32, 0,                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "Min matched-filter SNR for valid pixel latency")                                           \
+    X(".out.pixlat_valid", &pixlat_valid, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
+      "Valid high-SNR WFS pixels in latency map")                                                 \
+    X(".out.pixlat_med", &pixlat_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
+      "Median per-pixel WFS latency [frame]")                                                     \
+    X(".out.pixlat_std", &pixlat_std, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
+      "Std dev of per-pixel WFS latency [frame]")                                                 \
+    X(".out.pixlat_span", &pixlat_span, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
+      "P90-P10 per-pixel WFS latency span [frame]")                                               \
+    X(".out.pixlat_gradx", &pixlat_gradx, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "Linear X pixel latency gradient [fr/width]")                                               \
+    X(".out.pixlat_grady", &pixlat_grady, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "Linear Y pixel latency gradient [fr/height]")
 
 
 MILK_PARAMS_DEFINE(mlat, FPS_PARAMS);
@@ -88,6 +114,403 @@ static void mlat_setdm(PROCESSINFO *processinfo, IMGID *imgdm, imageID IDsrc)
 {
     memcpy(imgdm->im->array.F, dcimg[IDsrc].array.F, sizeof(float) * imgdm->md->nelement);
     processinfo_update_output_stream(processinfo, imgdm->im, NULL);
+}
+
+
+static int mlat_cmp_double(const void *a, const void *b)
+{
+    double da = *(const double *) a;
+    double db = *(const double *) b;
+    return (da > db) - (da < db);
+}
+
+
+/**
+ * @brief Compute 2D per-WFS-pixel latency and matched-filter SNR maps from imgdiffseq.
+ *
+ * Applies a unit-exposure triangular matched filter K(d) = max(0, 1 - |tau - tau_k|) over
+ * populated sub-frame bins, refines peak lag with 3-point quadratic interpolation, gates by SNR,
+ * computes summary statistics (median, std, P90-P10 span, linear X/Y gradients), and saves
+ * 2D FITS maps ("mlat-pixlat", "mlat-pixlat-snr") when enabled.
+ */
+static void mlat_compute_pixlat_map(const float  *diffseq,
+                                    const float  *diffseqkkcnt,
+                                    const double *diffseq_tsum,
+                                    uint32_t      wfsx,
+                                    uint32_t      wfsy,
+                                    long          diffseqsize,
+                                    float         diffseqdtframe,
+                                    double        framerateHz_init,
+                                    float         framerateHz_val,
+                                    float         snr_min,
+                                    int32_t       save_map,
+                                    FUNCTION_PARAMETER_STRUCT *fpsptr)
+{
+    pixlat_valid = 0;
+    pixlat_med   = 0.0f;
+    pixlat_std   = 0.0f;
+    pixlat_span  = 0.0f;
+    pixlat_gradx = 0.0f;
+    pixlat_grady = 0.0f;
+
+    uint64_t wfssize = (uint64_t) wfsx * (uint64_t) wfsy;
+    if (diffseq == NULL || diffseqkkcnt == NULL || diffseq_tsum == NULL || wfssize == 0 ||
+        diffseqsize < 3 || framerateHz_val <= 0.0f)
+    {
+        return;
+    }
+
+    double fr_init = (framerateHz_init > 0.0) ? framerateHz_init : (double) framerateHz_val;
+    double fr_rate = (double) framerateHz_val;
+    double dt_nom  = (double) diffseqdtframe * (fr_rate / fr_init);
+    long   nbins   = diffseqsize;
+
+    double  *tau_bin  = (double *) calloc((size_t) nbins, sizeof(double));
+    uint8_t *pop      = (uint8_t *) calloc((size_t) nbins, sizeof(uint8_t));
+    long    *pop_idx  = (long *) calloc((size_t) nbins, sizeof(long));
+    double  *wsum     = (double *) calloc((size_t) nbins, sizeof(double));
+    long    *j_lo     = (long *) calloc((size_t) nbins, sizeof(long));
+    long    *j_hi     = (long *) calloc((size_t) nbins, sizeof(long));
+    double  *mf       = (double *) calloc((size_t) nbins, sizeof(double));
+    double  *pk_abs   = (double *) calloc((size_t) wfssize, sizeof(double));
+    double  *t_lat    = (double *) calloc((size_t) wfssize, sizeof(double));
+    double  *bg_rms   = (double *) calloc((size_t) wfssize, sizeof(double));
+    float   *pix_lat  = (float *) calloc((size_t) wfssize, sizeof(float));
+    float   *pix_snr  = (float *) calloc((size_t) wfssize, sizeof(float));
+
+    if (!tau_bin || !pop || !pop_idx || !wsum || !j_lo || !j_hi || !mf || !pk_abs || !t_lat ||
+        !bg_rms || !pix_lat || !pix_snr)
+    {
+        free(tau_bin);
+        free(pop);
+        free(pop_idx);
+        free(wsum);
+        free(j_lo);
+        free(j_hi);
+        free(mf);
+        free(pk_abs);
+        free(t_lat);
+        free(bg_rms);
+        free(pix_lat);
+        free(pix_snr);
+        return;
+    }
+
+    long n_pop = 0;
+    for (long k = 0; k < nbins; k++)
+    {
+        if (diffseqkkcnt[k] > 0.5f)
+        {
+            pop[k]           = 1u;
+            tau_bin[k]       = (diffseq_tsum[k] / (double) diffseqkkcnt[k]) * fr_rate;
+            pop_idx[n_pop++] = k;
+        }
+        else
+        {
+            tau_bin[k] = ((double) k + 0.5) * dt_nom;
+        }
+    }
+
+    if (n_pop < 3)
+    {
+        free(tau_bin);
+        free(pop);
+        free(pop_idx);
+        free(wsum);
+        free(j_lo);
+        free(j_hi);
+        free(mf);
+        free(pk_abs);
+        free(t_lat);
+        free(bg_rms);
+        free(pix_lat);
+        free(pix_snr);
+        return;
+    }
+
+    // Precompute triangular matched-filter support and normalization per populated bin
+    for (long k = 0; k < nbins; k++)
+    {
+        j_lo[k] = nbins;
+        j_hi[k] = -1;
+        wsum[k] = 0.0;
+        if (!pop[k])
+        {
+            continue;
+        }
+        double tk = tau_bin[k];
+        for (long j = 0; j < nbins; j++)
+        {
+            if (!pop[j])
+            {
+                continue;
+            }
+            double w = 1.0 - fabs(tau_bin[j] - tk);
+            if (w > 0.0)
+            {
+                if (j < j_lo[k])
+                {
+                    j_lo[k] = j;
+                }
+                if (j > j_hi[k])
+                {
+                    j_hi[k] = j;
+                }
+                wsum[k] += w;
+            }
+        }
+    }
+
+    double max_pk_abs = 0.0;
+    for (uint64_t ii = 0; ii < wfssize; ii++)
+    {
+        double best_abs = -1.0;
+        long   p_pk     = -1;
+
+        for (long p = 0; p < n_pop; p++)
+        {
+            long k = pop_idx[p];
+            if (wsum[k] <= 0.5)
+            {
+                mf[k] = 0.0;
+                continue;
+            }
+            double tk  = tau_bin[k];
+            double acc = 0.0;
+            for (long j = j_lo[k]; j <= j_hi[k]; j++)
+            {
+                if (!pop[j])
+                {
+                    continue;
+                }
+                double w = 1.0 - fabs(tau_bin[j] - tk);
+                if (w > 0.0)
+                {
+                    acc += w * (double) diffseq[(size_t) j * wfssize + ii];
+                }
+            }
+            mf[k]     = acc / wsum[k];
+            double av = fabs(mf[k]);
+            if (av > best_abs)
+            {
+                best_abs = av;
+                p_pk     = p;
+            }
+        }
+
+        if (p_pk < 0 || best_abs <= 0.0)
+        {
+            continue;
+        }
+
+        long   k_pk     = pop_idx[p_pk];
+        double t_center = tau_bin[k_pk];
+        double sgn      = (mf[k_pk] >= 0.0) ? 1.0 : -1.0;
+        double t_ref    = t_center;
+
+        // 3-point non-uniform quadratic vertex over neighboring populated bins
+        if (p_pk > 0 && p_pk + 1 < n_pop)
+        {
+            long   k0 = pop_idx[p_pk - 1];
+            long   k1 = k_pk;
+            long   k2 = pop_idx[p_pk + 1];
+            double t0 = tau_bin[k0];
+            double t1 = tau_bin[k1];
+            double t2 = tau_bin[k2];
+            double y0 = sgn * mf[k0];
+            double y1 = sgn * mf[k1];
+            double y2 = sgn * mf[k2];
+            if (t0 < t1 && t1 < t2 && (t2 - t0) > 1.0e-9 && y1 >= y0 && y1 >= y2)
+            {
+                double d01 = (y1 - y0) / (t1 - t0);
+                double d12 = (y2 - y1) / (t2 - t1);
+                double a   = (d12 - d01) / (t2 - t0);
+                if (a < -1.0e-15)
+                {
+                    double tstar = 0.5 * (t0 + t1) - d01 / (2.0 * a);
+                    if (tstar < t0)
+                    {
+                        tstar = t0;
+                    }
+                    if (tstar > t2)
+                    {
+                        tstar = t2;
+                    }
+                    t_ref = tstar;
+                }
+            }
+        }
+
+        // Background RMS outside +/- 2.0 frames (fallback > 1.25 frames if sparse)
+        double bg_ss  = 0.0;
+        long   bg_cnt = 0;
+        for (long p = 0; p < n_pop; p++)
+        {
+            long k = pop_idx[p];
+            if (wsum[k] > 0.5 && fabs(tau_bin[k] - t_center) > 2.0)
+            {
+                bg_ss += mf[k] * mf[k];
+                bg_cnt++;
+            }
+        }
+        if (bg_cnt < 5)
+        {
+            bg_ss  = 0.0;
+            bg_cnt = 0;
+            for (long p = 0; p < n_pop; p++)
+            {
+                long k = pop_idx[p];
+                if (wsum[k] > 0.5 && fabs(tau_bin[k] - t_center) > 1.25)
+                {
+                    bg_ss += mf[k] * mf[k];
+                    bg_cnt++;
+                }
+            }
+        }
+
+        pk_abs[ii] = best_abs;
+        t_lat[ii]  = t_ref;
+        bg_rms[ii] = (bg_cnt > 0) ? sqrt(bg_ss / (double) bg_cnt) : 0.0;
+        if (best_abs > max_pk_abs)
+        {
+            max_pk_abs = best_abs;
+        }
+    }
+
+    double *valid_vals = (double *) malloc(sizeof(double) * (size_t) wfssize);
+    double *valid_x    = (double *) malloc(sizeof(double) * (size_t) wfssize);
+    double *valid_y    = (double *) malloc(sizeof(double) * (size_t) wfssize);
+    uint32_t n_val     = 0;
+
+    if (valid_vals && valid_x && valid_y)
+    {
+        for (uint64_t ii = 0; ii < wfssize; ii++)
+        {
+            if (max_pk_abs <= 1.0e-20 || pk_abs[ii] < 2.0e-2 * max_pk_abs)
+            {
+                pix_snr[ii] = 0.0f;
+                pix_lat[ii] = 0.0f;
+                continue;
+            }
+            double snr  = (bg_rms[ii] > 1.0e-12 * pk_abs[ii]) ? (pk_abs[ii] / bg_rms[ii]) : 1.0e6;
+            pix_snr[ii] = (float) snr;
+            if (snr >= (double) snr_min && isfinite(t_lat[ii]) && t_lat[ii] > 0.0)
+            {
+                pix_lat[ii]         = (float) t_lat[ii];
+                valid_vals[n_val]   = t_lat[ii];
+                valid_x[n_val]      = (double) (ii % wfsx);
+                valid_y[n_val]      = (double) (ii / wfsx);
+                n_val++;
+            }
+            else
+            {
+                pix_lat[ii] = 0.0f;
+            }
+        }
+
+        pixlat_valid = n_val;
+        if (n_val > 0)
+        {
+            double mean_t = 0.0;
+            double mean_x = 0.0;
+            double mean_y = 0.0;
+            for (uint32_t i = 0; i < n_val; i++)
+            {
+                mean_t += valid_vals[i];
+                mean_x += valid_x[i];
+                mean_y += valid_y[i];
+            }
+            mean_t /= (double) n_val;
+            mean_x /= (double) n_val;
+            mean_y /= (double) n_val;
+
+            double var_t = 0.0;
+            double sxx   = 0.0;
+            double syy   = 0.0;
+            double sxy   = 0.0;
+            double sxt   = 0.0;
+            double syt   = 0.0;
+            for (uint32_t i = 0; i < n_val; i++)
+            {
+                double dt = valid_vals[i] - mean_t;
+                double dx = valid_x[i] - mean_x;
+                double dy = valid_y[i] - mean_y;
+                var_t    += dt * dt;
+                sxx      += dx * dx;
+                syy      += dy * dy;
+                sxy      += dx * dy;
+                sxt      += dx * dt;
+                syt      += dy * dt;
+            }
+            pixlat_std = (float) sqrt(var_t / (double) n_val);
+
+            double det = sxx * syy - sxy * sxy;
+            if (n_val >= 3 && fabs(det) > 1.0e-12)
+            {
+                double bx    = (syy * sxt - sxy * syt) / det;
+                double by    = (sxx * syt - sxy * sxt) / det;
+                pixlat_gradx = (wfsx > 1u) ? (float) (bx * (double) (wfsx - 1u)) : 0.0f;
+                pixlat_grady = (wfsy > 1u) ? (float) (by * (double) (wfsy - 1u)) : 0.0f;
+            }
+
+            qsort(valid_vals, (size_t) n_val, sizeof(double), mlat_cmp_double);
+            double med = (n_val % 2u == 1u)
+                             ? valid_vals[n_val / 2u]
+                             : 0.5 * (valid_vals[n_val / 2u - 1u] + valid_vals[n_val / 2u]);
+            size_t i10 = (size_t) floor(0.10 * (double) (n_val - 1u));
+            size_t i90 = (size_t) floor(0.90 * (double) (n_val - 1u));
+            pixlat_med  = (float) med;
+            pixlat_span = (float) (valid_vals[i90] - valid_vals[i10]);
+        }
+    }
+
+    if (save_map != 0 && fpsptr != NULL)
+    {
+        char ffname[STRINGMAXLEN_FULLFILENAME];
+
+        IMGID imgpixlat = imgid_make_from_name_2D("@L:_mlatpixlat", wfsx, wfsy);
+        createimagefromIMGID(&imgpixlat);
+        if (imgpixlat.ID != -1)
+        {
+            memcpy(imgpixlat.im->array.F, pix_lat, sizeof(float) * (size_t) wfssize);
+            WRITE_FULLFILENAME(ffname, "%s/mlat-pixlat.fits", fpsptr->md->datadir);
+            saveFITS_opt_trunc_IMGID(&imgpixlat, -1, ffname, 0, NULL, NULL, 0, "");
+            fps_write_RUNoutput_image(fpsptr, imgpixlat.name, "mlat-pixlat");
+            delete_image_ID(imgpixlat.name, DELETE_IMAGE_ERRMODE_IGNORE);
+            imgid_free(&imgpixlat);
+        }
+
+        IMGID imgpixsnr = imgid_make_from_name_2D("@L:_mlatpixsnr", wfsx, wfsy);
+        createimagefromIMGID(&imgpixsnr);
+        if (imgpixsnr.ID != -1)
+        {
+            memcpy(imgpixsnr.im->array.F, pix_snr, sizeof(float) * (size_t) wfssize);
+            WRITE_FULLFILENAME(ffname, "%s/mlat-pixlat-snr.fits", fpsptr->md->datadir);
+            saveFITS_opt_trunc_IMGID(&imgpixsnr, -1, ffname, 0, NULL, NULL, 0, "");
+            fps_write_RUNoutput_image(fpsptr, imgpixsnr.name, "mlat-pixlat-snr");
+            delete_image_ID(imgpixsnr.name, DELETE_IMAGE_ERRMODE_IGNORE);
+            imgid_free(&imgpixsnr);
+        }
+    }
+
+    printf("PIX_LAT valid=%u med=%.4f std=%.4f span=%.4f gradx=%.4f grady=%.4f [fr]\n",
+           pixlat_valid, pixlat_med, pixlat_std, pixlat_span, pixlat_gradx, pixlat_grady);
+
+    free(valid_vals);
+    free(valid_x);
+    free(valid_y);
+    free(tau_bin);
+    free(pop);
+    free(pop_idx);
+    free(wsum);
+    free(j_lo);
+    free(j_hi);
+    free(mf);
+    free(pk_abs);
+    free(t_lat);
+    free(bg_rms);
+    free(pix_lat);
+    free(pix_snr);
 }
 
 
@@ -158,6 +581,7 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
     float  diffseqdtframe = seqdtframe; // time increment per slice [frame]
     float *diffseqkkcnt =
         (float *) malloc(sizeof(float) * diffseqsize); // count how many frames go in each slice
+    double *diffseq_tsum = (double *) calloc((size_t) diffseqsize, sizeof(double));
     for (int diffseqkk = 0; diffseqkk < diffseqsize; diffseqkk++)
     {
         diffseqkkcnt[diffseqkk] = 0.0;
@@ -222,7 +646,8 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
     {
         // Measure coarse estimate of frame rate
         //
-        int framerateOK = 0;
+        int    framerateOK      = 0;
+        double framerateHz_init = 0.0;
         {
             double          tdouble_start;
             double          tdouble_end;
@@ -276,7 +701,8 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
                 processinfo_WriteMessage(processinfo, msgstring);
 
                 // This is approximate, will be measured more precisely later on
-                framerateHz = 1.0 / wfsdt;
+                framerateHz      = 1.0 / wfsdt;
+                framerateHz_init = framerateHz;
             }
         }
 
@@ -571,9 +997,10 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
                     valarray[kk] = sqrt(valarray[kk] / wfssize / 2);
 
                     {
-                        float timeoffset =
-                            (0.5 * (dtarray[kk] + dtarray[kk - 1]) - dtoffset) * framerateHz;
-                        int diffseqkk = timeoffset / diffseqdtframe;
+                        double dt_mid_s   = 0.5 * (dtarray[kk] + dtarray[kk - 1]) - dtoffset;
+                        float  timeoffset = (float) (dt_mid_s * framerateHz_init);
+                        int    diffseqkk =
+                            (timeoffset >= 0.0f) ? (int) floorf(timeoffset / diffseqdtframe) : -1;
                         if ((diffseqkk >= 0) && (diffseqkk < diffseqsize))
                         {
                             for (uint64_t ii = 0; ii < wfssize; ii++)
@@ -581,7 +1008,8 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
                                 imgdiffseq.im->array.F[diffseqkk * wfssize + ii] +=
                                     diffseqvalarray[ii];
                             }
-                            diffseqkkcnt[diffseqkk] += 1.0;
+                            diffseqkkcnt[diffseqkk] += 1.0f;
+                            diffseq_tsum[diffseqkk] += dt_mid_s;
                         }
                     }
 
@@ -714,6 +1142,18 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
             fpsresync_modvar_to_fps(dcfpsptr, dcfpsbindings, dcfpsnbindings);
             functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.framerateHz");
 
+            mlat_compute_pixlat_map(imgdiffseq.im->array.F, diffseqkkcnt, diffseq_tsum,
+                                    imgwfs.md->size[0], imgwfs.md->size[1], diffseqsize,
+                                    diffseqdtframe, framerateHz_init, framerateHz, pixlat_snrmin,
+                                    savepixlat, milk_data.fpsptr);
+            fpsresync_modvar_to_fps(dcfpsptr, dcfpsbindings, dcfpsnbindings);
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_valid");
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_med");
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_std");
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_span");
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_gradx");
+            functionparameter_SaveParam2disk(milk_data.fpsptr, ".out.pixlat_grady");
+
 
             // Detect peak using all points
             //
@@ -825,6 +1265,10 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
                 fpout = fopen(ffname, "w");
                 fprintf(fpout, "export CACAO_WFSFRATE=%.3f\n", framerateHz);
                 fprintf(fpout, "export CACAO_LATENCYHARDWFR=%.3f\n", latencyfr);
+                fprintf(fpout, "export CACAO_LATENCYPIXMED=%.4f\n", pixlat_med);
+                fprintf(fpout, "export CACAO_LATENCYPIXSPAN=%.4f\n", pixlat_span);
+                fprintf(fpout, "export CACAO_LATENCYPIXGRADX=%.4f\n", pixlat_gradx);
+                fprintf(fpout, "export CACAO_LATENCYPIXGRADY=%.4f\n", pixlat_grady);
                 fclose(fpout);
             }
         }
@@ -835,6 +1279,7 @@ static MILK_HOT errno_t mlat_compute(const MILK_RUNNABLE *self)
     free(latencysteparray);
 
     free(diffseqkkcnt);
+    free(diffseq_tsum);
 
     imgid_free(&imgdm);
     imgid_free(&imgwfs);
