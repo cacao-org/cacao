@@ -38,6 +38,8 @@ static int64_t  compWFSsigav                              = 1;
 static int64_t  compWFSrefc                               = 1;
 static int64_t  resetWFSrefc                              = 0;
 static float    WFSzpogain                                = 1.0f;
+static int64_t  compWFSzpo_ogtrack                        = 0;
+static float    WFSzpogain_eff                            = 1.0f;
 static char     wfszposname[FUNCTION_PARAMETER_STRMAXLEN] = "aolX_wfszpo";
 static int64_t  compWFSbias                               = 0;
 static float    WFSbias_gain                              = 1.0f;
@@ -87,6 +89,11 @@ static float    WFSbias_alpha_raw                         = 0.0f;
       (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "reset WFS reference correction")                   \
     X(".WFSzpogain", &WFSzpogain, FPTYPE_FLOAT32, 0, (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),      \
       "optical-gain scale applied to wfszpo")                                                       \
+    X(".comp.WFSzpo_ogtrack", &compWFSzpo_ogtrack, FPTYPE_ONOFF, 0,                                 \
+      (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),                                                     \
+      "scale WFSzpogain dynamically by clamp(1-WFSbias_alpha,0,1) for unmod PyWFS")                 \
+    X(".out.WFSzpogain_eff", &WFSzpogain_eff, FPTYPE_FLOAT32, 0,                                    \
+      (FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN), "effective WFSzpogain after dynamic OG tracking")  \
     X(".wfszpo", wfszposname, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT, "WFS zero point offset")  \
     X(".comp.WFSbias", &compWFSbias, FPTYPE_ONOFF, 0,                                               \
       (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN), "dynamic unmod-PyWFS diffraction bias comp")        \
@@ -662,6 +669,20 @@ static MILK_HOT errno_t acquireWFSim_compute(const MILK_RUNNABLE *self)
             float refcgain       = WFSrefcgain;
             float refcmult       = WFSrefcmult;
             float zpogain        = isfinite(WFSzpogain) ? WFSzpogain : 1.0f;
+            if (compWFSzpo_ogtrack && compWFSbias && bias_primed)
+            {
+                float og_track = 1.0f - bias_alpha_state;
+                if (og_track < 0.0f)
+                {
+                    og_track = 0.0f;
+                }
+                else if (og_track > 1.0f)
+                {
+                    og_track = 1.0f;
+                }
+                zpogain *= og_track;
+            }
+            WFSzpogain_eff = zpogain;
             if (imgwfsref.ID != -1)
             {
                 // refcmult is pulling refc toward ref + bias_scale*wfsbias_in + zpogain*wfszpo

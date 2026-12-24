@@ -46,7 +46,9 @@ static char     p_outamp[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_indm[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char     p_inpf[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char     p_inpfstat[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char     p_inmzpo[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_caldir[FUNCTION_PARAMETER_STRMAXLEN]     = "../conf/pywfsfft";
+static float    p_mzpo_gain                                = 1.0f;
 
 static uint32_t p_nthreads      = 4;
 static int32_t  p_base_cpu      = -1; /* >=0 pins threads to [base_cpu..base_cpu+nth-1] */
@@ -105,6 +107,11 @@ static float    o_dt_us     = 0.0f;
       "optional EOF prediction stream (aolN_modevalPF) for EOF hot-start")                       \
     X(".inpfstat", p_inpfstat, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
       "optional EOF active status stream (aolN_outPFstat)")                                      \
+    X(".inmzpo", p_inmzpo, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "optional modal zero-point offset stream (e.g. aol2_mzpo) subtracted from outcoeff")       \
+    X(".mzpo_gain", &p_mzpo_gain, FPTYPE_FLOAT32, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "optical-gain scale applied to inmzpo subtraction")                                        \
     X(".caldir", p_caldir, FPTYPE_DIRNAME, 1,                                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,                                           \
       "calibration directory (from cacao-fpsexec-pywfsfftcal)")                                  \
@@ -499,10 +506,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                                               (uint32_t) ctx.fine.n_wf);
     }
 
-    /* Optional DM / EOF streams for PSOL & EOF-guided hot-start */
+    /* Optional DM / EOF / modal-ZPO streams */
     IMGID img_dm     = { .ID = -1 };
     IMGID img_pf     = { .ID = -1 };
     IMGID img_pfstat = { .ID = -1 };
+    IMGID img_mzpo   = { .ID = -1 };
     if (p_indm[0] != '\0')
     {
         img_dm = imgid_make_from_name(p_indm);
@@ -517,6 +525,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     {
         img_pfstat = imgid_make_from_name(p_inpfstat);
         resolveIMGID(&img_pfstat, ERRMODE_NULL, dcimg, dcnimg);
+    }
+    if (p_inmzpo[0] != '\0')
+    {
+        img_mzpo = imgid_make_from_name(p_inmzpo);
+        resolveIMGID(&img_mzpo, ERRMODE_NULL, dcimg, dcnimg);
     }
 
     float *wfs_copy = (float *) pywfs_aligned_calloc((size_t) ctx.fine.N * (size_t) ctx.fine.N,
@@ -572,6 +585,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         {
             img_pfstat = imgid_make_from_name(p_inpfstat);
             resolveIMGID(&img_pfstat, ERRMODE_NULL, dcimg, dcnimg);
+        }
+        if (img_mzpo.ID == -1 && p_inmzpo[0] != '\0')
+        {
+            img_mzpo = imgid_make_from_name(p_inmzpo);
+            resolveIMGID(&img_mzpo, ERRMODE_NULL, dcimg, dcnimg);
         }
 
         /* Snapshot input WFS intensity frame */
@@ -644,6 +662,21 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         clock_gettime(CLOCK_MONOTONIC, &ts1);
         float dt_us = (float) (((double) (ts1.tv_sec - ts0.tv_sec) * 1e6) +
                                ((double) (ts1.tv_nsec - ts0.tv_nsec) * 1e-3));
+
+        /* Apply optional modal zero-point offset (exact analogue of acquWFS.WFSzpogain * wfszpo) */
+        if (img_mzpo.ID != -1 && img_mzpo.md->datatype == _DATATYPE_FLOAT &&
+            (int) img_mzpo.md->nelement >= ctx.n_mode)
+        {
+            const float zg = isfinite(p_mzpo_gain) ? p_mzpo_gain : 1.0f;
+            if (zg != 0.0f)
+            {
+                const float *zpo = img_mzpo.im->array.F;
+                for (int mi = 0; mi < ctx.n_mode; mi++)
+                {
+                    out_buf[mi] -= zg * zpo[mi];
+                }
+            }
+        }
 
         /* Publish modal output to aol<N>_modevalWFS */
         img_out.md->write = 1;

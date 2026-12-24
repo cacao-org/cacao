@@ -319,6 +319,30 @@ static int save_fits_f32(const char *path, const double *src, int nx, int ny)
     return (status == 0) ? 0 : -1;
 }
 
+static int save_fits_f32_3d(const char *path, const double *src, int nx, int ny, int nz)
+{
+    size_t n   = (size_t) nx * (size_t) ny * (size_t) nz;
+    float *tmp = (float *) malloc(n * sizeof(float));
+    if (tmp == NULL)
+    {
+        return -1;
+    }
+    for (size_t i = 0; i < n; i++)
+    {
+        tmp[i] = (float) src[i];
+    }
+    remove(path);
+    fitsfile *fptr     = NULL;
+    int       status   = 0;
+    long      naxes[3] = { (long) nx, (long) ny, (long) nz };
+    fits_create_file(&fptr, path, &status);
+    fits_create_img(fptr, FLOAT_IMG, 3, naxes, &status);
+    fits_write_img(fptr, TFLOAT, 1, (LONGLONG) n, tmp, &status);
+    fits_close_file(fptr, &status);
+    free(tmp);
+    return (status == 0) ? 0 : -1;
+}
+
 static int save_fits_u8(const char *path, const uint8_t *src, int nx, int ny)
 {
     size_t n = (size_t) nx * (size_t) ny;
@@ -1591,9 +1615,6 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
             bm[p] -= mean;
         }
     }
-    free(st_idx);
-    free(st_w);
-    free(st_cnt);
 
     /* 6. Solve weighted Tikhonov ridge projector P [n_mode x n_pup_f] (optional island nulling) */
     double *Bw = (double *) calloc((size_t) n_mode * (size_t) n_pup_f, sizeof(double));
@@ -1670,6 +1691,7 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         fprintf(stderr, "[pyWFSfftcal] ERROR: Cholesky solve for p2m failed (info=%d)\n",
                 (int) info);
         free(P_row); free(B_row); free(ws); free(w_p); free(act_yx);
+        free(st_idx); free(st_w); free(st_cnt);
         free(wr_full); free(cm_dm); free(pup_f); free(pup_c); free(mask_f); free(mask_c);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
@@ -1892,6 +1914,34 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     err |= save_fits_f32(path, P_row, n_pup_f, n_mode);
     snprintf(path, sizeof(path), "%s/m2p.fits", p_outcaldir);
     err |= save_fits_f32(path, B_row, n_pup_f, n_mode);
+
+    /* Direct DM-to-mode ZPO projection cube dm2m [dmx x dmy x n_mode]:
+     * dm2m[m, a] = sum_p P_row[m, p] * (dm_scale * st_w[p, a]), matching pyWFSfft exact response
+     * to any DM ZPO channel (e.g. Stage-3 LLOWFS dm02disp04 -> aol2_dmzpo -> aol2_mzpo). */
+    double *D_row = (double *) calloc((size_t) n_mode * (size_t) n_act, sizeof(double));
+    if (D_row != NULL)
+    {
+        for (int m = 0; m < n_mode; m++)
+        {
+            const double *pm = P_row + (size_t) m * (size_t) n_pup_f;
+            double       *dm = D_row + (size_t) m * (size_t) n_act;
+            for (int p = 0; p < n_pup_f; p++)
+            {
+                double w_mp = pm[p] * dm_scale;
+                int    cnt  = st_cnt[p];
+                for (int k = 0; k < cnt; k++)
+                {
+                    dm[st_idx[p * 16 + k]] += w_mp * st_w[p * 16 + k];
+                }
+            }
+        }
+        snprintf(path, sizeof(path), "%s/dm2m.fits", p_outcaldir);
+        err |= save_fits_f32_3d(path, D_row, dmx, dmy, n_mode);
+        free(D_row);
+    }
+    free(st_idx);
+    free(st_w);
+    free(st_cnt);
 
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     double dt_s = (double) (ts1.tv_sec - ts0.tv_sec) + 1e-9 * (double) (ts1.tv_nsec - ts0.tv_nsec);
