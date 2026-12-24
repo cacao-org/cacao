@@ -6,10 +6,14 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 set(SOURCEFILES
     pyramidWFStools.c
     pyWFSgridmatch.c
-    pyWFStlm.c)
+    pyWFStlm.c
+    pyWFSfft.c
+    pyWFSfftcal.c)
 set(INCLUDEFILES
     pyramidWFStools.h
-    pyrwfs_tlm_core.h)
+    pyrwfs_tlm_core.h
+    pywfs_fft_avx512.h
+    pywfs_fft_core.h)
 
 file(GLOB_RECURSE SCRIPTS LIST_DIRECTORIES false "scripts/*")
 list(FILTER SCRIPTS EXCLUDE REGEX "/\\..+")
@@ -27,10 +31,12 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milkinfo_static cacaoAOloopControl_static)
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
+set_source_files_properties(pyWFSfft.c PROPERTIES COMPILE_OPTIONS "-O3;-march=native;-fno-finite-math-only")
+set_source_files_properties(pyWFSfftcal.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-finite-math-only")
 milk_add_fpsexec_stubs(${LIBNAME})
 
 # CUSTOM ===========
-target_link_libraries(${LIBNAME} PUBLIC milkinfo cacaoAOloopControl)
+target_link_libraries(${LIBNAME} PUBLIC milkinfo cacaoAOloopControl cfitsio fftw3 fftw3f pthread)
 # ==================
 
 install(TARGETS ${LIBNAME} DESTINATION lib)

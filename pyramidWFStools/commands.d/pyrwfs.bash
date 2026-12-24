@@ -493,3 +493,193 @@ EOF
     (( _loaded_r )) && milk-stream-rm -q --ignore-missing "${_rname}" >/dev/null 2>&1 || true
     __pyrwfs_cleanup_links _links
 }
+
+# Build generic Cal-FFT-GN calibration bundle (cacao-fpsexec-pywfsfftcal) from standard
+# CACAO WFS/DM calibration files or live MILK SHM streams.
+pyrwfs.fftcal() {
+    @args 'wfsref:str:dark-sub flat-WF WFS reference (FITS path or SHM stream)' \
+          'dmmodes:str:DM control mode cube CMmodesDM (FITS path or SHM stream)' \
+          'outcaldir:str=./pywfsfft_cal:output Cal-FFT-GN calibration directory' \
+          'lambda_um:float=1.00:WFS effective wavelength [um]' \
+          'pup:str=:optional entrance-pupil amplitude (empty = auto from 4-pupil sum of wfsref)' \
+          'nomgeom:str=:optional [4x4] 4-pupil geometry from pyWFSgridmatch (FITS or SHM)' \
+          'wfsmask:str=:optional active WFS pixel mask (FITS or SHM)' \
+          'cmwfs:str=:optional empirical modal WFS RM cube CMmodesWFS for gain cal' \
+          'pup_sep:float=0.0:4-pupil center separation fraction of N (<=0: auto)' \
+          'fstop_frac:float=0.45:focal-plane field stop radius fraction of N' \
+          'dm_diam:float=0.95:DM active grid span across N/2 pupil box' \
+          'if_coupling:float=0.15:DM Gaussian actuator influence coupling' \
+          'plate_k2:float=0.0:continuous-facesheet membrane stiffness k2 (0=MEMS)' \
+          'plate_k4:float=0.0:continuous-facesheet biharmonic bending stiffness k4' \
+          'dm_sign:float=-1.0:optical OPD sign of +1 um DM surface (-1 reflective, +1 inverted)' \
+          'proj_ridge:float=1e-4:Tikhonov ridge fraction for phase-to-mode projector p2m' \
+          'seg_islands:bool=1:BFS-segment disconnected spider islands in pup_mask' \
+          'gain_cal:bool=1:empirical small-signal Jacobian gain calibration against cmwfs' \
+          'null_islands:bool=0:oblique island-piston nulling in p2m' \
+          'n_inc_samples:int=64:Monte Carlo samples for super-Nyquist halo template i_inc' \
+          'fpsname:str=:optional FPS unit name (default pywfsfftcal-<seq>)' -- "$@"
+
+    local _seq=$((++__PYRWFS_SEQ))
+    local _fps="${fpsname:-pywfsfftcal-${_seq}}"
+    local _seg_s="OFF" _gc_s="OFF" _ni_s="OFF"
+    (( seg_islands ))  && _seg_s="ON"
+    (( gain_cal ))     && _gc_s="ON"
+    (( null_islands )) && _ni_s="ON"
+
+    local -a _links=()
+    local _sw _sd _so _sp _sg _sm _sc
+    mkdir -p "${outcaldir}" || return 1
+    __pyrwfs_short_path _sw "${wfsref}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _sd "${dmmodes}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _so "${outcaldir}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+
+    local -a _args=(
+        ".inwfsref=${_sw}"
+        ".indmmodes=${_sd}"
+        ".outcaldir=${_so}"
+        ".lambda_um=${lambda_um}"
+        ".pup_sep=${pup_sep}"
+        ".fstop_frac=${fstop_frac}"
+        ".dm_diam=${dm_diam}"
+        ".if_coupling=${if_coupling}"
+        ".plate_k2=${plate_k2}"
+        ".plate_k4=${plate_k4}"
+        ".dm_sign=${dm_sign}"
+        ".proj_ridge=${proj_ridge}"
+        ".seg_islands=${_seg_s}"
+        ".gain_cal=${_gc_s}"
+        ".null_islands=${_ni_s}"
+        ".n_inc_samples=${n_inc_samples}"
+    )
+    if [[ -n "${pup}" ]]; then
+        __pyrwfs_short_path _sp "${pup}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".inpup=${_sp}")
+    fi
+    if [[ -n "${nomgeom}" ]]; then
+        __pyrwfs_short_path _sg "${nomgeom}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".innomgeom=${_sg}")
+    fi
+    if [[ -n "${wfsmask}" ]]; then
+        __pyrwfs_short_path _sm "${wfsmask}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".inwfsmask=${_sm}")
+    fi
+    if [[ -n "${cmwfs}" ]]; then
+        __pyrwfs_short_path _sc "${cmwfs}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".incmwfs=${_sc}")
+    fi
+
+    local _rc=0
+    cacao-fpsexec-pywfsfftcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
+    milk-fps-rm -f -q --ignore-missing "${_fps}" >/dev/null 2>&1 || true
+    __pyrwfs_cleanup_links _links
+    return "${_rc}"
+}
+
+# Start real-time Cal-FFT-GN nonlinear Pyramid WFS reconstructor (cacao-fpsexec-pywfsfft).
+pyrwfs.fft_start() {
+    @args 'loop:int=1:AO loop index' \
+          'caldir:str=../conf/pywfsfft:Cal-FFT-GN calibration directory' \
+          'inwfs:str=:input dark-sub WFS stream (default aol<loop>_imWFS0)' \
+          'outcoeff:str=:output modal WFS stream (default aol<loop>_modevalWFS)' \
+          'trigger:str=:optional trigger stream (default aol<loop>_imWFS2 if present)' \
+          'outphi:str=:optional 2D reconstructed phase stream (default aol<loop>_fft_phi)' \
+          'outamp:str=:optional 2D reconstructed beam amplitude stream (default aol<loop>_fft_amp)' \
+          'indm:str=:optional DM modal stream for PSOL hot-start (default aol<loop>_modevalDM)' \
+          'inpf:str=:optional EOF prediction stream (default aol<loop>_modevalPF)' \
+          'inpfstat:str=:optional EOF active status stream (default aol<loop>_outPFstat)' \
+          'nthreads:int=4:worker threads for 2D FFT & modal projection' \
+          'hotstart_mode:int=1:0=cold TURBO, 1=PSOL DM hot-start, 2=EOF-guided' \
+          'lat_fr:float=2.5:DM/EOF ring lag [frames]' \
+          'ron_e:float=0.5:WFS readout noise [e- RMS]' \
+          'use_alpha:bool=1:jointly track incoherent super-Nyquist halo alpha' \
+          'solve_amp:bool=0:jointly solve pupil beam amplitude/scintillation chi' \
+          'pub_phi:bool=0:publish 2D reconstructed phase stream' \
+          'pub_amp:bool=0:publish 2D reconstructed beam amplitude stream (A0*exp(chi))' \
+          'gemv_prec:int=1:p2m modal GEMV precision (0=FP32, 1=FP16+scale, 2=BF16)' \
+          'spin_us:int=2000:worker pool inter-frame spin window [us]' \
+          'fpsname:str=:FPS unit name (default wfs2cmodeval-<loop>)' -- "$@"
+
+    local _wfs="${inwfs:-aol${loop}_imWFS0}"
+    local _out="${outcoeff:-aol${loop}_modevalWFS}"
+    local _phi="${outphi:-aol${loop}_fft_phi}"
+    local _amp="${outamp:-aol${loop}_fft_amp}"
+    local _dm="${indm:-aol${loop}_modevalDM}"
+    local _pf="${inpf:-aol${loop}_modevalPF}"
+    local _ps="${inpfstat:-aol${loop}_outPFstat}"
+    local _fps="${fpsname:-wfs2cmodeval-${loop}}"
+    local _ua_s="OFF" _sa_s="OFF" _pp_s="OFF" _pa_s="OFF"
+    (( use_alpha )) && _ua_s="ON"
+    (( solve_amp )) && _sa_s="ON"
+    (( pub_phi ))   && _pp_s="ON"
+    (( pub_amp ))   && _pa_s="ON"
+
+    local _trig="${trigger}"
+    if [[ -z "${_trig}" ]]; then
+        local _shmdir="${MILK_SHM_DIR:-/milk/shm}"
+        [[ -d "${_shmdir}" ]] || _shmdir="/dev/shm"
+        [[ -e "${_shmdir}/aol${loop}_imWFS2.im.shm" ]] && _trig="aol${loop}_imWFS2"
+    fi
+
+    local _cal="${caldir}"
+    if (( ${#_cal} > 54 )); then
+        local _abs
+        _abs="$(realpath -m "${_cal}")" || return 1
+        _cal="/tmp/pyr_cal_${_fps}"
+        ln -snf "${_abs}" "${_cal}" || return 1
+    fi
+
+    local -a _args=(
+        ".AOloopindex=${loop}"
+        ".inwfs=${_wfs}"
+        ".outcoeff=${_out}"
+        ".outphi=${_phi}"
+        ".outamp=${_amp}"
+        ".indm=${_dm}"
+        ".inpf=${_pf}"
+        ".inpfstat=${_ps}"
+        ".caldir=${_cal}"
+        ".nthreads=${nthreads}"
+        ".hotstart_mode=${hotstart_mode}"
+        ".lat_fr=${lat_fr}"
+        ".ron_e=${ron_e}"
+        ".use_alpha=${_ua_s}"
+        ".solve_amp=${_sa_s}"
+        ".pub_phi=${_pp_s}"
+        ".pub_amp=${_pa_s}"
+        ".gemv_prec=${gemv_prec}"
+        ".spin_us=${spin_us}"
+    )
+
+    cacao-fpsexec-pywfsfft -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    if [[ -n "${_trig}" ]]; then
+        milk-fps-set -q "${_fps}.procinfo.triggermode=3" "${_fps}.procinfo.triggersname=${_trig}" || return 1
+    fi
+    cacao-fpsexec-pywfsfft -n "${_fps}" runstart || return 1
+    declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
+    printf 'pyrwfs.fft_start: running %s on %s -> %s (caldir=%s)\n' \
+        "${_fps}" "${_wfs}" "${_out}" "${caldir}"
+}
+
+pyrwfs.fft_stop() {
+    @args 'loop:int=1:AO loop index' \
+          'fpsname:str=:FPS unit name (default wfs2cmodeval-<loop>)' -- "$@"
+
+    local _fps="${fpsname:-wfs2cmodeval-${loop}}"
+    cacao-fpsexec-pywfsfft -n "${_fps}" runstop || return 1
+}
+
+pyrwfs.fft_status() {
+    @args 'loop:int=1:AO loop index' \
+          'fpsname:str=:FPS unit name (default wfs2cmodeval-<loop>)' -- "$@"
+
+    local _fps="${fpsname:-wfs2cmodeval-${loop}}"
+    local _n _nc _cp _c2 _rms _sc _fl _sr _dt
+    @calc -v _n,_nc,_cp,_c2,_rms,_sc,_fl,_sr,_dt "
+        f.${_fps}.out.nframes; f.${_fps}.out.n_cold;
+        f.${_fps}.out.chi2_pred; f.${_fps}.out.chi2;
+        f.${_fps}.out.rms_rad; f.${_fps}.out.scint_rms;
+        f.${_fps}.out.flux_ph; f.${_fps}.out.coh_sr; f.${_fps}.out.dt_us
+    " || return 1
+    printf '[%s] n=%s cold=%s | chi2_pred=%.2f chi2=%.2f | rms=%.3f rad chi=%.3f | flux=%.0f ph | cohSR=%.3f | dt=%.0f us\n' \
+        "${_fps}" "${_n}" "${_nc}" "${_cp}" "${_c2}" "${_rms}" "${_sc}" "${_fl}" "${_sr}" "${_dt}"
+}

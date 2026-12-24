@@ -14,5 +14,7 @@
 
 extern const MILK_RUNNABLE runnable_pyramidWFStools_pyWFSgridmatch;
 extern const MILK_RUNNABLE runnable_pyramidWFStools_pyWFStlm;
+extern const MILK_RUNNABLE runnable_pyramidWFStools_pyWFSfft;
+extern const MILK_RUNNABLE runnable_pyramidWFStools_pyWFSfftcal;
 
 #endif

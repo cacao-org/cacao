@@ -17,6 +17,8 @@
 #include "pyramidWFStools.h"
 
 static const MILK_RUNNABLE *const runnables[] = { &runnable_pyramidWFStools_pyWFSgridmatch,
-                                                  &runnable_pyramidWFStools_pyWFStlm };
+                                                  &runnable_pyramidWFStools_pyWFStlm,
+                                                  &runnable_pyramidWFStools_pyWFSfft,
+                                                  &runnable_pyramidWFStools_pyWFSfftcal };
 
 MILK_MODULE_RUNNABLES(pyramidWFStools, NULL, runnables);

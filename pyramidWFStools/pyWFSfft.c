@@ -1,0 +1,746 @@
+// SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+//
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#ifndef _GNU_SOURCE
+#    define _GNU_SOURCE
+#endif
+
+/**
+ * @file    pyWFSfft.c
+ * @brief   Real-time 2D-FFT Gauss-Newton Pyramid WFS reconstructor (`cacao-fpsexec-pywfsfft`)
+ *
+ * Drop-in nonlinear Fourier-optics replacement for `wfs2cmodeval-<N>` (linear MVM). Reads dark-
+ * subtracted positive intensity frames (`aol<N>_imWFS0`, triggered on `aol<N>_imWFS2`), solves the
+ * calibrated Poisson-RON 2D-FFT Gauss-Newton phase retrieval problem with multi-grid Cold TURBO +
+ * PSOL/EOF-guided Hot-Start RTI and reduced-chi2 shock fallback, and projects the full-pupil phase
+ * onto the CACAO DM control modal basis (`aol<N>_modevalWFS`).
+ */
+
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "milk_runnable.h"
+#include "COREMOD_memory/COREMOD_memory.h"
+#include "fps_cli_sync.h"
+#include "processinfo.h"
+
+#include "pyramidWFStools.h"
+#include "pywfs_fft_core.h"
+
+/* ================================================================
+ * 1.  LOCAL PARAMETER VARIABLES
+ * ============================================================= */
+
+static uint32_t p_loopindex                                = 1;
+static char     p_inwfs[FUNCTION_PARAMETER_STRMAXLEN]      = "aol1_imWFS0";
+static char     p_outcoeff[FUNCTION_PARAMETER_STRMAXLEN]   = "aol1_modevalWFS";
+static char     p_outphi[FUNCTION_PARAMETER_STRMAXLEN]     = "";
+static char     p_outamp[FUNCTION_PARAMETER_STRMAXLEN]     = "";
+static char     p_indm[FUNCTION_PARAMETER_STRMAXLEN]       = "";
+static char     p_inpf[FUNCTION_PARAMETER_STRMAXLEN]       = "";
+static char     p_inpfstat[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+static char     p_caldir[FUNCTION_PARAMETER_STRMAXLEN]     = "../conf/pywfsfft";
+
+static uint32_t p_nthreads      = 4;
+static int32_t  p_base_cpu      = -1; /* >=0 pins threads to [base_cpu..base_cpu+nth-1] */
+static int32_t  p_hotstart_mode = 1; /* 0=cold TURBO, 1=PSOL DM hot-start, 2=EOF-guided */
+static uint32_t p_n_gn_c        = 3;
+static uint32_t p_n_cg_c        = 3;
+static uint32_t p_n_gn_f_cold   = 2;
+static uint32_t p_n_cg_f_cold   = 3;
+static uint32_t p_n_gn_rti      = 1;
+static uint32_t p_n_cg_rti      = 2;
+static uint32_t p_n_mode_hot    = 512;
+static float    p_lam_lap       = 0.50f;
+static float    p_lam_l2        = 0.01f;
+static float    p_lam_lap_amp   = 30.0f;
+static float    p_lam_l2_amp    = 8.0f;
+static float    p_ron_e         = 0.50f;
+static float    p_gamma         = 0.98f;
+static float    p_gamma_amp     = 0.95f;
+static float    p_lat_fr        = 2.50f;
+static float    p_eof_beta      = 0.50f;
+static float    p_chi2_cold_thr = 3.0f;
+static int32_t  p_pub_phi       = 0;
+static int32_t  p_solve_amp     = 0;
+static int32_t  p_pub_amp       = 0;
+static int32_t  p_use_alpha     = 1;
+static float    p_alpha_ema     = 0.04f;
+static uint32_t p_gemv_prec     = 1;
+static uint32_t p_spin_us       = 2000;
+static int32_t  p_reset         = 0;
+
+/* Live FPS output telemetry */
+static uint64_t o_nframes   = 0;
+static uint64_t o_n_cold    = 0;
+static float    o_chi2_pred = 0.0f;
+static float    o_chi2      = 0.0f;
+static float    o_rms_rad   = 0.0f;
+static float    o_scint_rms = 0.0f;
+static float    o_flux_ph   = 0.0f;
+static float    o_coh_sr    = 1.0f;
+static float    o_dt_us     = 0.0f;
+
+#define FPS_PARAMS_PYWFSFFT(X)                                                                   \
+    X(".AOloopindex", &p_loopindex, FPTYPE_UINT32, 0,                                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "AO loop index")                                  \
+    X(".inwfs", p_inwfs, FPTYPE_STREAMNAME, 1,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT, "input dark-sub WFS intensity stream")    \
+    X(".outcoeff", p_outcoeff, FPTYPE_STREAMNAME, 1,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT, "output modal WFS coefficients")          \
+    X(".outphi", p_outphi, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "optional 2D reconstructed pupil phase stream [rad]")                                      \
+    X(".outamp", p_outamp, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "optional 2D reconstructed pupil beam amplitude stream (A0*exp(chi))")                     \
+    X(".indm", p_indm, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
+      "optional DM modal stream (aolN_modevalDM) for PSOL hot-start")                            \
+    X(".inpf", p_inpf, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
+      "optional EOF prediction stream (aolN_modevalPF) for EOF hot-start")                       \
+    X(".inpfstat", p_inpfstat, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
+      "optional EOF active status stream (aolN_outPFstat)")                                      \
+    X(".caldir", p_caldir, FPTYPE_DIRNAME, 1,                                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,                                           \
+      "calibration directory (from cacao-fpsexec-pywfsfftcal)")                                  \
+    X(".nthreads", &p_nthreads, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
+      "worker threads for 2D FFT & modal projection")                                            \
+    X(".base_cpu", &p_base_cpu, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "base CPU for same-CCD pinning (-1=auto per loopindex, -2=none)")                          \
+    X(".hotstart_mode", &p_hotstart_mode, FPTYPE_INT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "0=cold TURBO, 1=PSOL DM hot-start, 2=EOF-guided hot-start")                               \
+    X(".n_gn_c", &p_n_gn_c, FPTYPE_UINT32, 0,                                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "coarse GN iters (cold TURBO)") \
+    X(".n_cg_c", &p_n_cg_c, FPTYPE_UINT32, 0,                                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "coarse CG iters (cold TURBO)") \
+    X(".n_gn_f_cold", &p_n_gn_f_cold, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine GN iters (cold TURBO)")   \
+    X(".n_cg_f_cold", &p_n_cg_f_cold, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine CG iters (cold TURBO)")   \
+    X(".n_gn_rti", &p_n_gn_rti, FPTYPE_UINT32, 0,                                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine GN iters (hot-start RTI)")\
+    X(".n_cg_rti", &p_n_cg_rti, FPTYPE_UINT32, 0,                                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine CG iters (hot-start RTI)")\
+    X(".n_mode_hot", &p_n_mode_hot, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
+      "leading modes used for DM/EOF hot-start synthesis")                                       \
+    X(".lam_lap", &p_lam_lap, FPTYPE_FLOAT32, 0,                                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "spider-aware Laplacian weight")\
+    X(".lam_l2", &p_lam_l2, FPTYPE_FLOAT32, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "weak L2 phase damping weight") \
+    X(".lam_lap_amp", &p_lam_lap_amp, FPTYPE_FLOAT32, 0,                                         \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "MAP Laplacian smoothness weight on log-amplitude scintillation chi")                      \
+    X(".lam_l2_amp", &p_lam_l2_amp, FPTYPE_FLOAT32, 0,                                           \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "MAP L2 prior weight on log-amplitude scintillation chi")                                  \
+    X(".ron_e", &p_ron_e, FPTYPE_FLOAT32, 0,                                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "WFS readout noise [e- RMS]")   \
+    X(".gamma", &p_gamma, FPTYPE_FLOAT32, 0,                                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "hot-start phase decay gamma")  \
+    X(".gamma_amp", &p_gamma_amp, FPTYPE_FLOAT32, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "hot-start log-amplitude decay gamma_amp")                                                 \
+    X(".lat_fr", &p_lat_fr, FPTYPE_FLOAT32, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "DM/EOF ring lag [frames]")     \
+    X(".eof_beta", &p_eof_beta, FPTYPE_FLOAT32, 0,                                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "EOF hot-start step weight")    \
+    X(".chi2_cold_thr", &p_chi2_cold_thr, FPTYPE_FLOAT32, 0,                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "reduced-chi2 threshold triggering Cold TURBO rescue (0=off)")                             \
+    X(".pub_phi", &p_pub_phi, FPTYPE_ONOFF, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "publish 2D outphi stream")     \
+    X(".solve_amp", &p_solve_amp, FPTYPE_ONOFF, 0,                                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "jointly solve pupil beam amplitude/scintillation chi alongside phase")                    \
+    X(".pub_amp", &p_pub_amp, FPTYPE_ONOFF, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "publish 2D outamp stream")     \
+    X(".use_alpha", &p_use_alpha, FPTYPE_ONOFF, 0,                                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "jointly fit incoherent super-Nyquist halo alpha (restores HF OG & eliminates bias)")      \
+    X(".alpha_ema", &p_alpha_ema, FPTYPE_FLOAT32, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "causal EMA smoothing rate for halo alpha (0.04=smooth, 1.0=instant per-frame)")           \
+    X(".gemv_prec", &p_gemv_prec, FPTYPE_UINT32, 0,                                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "p2m modal GEMV precision: 0=FP32, 1=FP16+scale (default), 2=BF16")                        \
+    X(".spin_us", &p_spin_us, FPTYPE_UINT32, 0,                                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "worker pool inter-frame spin window [us] before sleep (0=immediate sleep)")               \
+    X(".reset", &p_reset, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,               \
+      "reset hot-start phase memory")                                                            \
+    X(".out.nframes", &o_nframes, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,     \
+      "frames solved")                                                                           \
+    X(".out.n_cold", &o_n_cold, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,       \
+      "cold TURBO frames")                                                                       \
+    X(".out.chi2_pred", &o_chi2_pred, FPTYPE_FLOAT32, 0,                                         \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "pre-RTI predicted reduced-chi2")                 \
+    X(".out.chi2", &o_chi2, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,          \
+      "post-solve reduced-chi2")                                                                 \
+    X(".out.rms_rad", &o_rms_rad, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,    \
+      "reconstructed pupil phase RMS [rad]")                                                     \
+    X(".out.scint_rms", &o_scint_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,\
+      "reconstructed log-amplitude chi RMS (~0.5 * intensity scint RMS)")                        \
+    X(".out.flux_ph", &o_flux_ph, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,    \
+      "frame positive total flux [ph/ADU]")                                                      \
+    X(".out.coh_sr", &o_coh_sr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,      \
+      "jointly estimated high-freq coherent Strehl (1 - alpha)")                                 \
+    X(".out.dt_us", &o_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,        \
+      "EMA per-frame solve wall time [us]")
+
+MILK_PARAMS_DEFINE(pyWFSfft, FPS_PARAMS_PYWFSFFT);
+
+/* ================================================================
+ * 2.  FITS CALIBRATION LOADER HELPERS
+ * ============================================================= */
+
+static float *pywfs_load_fits_f32(const char *path, long *naxis1_out, long *naxis2_out)
+{
+    fitsfile *fptr   = NULL;
+    int       status = 0;
+    if (fits_open_file(&fptr, path, READONLY, &status) != 0)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: failed to open FITS '%s' (cfitsio=%d)\n", path, status);
+        return NULL;
+    }
+    int  naxis = 0;
+    long naxes[4] = { 1, 1, 1, 1 };
+    fits_get_img_dim(fptr, &naxis, &status);
+    fits_get_img_size(fptr, 4, naxes, &status);
+    if (status != 0 || naxis < 1)
+    {
+        fits_close_file(fptr, &status);
+        return NULL;
+    }
+    size_t nelem = (size_t) naxes[0] * (size_t) (naxis >= 2 ? naxes[1] : 1);
+    float *buf   = (float *) pywfs_aligned_calloc(nelem, sizeof(float));
+    if (buf == NULL)
+    {
+        fits_close_file(fptr, &status);
+        return NULL;
+    }
+    int anynul = 0;
+    fits_read_img(fptr, TFLOAT, 1, (LONGLONG) nelem, NULL, buf, &anynul, &status);
+    fits_close_file(fptr, &status);
+    if (status != 0)
+    {
+        free(buf);
+        fprintf(stderr, "[pyWFSfft] ERROR: failed reading FITS '%s' (cfitsio=%d)\n", path, status);
+        return NULL;
+    }
+    if (naxis1_out != NULL) *naxis1_out = naxes[0];
+    if (naxis2_out != NULL) *naxis2_out = (naxis >= 2) ? naxes[1] : 1;
+    return buf;
+}
+
+static uint8_t *pywfs_load_fits_u8(const char *path, long *naxis1_out, long *naxis2_out)
+{
+    fitsfile *fptr   = NULL;
+    int       status = 0;
+    if (fits_open_file(&fptr, path, READONLY, &status) != 0)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: failed to open FITS '%s' (cfitsio=%d)\n", path, status);
+        return NULL;
+    }
+    int  naxis = 0;
+    long naxes[4] = { 1, 1, 1, 1 };
+    fits_get_img_dim(fptr, &naxis, &status);
+    fits_get_img_size(fptr, 4, naxes, &status);
+    if (status != 0 || naxis < 1)
+    {
+        fits_close_file(fptr, &status);
+        return NULL;
+    }
+    size_t   nelem = (size_t) naxes[0] * (size_t) (naxis >= 2 ? naxes[1] : 1);
+    uint8_t *buf   = (uint8_t *) calloc(nelem > 0u ? nelem : 1u, sizeof(uint8_t));
+    if (buf == NULL)
+    {
+        fits_close_file(fptr, &status);
+        return NULL;
+    }
+    int anynul = 0;
+    fits_read_img(fptr, TBYTE, 1, (LONGLONG) nelem, NULL, buf, &anynul, &status);
+    fits_close_file(fptr, &status);
+    if (status != 0)
+    {
+        free(buf);
+        return NULL;
+    }
+    if (naxis1_out != NULL) *naxis1_out = naxes[0];
+    if (naxis2_out != NULL) *naxis2_out = (naxis >= 2) ? naxes[1] : 1;
+    return buf;
+}
+
+static int pywfs_ctx_load_caldir(
+    pywfs_fft_ctx_t *ctx,
+    const char      *caldir,
+    int              nthreads,
+    int              base_cpu,
+    int              n_mode_hot_req)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    char path[FUNCTION_PARAMETER_STRMAXLEN + 64];
+
+    long nwf_x = 0, nwf_y = 0, nf_x = 0, nf_y = 0;
+    snprintf(path, sizeof(path), "%s/pup_amp_f.fits", caldir);
+    float *pup_f = pywfs_load_fits_f32(path, &nwf_x, &nwf_y);
+    snprintf(path, sizeof(path), "%s/pup_mask_f.fits", caldir);
+    uint8_t *mask_f = pywfs_load_fits_u8(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/mfoc_re_f.fits", caldir);
+    float *mre_f = pywfs_load_fits_f32(path, &nf_x, &nf_y);
+    snprintf(path, sizeof(path), "%s/mfoc_im_f.fits", caldir);
+    float *mim_f = pywfs_load_fits_f32(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pg_f.fits", caldir);
+    float *pg_f = pywfs_load_fits_f32(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/i_inc_f.fits", caldir);
+    float *iinc_f = pywfs_load_fits_f32(path, NULL, NULL);
+
+    if (!pup_f || !mask_f || !mre_f || !mim_f || !pg_f || nf_x != nf_y || nwf_x != nf_x / 2)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: invalid fine calibration files in '%s'\n", caldir);
+        free(pup_f); free(mask_f); free(mre_f); free(mim_f); free(pg_f); free(iinc_f);
+        return -1;
+    }
+    int rc = pywfs_level_init(&ctx->fine, (int) nf_x, pup_f, mask_f, mre_f, mim_f, pg_f, iinc_f);
+    free(pup_f); free(mask_f); free(mre_f); free(mim_f); free(pg_f); free(iinc_f);
+    if (rc != 0)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: unsupported fine grid N=%ld\n", nf_x);
+        return -1;
+    }
+
+    /* Load optional coarse 2x2 binned level */
+    long nc_x = 0, nc_y = 0;
+    snprintf(path, sizeof(path), "%s/pup_amp_c.fits", caldir);
+    float *pup_c = pywfs_load_fits_f32(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pup_mask_c.fits", caldir);
+    uint8_t *mask_c = pywfs_load_fits_u8(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/mfoc_re_c.fits", caldir);
+    float *mre_c = pywfs_load_fits_f32(path, &nc_x, &nc_y);
+    snprintf(path, sizeof(path), "%s/mfoc_im_c.fits", caldir);
+    float *mim_c = pywfs_load_fits_f32(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pg_c.fits", caldir);
+    float *pg_c = pywfs_load_fits_f32(path, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/i_inc_c.fits", caldir);
+    float *iinc_c = pywfs_load_fits_f32(path, NULL, NULL);
+    if (pup_c && mask_c && mre_c && mim_c && pg_c && nc_x == nc_y && nc_x == nf_x / 2)
+    {
+        if (pywfs_level_init(&ctx->coarse, (int) nc_x, pup_c, mask_c, mre_c, mim_c, pg_c, iinc_c) ==
+            0)
+        {
+            ctx->has_coarse = 1;
+            pywfs_ctx_init_prolong_table(ctx);
+        }
+    }
+    free(pup_c); free(mask_c); free(mre_c); free(mim_c); free(pg_c); free(iinc_c);
+
+    /* Load p2m.fits [n_mode, n_pup_f] and m2p.fits [n_mode, n_pup_f] */
+    long p2m_cols = 0, p2m_rows = 0;
+    snprintf(path, sizeof(path), "%s/p2m.fits", caldir);
+    float *p2m_raw = pywfs_load_fits_f32(path, &p2m_cols, &p2m_rows);
+    snprintf(path, sizeof(path), "%s/m2p.fits", caldir);
+    float *m2p_raw = pywfs_load_fits_f32(path, NULL, NULL);
+    if (!p2m_raw || !m2p_raw || p2m_cols != ctx->fine.n_pup || p2m_rows < 1)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: p2m/m2p mismatch (%ldx%ld vs n_pup=%d)\n",
+                p2m_rows, p2m_cols, ctx->fine.n_pup);
+        free(p2m_raw);
+        free(m2p_raw);
+        free(ctx->prol_i);
+        free(ctx->prol_w);
+        pywfs_level_free(&ctx->fine);
+        if (ctx->has_coarse) pywfs_level_free(&ctx->coarse);
+        return -1;
+    }
+
+    int nm          = (int) p2m_rows;
+    int np          = ctx->fine.n_pup;
+    int np_pad      = ctx->fine.n_pup_pad;
+    ctx->n_mode     = nm;
+    ctx->n_mode_hot = (n_mode_hot_req > 0 && n_mode_hot_req < nm) ? n_mode_hot_req : nm;
+
+    ctx->p2m = (float *) pywfs_aligned_calloc((size_t) nm * (size_t) np_pad, sizeof(float));
+    ctx->m2p = (float *) pywfs_aligned_calloc((size_t) ctx->n_mode_hot * (size_t) np_pad,
+                                              sizeof(float));
+    for (int r = 0; r < nm; r++)
+    {
+        memcpy(ctx->p2m + (size_t) r * (size_t) np_pad,
+               p2m_raw + (size_t) r * (size_t) np,
+               (size_t) np * sizeof(float));
+    }
+    for (int r = 0; r < ctx->n_mode_hot; r++)
+    {
+        memcpy(ctx->m2p + (size_t) r * (size_t) np_pad,
+               m2p_raw + (size_t) r * (size_t) np,
+               (size_t) np * sizeof(float));
+    }
+    free(p2m_raw);
+    free(m2p_raw);
+    pywfs_ctx_init_lowprec(ctx);
+
+    ctx->phi_prev    = (float *) pywfs_aligned_calloc((size_t) np_pad, sizeof(float));
+    ctx->chi_prev    = (float *) pywfs_aligned_calloc((size_t) np_pad, sizeof(float));
+    ctx->dm_ring     = (float *) pywfs_aligned_calloc((size_t) PYWFS_FFT_RING_LEN * (size_t) nm,
+                                                      sizeof(float));
+    ctx->pf_ring     = (float *) pywfs_aligned_calloc((size_t) PYWFS_FFT_RING_LEN * (size_t) nm,
+                                                      sizeof(float));
+    ctx->dm_del_prev = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    ctx->pf_del_prev = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    ctx->dm_del_cur  = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    ctx->pf_del_cur  = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    ctx->delta_c     = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+
+    pywfs_pool_init(&ctx->pool, nthreads, base_cpu);
+    return 0;
+}
+
+static void pywfs_ctx_free(pywfs_fft_ctx_t *ctx)
+{
+    pywfs_pool_free(&ctx->pool);
+    pywfs_level_free(&ctx->fine);
+    if (ctx->has_coarse)
+    {
+        pywfs_level_free(&ctx->coarse);
+    }
+    free(ctx->prol_i);
+    free(ctx->prol_w);
+    free(ctx->p2m);
+    free(ctx->p2m_f16);
+    free(ctx->p2m_f16_scale);
+    free(ctx->p2m_bf16);
+    free(ctx->phi_bf16);
+    free(ctx->m2p);
+    free(ctx->phi_prev);
+    free(ctx->chi_prev);
+    free(ctx->dm_ring);
+    free(ctx->pf_ring);
+    free(ctx->dm_del_prev);
+    free(ctx->pf_del_prev);
+    free(ctx->dm_del_cur);
+    free(ctx->pf_del_cur);
+    free(ctx->delta_c);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+/* ================================================================
+ * 3.  MAIN FPS COMPUTE LOOP
+ * ============================================================= */
+
+static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
+{
+    DEBUG_TRACE_FSTART();
+    errno_t ret = RETURN_SUCCESS;
+
+    int eff_base_cpu = p_base_cpu;
+    if (eff_base_cpu == -1 && p_nthreads > 1u)
+    {
+        /* Auto-pin only on large many-core hosts where the target CCD slice exists */
+        long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+        int  cand  = 32 + (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * 8u);
+        if (ncpus >= 48L && cand + (int) p_nthreads <= (int) ncpus)
+        {
+            eff_base_cpu = cand;
+        }
+        else
+        {
+            eff_base_cpu = -2;
+        }
+    }
+    pywfs_fft_ctx_t ctx;
+    if (pywfs_ctx_load_caldir(&ctx, p_caldir, (int) p_nthreads, eff_base_cpu, (int) p_n_mode_hot) !=
+        0)
+    {
+        DEBUG_TRACE_FEXIT();
+        return RETURN_FAILURE;
+    }
+    pywfs_pool_set_spin_us(&ctx.pool, p_spin_us);
+    uint32_t last_spin_us = p_spin_us;
+
+    IMGID img_wfs = imgid_make_from_name(p_inwfs);
+    resolveIMGID(&img_wfs, ERRMODE_WARN, dcimg, dcnimg);
+    if (img_wfs.ID == -1)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: input WFS stream '%s' not found\n", p_inwfs);
+        pywfs_ctx_free(&ctx);
+        DEBUG_TRACE_FEXIT();
+        return RETURN_FAILURE;
+    }
+
+    uint32_t wx = img_wfs.md->size[0];
+    uint32_t wy = (img_wfs.md->naxis >= 2) ? img_wfs.md->size[1] : 1u;
+    if ((int) wx != ctx.fine.N || (int) wy != ctx.fine.N)
+    {
+        fprintf(stderr, "[pyWFSfft] ERROR: input stream '%s' (%ux%u) != cal N=%d\n",
+                p_inwfs, wx, wy, ctx.fine.N);
+        pywfs_ctx_free(&ctx);
+        DEBUG_TRACE_FEXIT();
+        return RETURN_FAILURE;
+    }
+
+    /* Output modal stream aol<N>_modevalWFS [n_mode x 1] */
+    IMGID img_out = stream_connect_create_2Df32(p_outcoeff, (uint32_t) ctx.n_mode, 1u);
+
+    /* Optional 2D phase and beam amplitude streams */
+    IMGID img_phi = { .ID = -1 };
+    IMGID img_amp = { .ID = -1 };
+    if (p_outphi[0] != '\0')
+    {
+        img_phi = stream_connect_create_2Df32(p_outphi, (uint32_t) ctx.fine.n_wf,
+                                              (uint32_t) ctx.fine.n_wf);
+    }
+    if (p_outamp[0] != '\0')
+    {
+        img_amp = stream_connect_create_2Df32(p_outamp, (uint32_t) ctx.fine.n_wf,
+                                              (uint32_t) ctx.fine.n_wf);
+    }
+
+    /* Optional DM / EOF streams for PSOL & EOF-guided hot-start */
+    IMGID img_dm     = { .ID = -1 };
+    IMGID img_pf     = { .ID = -1 };
+    IMGID img_pfstat = { .ID = -1 };
+    if (p_indm[0] != '\0')
+    {
+        img_dm = imgid_make_from_name(p_indm);
+        resolveIMGID(&img_dm, ERRMODE_NULL, dcimg, dcnimg);
+    }
+    if (p_inpf[0] != '\0')
+    {
+        img_pf = imgid_make_from_name(p_inpf);
+        resolveIMGID(&img_pf, ERRMODE_NULL, dcimg, dcnimg);
+    }
+    if (p_inpfstat[0] != '\0')
+    {
+        img_pfstat = imgid_make_from_name(p_inpfstat);
+        resolveIMGID(&img_pfstat, ERRMODE_NULL, dcimg, dcnimg);
+    }
+
+    float *wfs_copy = (float *) pywfs_aligned_calloc((size_t) ctx.fine.N * (size_t) ctx.fine.N,
+                                                     sizeof(float));
+    float *out_buf  = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
+    float *phi_2d   = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
+                                                     sizeof(float));
+    float *amp_2d   = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
+                                                     sizeof(float));
+
+    o_nframes   = 0u;
+    o_n_cold    = 0u;
+    o_chi2_pred = 0.0f;
+    o_chi2      = 0.0f;
+    o_rms_rad   = 0.0f;
+    o_scint_rms = 0.0f;
+    o_flux_ph   = 0.0f;
+    o_dt_us     = 0.0f;
+
+    MILK_PROCINFO_INIT(self)
+    MILK_PROCINFO_LOOPSTART(self)
+    {
+        if (p_reset)
+        {
+            ctx.has_prev  = 0;
+            ctx.alpha_ema = 0.0f;
+            ctx.ring_cnt  = 0u;
+            memset(ctx.fine.chi, 0, (size_t) ctx.fine.n_pup_pad * sizeof(float));
+            if (ctx.chi_prev != NULL)
+            {
+                memset(ctx.chi_prev, 0, (size_t) ctx.fine.n_pup_pad * sizeof(float));
+            }
+            p_reset = 0;
+        }
+        if (p_spin_us != last_spin_us)
+        {
+            pywfs_pool_set_spin_us(&ctx.pool, p_spin_us);
+            last_spin_us = p_spin_us;
+        }
+
+        /* Lazy-resolve optional DM/PF streams if created after startup */
+        if (img_dm.ID == -1 && p_indm[0] != '\0')
+        {
+            img_dm = imgid_make_from_name(p_indm);
+            resolveIMGID(&img_dm, ERRMODE_NULL, dcimg, dcnimg);
+        }
+        if (img_pf.ID == -1 && p_inpf[0] != '\0')
+        {
+            img_pf = imgid_make_from_name(p_inpf);
+            resolveIMGID(&img_pf, ERRMODE_NULL, dcimg, dcnimg);
+        }
+        if (img_pfstat.ID == -1 && p_inpfstat[0] != '\0')
+        {
+            img_pfstat = imgid_make_from_name(p_inpfstat);
+            resolveIMGID(&img_pfstat, ERRMODE_NULL, dcimg, dcnimg);
+        }
+
+        /* Snapshot input WFS intensity frame */
+        const size_t npix = (size_t) ctx.fine.N * (size_t) ctx.fine.N;
+        if (img_wfs.md->datatype == _DATATYPE_FLOAT)
+        {
+            memcpy(wfs_copy, img_wfs.im->array.F, npix * sizeof(float));
+        }
+        else if (img_wfs.md->datatype == _DATATYPE_UINT16)
+        {
+            for (size_t i = 0; i < npix; i++)
+            {
+                wfs_copy[i] = (float) img_wfs.im->array.UI16[i];
+            }
+        }
+        else
+        {
+            for (size_t i = 0; i < npix; i++)
+            {
+                wfs_copy[i] = (float) img_wfs.im->array.D[i];
+            }
+        }
+
+        const float *dm_ptr = NULL;
+        const float *pf_ptr = NULL;
+        const float *ps_ptr = NULL;
+        if (img_dm.ID != -1 && img_dm.md->datatype == _DATATYPE_FLOAT &&
+            (int) img_dm.md->nelement >= ctx.n_mode)
+        {
+            dm_ptr = img_dm.im->array.F;
+        }
+        if (img_pf.ID != -1 && img_pf.md->datatype == _DATATYPE_FLOAT &&
+            (int) img_pf.md->nelement >= ctx.n_mode)
+        {
+            pf_ptr = img_pf.im->array.F;
+        }
+        if (img_pfstat.ID != -1 && img_pfstat.md->datatype == _DATATYPE_FLOAT &&
+            (int) img_pfstat.md->nelement >= ctx.n_mode)
+        {
+            ps_ptr = img_pfstat.im->array.F;
+        }
+
+        pywfs_solve_cfg_t scfg;
+        scfg.hotstart_mode  = p_hotstart_mode;
+        scfg.use_alpha      = p_use_alpha;
+        scfg.gemv_prec      = (int) p_gemv_prec;
+        scfg.solve_amp      = p_solve_amp;
+        scfg.alpha_ema_rate = p_alpha_ema;
+        scfg.n_gn_c         = (int) p_n_gn_c;
+        scfg.n_cg_c         = (int) p_n_cg_c;
+        scfg.n_gn_f_cold    = (int) p_n_gn_f_cold;
+        scfg.n_cg_f_cold    = (int) p_n_cg_f_cold;
+        scfg.n_gn_rti       = (int) p_n_gn_rti;
+        scfg.n_cg_rti       = (int) p_n_cg_rti;
+        scfg.lam_lap        = p_lam_lap;
+        scfg.lam_l2         = p_lam_l2;
+        scfg.lam_lap_amp    = p_lam_lap_amp;
+        scfg.lam_l2_amp     = p_lam_l2_amp;
+        scfg.ron_e          = p_ron_e;
+        scfg.gamma          = p_gamma;
+        scfg.gamma_amp      = p_gamma_amp;
+        scfg.lat_fr         = p_lat_fr;
+        scfg.eof_beta       = p_eof_beta;
+        scfg.chi2_cold_thr  = p_chi2_cold_thr;
+
+        struct timespec ts0, ts1;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        pywfs_solve_stats_t stats;
+        pywfs_fft_solve_frame(&ctx, wfs_copy, dm_ptr, pf_ptr, ps_ptr, &scfg, out_buf, &stats);
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        float dt_us = (float) (((double) (ts1.tv_sec - ts0.tv_sec) * 1e6) +
+                               ((double) (ts1.tv_nsec - ts0.tv_nsec) * 1e-3));
+
+        /* Publish modal output to aol<N>_modevalWFS */
+        img_out.md->write = 1;
+        memcpy(img_out.im->array.F, out_buf, (size_t) ctx.n_mode * sizeof(float));
+        processinfo_update_output_stream(processinfo, img_out.im, img_wfs.im);
+
+        /* Optional 2D phase output */
+        if (p_pub_phi && img_phi.ID != -1)
+        {
+            memset(phi_2d, 0, (size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf * sizeof(float));
+            for (int p = 0; p < ctx.fine.n_pup; p++)
+            {
+                phi_2d[ctx.fine.pup_yx[p]] = ctx.fine.phi[p];
+            }
+            img_phi.md->write = 1;
+            memcpy(img_phi.im->array.F, phi_2d,
+                   (size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf * sizeof(float));
+            processinfo_update_output_stream(processinfo, img_phi.im, img_wfs.im);
+        }
+
+        /* Optional 2D beam amplitude (scintillation) output: A(y,x) = A0(y,x) * exp(chi) */
+        if (p_pub_amp && img_amp.ID != -1)
+        {
+            pywfs_level_fill_amp_2d(&ctx.fine, amp_2d);
+            img_amp.md->write = 1;
+            memcpy(img_amp.im->array.F, amp_2d,
+                   (size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf * sizeof(float));
+            processinfo_update_output_stream(processinfo, img_amp.im, img_wfs.im);
+        }
+
+        o_nframes++;
+        if (stats.used_cold)
+        {
+            o_n_cold++;
+        }
+        if (stats.chi2_pred > 0.0f)
+        {
+            o_chi2_pred = (o_chi2_pred <= 0.0f) ? stats.chi2_pred
+                                                : (0.98f * o_chi2_pred + 0.02f * stats.chi2_pred);
+        }
+        o_chi2      = (o_nframes == 1u) ? stats.chi2_final
+                                        : (0.98f * o_chi2 + 0.02f * stats.chi2_final);
+        o_rms_rad   = (o_nframes == 1u) ? stats.rms_rad
+                                        : (0.95f * o_rms_rad + 0.05f * stats.rms_rad);
+        o_scint_rms = (o_nframes == 1u) ? stats.scint_rms
+                                        : (0.95f * o_scint_rms + 0.05f * stats.scint_rms);
+        o_flux_ph   = (o_nframes == 1u) ? stats.flux_ph
+                                        : (0.95f * o_flux_ph + 0.05f * stats.flux_ph);
+        o_coh_sr    = (o_nframes == 1u) ? stats.coh_sr
+                                        : (0.95f * o_coh_sr + 0.05f * stats.coh_sr);
+        o_dt_us     = (o_nframes == 1u) ? dt_us : (0.95f * o_dt_us + 0.05f * dt_us);
+
+        if (processinfo != NULL && (o_nframes % 50u) == 1u)
+        {
+            const char *backend =
+                ctx.fine.use_fftw
+                    ? "fftw3f"
+                    : ((p_gemv_prec == 2u && ctx.has_bf16)
+                           ? "avx512+bf16"
+                           : ((p_gemv_prec >= 1u && ctx.has_f16) ? "avx512+fp16" : "avx512"));
+            processinfo_WriteMessage_fmt(
+                processinfo,
+                "N=%d(%s%s) M=%d chi2=%.2f rms=%.2frad chi=%.2f cohSR=%.2f cold=%lu dt=%.0fus",
+                ctx.fine.N, backend, p_solve_amp ? "+amp" : "", ctx.n_mode, o_chi2, o_rms_rad,
+                o_scint_rms, o_coh_sr, (unsigned long) o_n_cold, o_dt_us);
+        }
+    }
+    MILK_PROCINFO_END(self)
+
+    if (dcfpsptr != NULL)
+    {
+        fpsresync_modvar_to_fps(dcfpsptr, dcfpsbindings, dcfpsnbindings);
+    }
+
+    free(wfs_copy);
+    free(out_buf);
+    free(phi_2d);
+    free(amp_2d);
+    pywfs_ctx_free(&ctx);
+
+    DEBUG_TRACE_FEXIT();
+    return ret;
+}
+
+const MILK_RUNNABLE runnable_pyramidWFStools_pyWFSfft = {
+    .kind = MILK_RUNNABLE_FPS,
+    .app  = { .fps_name         = "pyWFSfft",
+              .cmdkey           = "pyWFSfft",
+              .description      = "Nonlinear 2D-FFT Gauss-Newton Pyramid WFS reconstructor",
+              .description_long = "Drop-in nonlinear Fourier-optics Pyramid WFS reconstructor "
+                                  "(Cal-FFT-GN) using 16-lane AVX-512 2D FFTs (with automatic "
+                                  "portable FFTW3F fallback for arbitrary even N or non-AVX-512 "
+                                  "CPUs), spider-aware Laplacian regularization, exact Poisson-RON "
+                                  "Fisher weighting, Cold TURBO multi-grid warm-start, PSOL/EOF-"
+                                  "guided Hot-Start RTI, and reduced-chi2 shock fallback." },
+    .srcfile = __FILE__,
+    MILK_PARAMS_REF(pyWFSfft),
+    .compute = pyWFSfft_compute,
+};
+EXPORT_FPSEXEC(cacao, "pywfsfft", runnable_pyramidWFStools_pyWFSfft);

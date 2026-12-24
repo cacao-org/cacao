@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+set -euo pipefail
+
+case "${1-}" in
+    -h1|--help-oneline)
+        echo "start real-time Cal-FFT-GN nonlinear Pyramid WFS reconstructor (cacao-fpsexec-pywfsfft)"
+        exit 0
+        ;;
+    -h2|--help-description)
+        echo "Launch cacao-fpsexec-pywfsfft as a drop-in nonlinear Fourier-optics replacement for wfs2cmodeval-<N> using an external calibration directory."
+        exit 0
+        ;;
+    -h|--help|-hm|--help-mono)
+        cat <<'EOF'
+Usage: cacao-pyrwfs-fft <loop> [caldir] [options...]
+   or: cacao-pyrwfs-fft .loop=1 .caldir=../conf/pywfsfft .nthreads=4 ...
+
+Start real-time Cal-FFT-GN Pyramid WFS reconstructor via pyrwfs.fft_start.
+EOF
+        command -v milk-cli >/dev/null 2>&1 && MILK_QUIET=1 milk-cli -q -c "pyrwfs.fft_start -h" || true
+        exit 0
+        ;;
+esac
+
+_q=""
+printf -v _q '%q ' "$@"
+MILK_QUIET=1 exec milk-cli -q -e -o -c "pyrwfs.fft_start ${_q}"

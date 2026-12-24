@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+set -euo pipefail
+
+case "${1-}" in
+    -h1|--help-oneline)
+        echo "build generic Cal-FFT-GN Pyramid WFS calibration bundle (cacao-fpsexec-pywfsfftcal)"
+        exit 0
+        ;;
+    -h2|--help-description)
+        echo "Process standard CACAO WFS/DM calibration products (wfsref, CMmodesDM, optional pup/nomgeom/wfsmask/CMmodesWFS) into a FITS calibration directory for cacao-fpsexec-pywfsfft."
+        exit 0
+        ;;
+    -h|--help|-hm|--help-mono)
+        cat <<'EOF'
+Usage: cacao-pyrwfs-fftcal <wfsref> <dmmodes> [outcaldir] [lambda_um] [options...]
+   or: cacao-pyrwfs-fftcal .wfsref=wfsref.fits .dmmodes=CMmodesDM.fits .outcaldir=./cal ...
+
+Build generic Cal-FFT-GN Pyramid WFS FITS calibration bundle via pyrwfs.fftcal.
+EOF
+        command -v milk-cli >/dev/null 2>&1 && MILK_QUIET=1 milk-cli -q -c "pyrwfs.fftcal -h" || true
+        exit 0
+        ;;
+esac
+
+_q=""
+printf -v _q '%q ' "$@"
+MILK_QUIET=1 exec milk-cli -q -e -o -c "pyrwfs.fftcal ${_q}"

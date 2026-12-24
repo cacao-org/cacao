@@ -1,0 +1,619 @@
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+"""End-to-end verification tests for generic Cal-FFT-GN C compute units:
+  - cacao-fpsexec-pywfsfftcal (generic C11/LAPACKE/FFTW3 calibration processor)
+  - cacao-fpsexec-pywfsfft    (real-time AVX-512 / portable FFTW3F reconstructor)
+  - pyrwfs.fftcal / pyrwfs.fft_start Bash commands & CLI wrappers
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from astropy.io import fits
+
+INST = Path("/home/guyon/src/milk/_install/milk-1.03.00")
+BIN = INST / "bin"
+
+
+def make_env(tmp_path: Path) -> dict[str, str]:
+    shm = tmp_path / "shm"
+    cache = tmp_path / "calc_cache"
+    work = tmp_path / "work"
+    shm.mkdir(exist_ok=True)
+    cache.mkdir(exist_ok=True)
+    work.mkdir(exist_ok=True)
+    env = os.environ.copy()
+    env["MILK_INSTALLDIR"] = str(INST)
+    env["MILK_SHM_DIR"] = str(shm)
+    env["MILK_CALC_CACHE"] = str(cache)
+    env["TMPDIR"] = str(tmp_path)
+    env["PATH"] = f"{BIN}:{env.get('PATH', '')}"
+    env["MILK_QUIET"] = "1"
+    return env
+
+
+def run_cmd(cmd: list[str], env: dict[str, str], cwd: Path, timeout: int = 120) -> subprocess.CompletedProcess:
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
+            f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    return proc
+
+
+def pyr_1d_edge(u: np.ndarray, alpha: float) -> np.ndarray:
+    au = np.abs(u)
+    re = np.empty_like(u, dtype=np.float64)
+    im = np.empty_like(u, dtype=np.float64)
+    m = au >= 0.5
+    sh = math.sin(0.5 * alpha) / (0.5 * alpha)
+    re[m] = sh * np.cos(alpha * au[m])
+    im[m] = -sh * np.sin(alpha * au[m])
+    cu = np.cos(alpha * au[~m])
+    re[~m] = (2.0 * cu * math.sin(0.5 * alpha)) / alpha
+    im[~m] = -(2.0 * (1.0 - cu * math.cos(0.5 * alpha))) / alpha
+    return re + 1j * im
+
+
+def build_pyr_mask(n_fft: int, pup_sep: float, fstop_frac: float = 0.45) -> np.ndarray:
+    iu = np.fft.fftfreq(n_fft) * float(n_fft)
+    half = n_fft // 2
+    alpha = math.pi * pup_sep
+    w1 = ((np.abs(iu) <= fstop_frac * n_fft) & (iu != -half)).astype(np.float64)
+    t1 = pyr_1d_edge(iu, alpha) * w1
+    return np.outer(t1, t1)
+
+
+def sim_pywfs_exact(pup: np.ndarray, phi: np.ndarray, n_fft: int, pup_sep: float, flux: float = 1e6) -> np.ndarray:
+    n_wf = pup.shape[0]
+    pad = (n_fft - n_wf) // 2
+    M = build_pyr_mask(n_fft, pup_sep)
+    E = np.zeros((n_fft, n_fft), dtype=np.complex128)
+    E[pad : pad + n_wf, pad : pad + n_wf] = pup * np.exp(1j * phi)
+    Ew = np.fft.ifft2(np.fft.fft2(E) * M)
+    I = Ew.real**2 + Ew.imag**2
+    I /= max(float(np.sum(I)), 1e-18)
+    return (I * flux).astype(np.float32)
+
+
+def make_fourier_dm_modes(nact: int, n_mode: int) -> np.ndarray:
+    """Build smooth orthonormal 2D cosine/sine DM control modes [n_mode, nact, nact]."""
+    yy, xx = np.indices((nact, nact), dtype=np.float64)
+    u = (xx - 0.5 * (nact - 1)) / (0.5 * nact)
+    v = (yy - 0.5 * (nact - 1)) / (0.5 * nact)
+    modes = []
+    freqs = []
+    for ky in range(-4, 5):
+        for kx in range(-4, 5):
+            if kx == 0 and ky == 0:
+                continue
+            if ky < 0 or (ky == 0 and kx < 0):
+                continue
+            freqs.append((kx * kx + ky * ky, kx, ky))
+    freqs.sort()
+    for _, kx, ky in freqs:
+        ang = math.pi * (kx * u + ky * v)
+        modes.append(np.cos(ang))
+        if len(modes) >= n_mode:
+            break
+        modes.append(np.sin(ang))
+        if len(modes) >= n_mode:
+            break
+    cube = np.asarray(modes[:n_mode], dtype=np.float64)
+    # Gram-Schmidt orthonormalize in actuator space
+    flat = cube.reshape(n_mode, -1)
+    q, _ = np.linalg.qr(flat.T)
+    return (q.T.reshape(n_mode, nact, nact) * 0.25).astype(np.float32)
+
+
+def run_fft_recon_single_frame(
+    env: dict[str, str],
+    work: Path,
+    caldir: Path,
+    frames: list[np.ndarray],
+    fps_name: str = "pywfsfft_t",
+    extra_args: str = "",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Feed one or more WFS frames into cacao-fpsexec-pywfsfft via MILK SHM and return outputs."""
+    in_fits = work / f"{fps_name}_in.fits"
+    out_coeff_fits = work / f"{fps_name}_coeff.fits"
+    out_phi_fits = work / f"{fps_name}_phi.fits"
+    fits.writeto(in_fits, frames[0].astype(np.float32), overwrite=True)
+
+    # Use short relative paths (MILK FPS string limit is 63 chars; cwd=work)
+    cal_rel = caldir.name if caldir.parent == work else str(caldir)
+    init_cmd = (
+        f"iofits.loadfits {in_fits.name} @S:test_wfs0 1; "
+        f"cacao-fpsexec-pywfsfft -n {fps_name} fpsinit "
+        f".inwfs=test_wfs0 .outcoeff=test_coeff .outphi=test_phi "
+        f".caldir={cal_rel} .nthreads=2 .base_cpu=-2 .hotstart_mode=0 "
+        f".pub_phi=ON .use_alpha=OFF {extra_args}; "
+        f"milk-fps-set -q {fps_name}.procinfo.loopcntMax={len(frames)} "
+        f"{fps_name}.procinfo.triggermode=0"
+    )
+    run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+    run_cmd([str(BIN / "cacao-fpsexec-pywfsfft"), "-n", fps_name, "run"], env, work)
+    save_cmd = (
+        f"iofits.saveFITS test_coeff {out_coeff_fits.name}; "
+        f"iofits.saveFITS test_phi {out_phi_fits.name}; "
+        f"milk-fps-rm -f -q --ignore-missing {fps_name}; "
+        f"milk-stream-rm -q --ignore-missing test_wfs0 test_coeff test_phi"
+    )
+    run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", save_cmd], env, work)
+    return (
+        np.asarray(fits.getdata(out_coeff_fits), dtype=np.float64).ravel(),
+        np.asarray(fits.getdata(out_phi_fits), dtype=np.float64),
+    )
+
+
+def test_generic_unsegmented_circular_no_pupil_camera(tmp_path: Path):
+    """Generic circular PyWFS (N=96, AVX-512 path) with NO inpup & NO explicit pup_sep."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 32
+    pup_sep_true = 0.52
+    lam_um = 0.85
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    rr = np.hypot(xx - 0.5 * (n_wf - 1), yy - 0.5 * (n_wf - 1))
+    pup_true = ((rr <= 0.44 * n_wf) & (rr >= 0.12 * n_wf)).astype(np.float64)
+
+    wfsref = sim_pywfs_exact(pup_true, np.zeros((n_wf, n_wf)), n_fft, pup_sep_true, flux=1e6)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+
+    wfsref_p = work / "wfsref.fits"
+    cmdm_p = work / "CMmodesDM.fits"
+    caldir = work / "cal_circ96"
+    fits.writeto(wfsref_p, wfsref, overwrite=True)
+    fits.writeto(cmdm_p, cm_dm, overwrite=True)
+
+    # Calibrate WITHOUT inpup and WITHOUT pup_sep (fully auto-detected from wfsref!)
+    run_cmd(
+        [
+            str(BIN / "cacao-fpsexec-pywfsfftcal"),
+            "-n",
+            "fftcal_circ",
+            "exec",
+            ".inwfsref=wfsref.fits",
+            ".indmmodes=CMmodesDM.fits",
+            ".outcaldir=cal_circ96",
+            f".lambda_um={lam_um}",
+            ".pup_sep=0.0",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=OFF",
+        ],
+        env,
+        work,
+    )
+
+    meta = json.loads((caldir / "cal_meta.json").read_text())
+    assert meta["n_fft_f"] == n_fft
+    assert meta["n_fft_c"] == n_fft // 2
+    assert meta["n_islands"] == 1
+    assert abs(meta["pup_sep_x"] - pup_sep_true) < 0.02
+    assert abs(meta["pup_sep_y"] - pup_sep_true) < 0.02
+    assert meta["corr_flat_f"] > 0.99
+
+    # Synthesize an aberrated wavefront from the calibrated DM modal basis m2p
+    m2p = np.asarray(fits.getdata(caldir / "m2p.fits"), dtype=np.float64)
+    mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
+    rng = np.random.default_rng(42)
+    c_true = rng.normal(0.0, 0.06, size=n_mode)
+    phi_vec = c_true @ m2p
+    phi_vec -= np.mean(phi_vec)
+    # Rescale to ~0.75 rad RMS (solidly nonlinear regime for unmodulated PyWFS!)
+    scale = 0.75 / float(np.std(phi_vec))
+    c_true *= scale
+    phi_vec *= scale
+
+    phi_2d = np.zeros((n_wf, n_wf), dtype=np.float64)
+    phi_2d.ravel()[np.flatnonzero((mask_f & 1) > 0)] = phi_vec
+    wfs_ab = sim_pywfs_exact(pup_true, phi_2d, n_fft, pup_sep_true, flux=1e6)
+
+    c_rec, phi_rec = run_fft_recon_single_frame(env, work, caldir, [wfs_ab], fps_name="fft_circ")
+    assert c_rec.shape == (n_mode,)
+    corr_c = float(np.corrcoef(c_true, c_rec)[0, 1])
+    act = (pup_true > 0.5) & ((mask_f & 1) > 0)
+    err_rms = float(np.std(phi_rec[act] - phi_2d[act]))
+    assert corr_c > 0.97, f"Expected modal corr > 0.97, got {corr_c:.4f}"
+    assert err_rms < 0.14, f"Expected phase err < 0.14 rad, got {err_rms:.4f}"
+
+    # Verify FP16 (default .gemv_prec=1) and BF16 (.gemv_prec=2) vs FP32 (.gemv_prec=0) parity
+    c_fp32, phi_fp32 = run_fft_recon_single_frame(
+        env, work, caldir, [wfs_ab], fps_name="fft_circ_f32", extra_args=".gemv_prec=0"
+    )
+    assert np.allclose(phi_rec, phi_fp32, atol=1e-6), "Phase must match identically for FP16 vs FP32"
+    corr_f16 = float(np.corrcoef(c_rec, c_fp32)[0, 1])
+    rel_f16 = float(np.linalg.norm(c_rec - c_fp32) / max(np.linalg.norm(c_fp32), 1e-12))
+    assert corr_f16 > 0.99999, f"FP16 vs FP32 modal corr too low: {corr_f16:.7f}"
+    assert rel_f16 < 1e-3, f"FP16 vs FP32 rel RMS diff too high: {rel_f16:.4e}"
+
+    c_bf16, _ = run_fft_recon_single_frame(
+        env, work, caldir, [wfs_ab], fps_name="fft_circ_bf16", extra_args=".gemv_prec=2"
+    )
+    corr_bf16 = float(np.corrcoef(c_bf16, c_fp32)[0, 1])
+    assert corr_bf16 > 0.9995, f"BF16 vs FP32 modal corr too low: {corr_bf16:.6f}"
+
+
+def test_generic_n192_3island_avx512_4stage(tmp_path: Path):
+    """4-stage AVX-512 grid size N=192 + generic 3-arm spider pupil via cacao-pyrwfs-fftcal."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 192, 96, 20, 36
+    pup_sep = 0.50
+    lam_um = 1.00
+
+    # Generic 3-arm (120-deg) spider pupil (proves zero Subaru 4-quadrant hardcoding!)
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    dy = yy - 0.5 * (n_wf - 1)
+    dx = xx - 0.5 * (n_wf - 1)
+    rr = np.hypot(dx, dy)
+    ang = np.arctan2(dy, dx)
+    pup = ((rr <= 0.45 * n_wf) & (rr >= 0.14 * n_wf)).astype(np.float64)
+    for th in (0.0, 2.0 * math.pi / 3.0, -2.0 * math.pi / 3.0):
+        # Half-ray spider of width 2.2 px from center outward
+        proj = dx * math.cos(th) + dy * math.sin(th)
+        perp = np.abs(-dx * math.sin(th) + dy * math.cos(th))
+        pup[(proj >= 0.0) & (perp <= 2.2)] = 0.0
+
+    wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=2e6)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+
+    wfsref_p = work / "wfsref192.fits"
+    cmdm_p = work / "CMmodesDM192.fits"
+    pup_p = work / "pup96.fits"
+    caldir = work / "cal_192_3isl"
+    fits.writeto(wfsref_p, wfsref, overwrite=True)
+    fits.writeto(cmdm_p, cm_dm, overwrite=True)
+    fits.writeto(pup_p, pup.astype(np.float32), overwrite=True)
+
+    # Run via the generic CLI wrapper cacao-pyrwfs-fftcal
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={wfsref_p}",
+            f".dmmodes={cmdm_p}",
+            f".outcaldir={caldir}",
+            f".pup={pup_p}",
+            f".lambda_um={lam_um}",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.92",
+            ".if_coupling=0.15",
+            ".gain_cal=0",
+        ],
+        env,
+        work,
+    )
+
+    meta = json.loads((caldir / "cal_meta.json").read_text())
+    assert meta["n_fft_f"] == 192
+    assert meta["n_fft_c"] == 96
+    assert meta["n_islands"] == 3, f"Expected 3 BFS islands, got {meta['n_islands']}"
+    assert meta["corr_flat_f"] > 0.999
+
+    # Verify coarse mask inherited exact 3 island IDs {1, 2, 3}
+    mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
+    mask_c = np.asarray(fits.getdata(caldir / "pup_mask_c.fits"), dtype=np.uint8)
+    assert set(np.unique((mask_f[(mask_f & 1) > 0] >> 2) & 7)) == {1, 2, 3}
+    assert set(np.unique((mask_c[(mask_c & 1) > 0] >> 2) & 7)) == {1, 2, 3}
+
+    # Test nonlinear phase + 1.2 rad petal jump on island 1 through portable FFTW3F backend (N=192)
+    m2p = np.asarray(fits.getdata(caldir / "m2p.fits"), dtype=np.float64)
+    rng = np.random.default_rng(123)
+    c_true = rng.normal(0.0, 0.04, size=n_mode)
+    phi_vec = c_true @ m2p
+    phi_vec = phi_vec * (0.6 / float(np.std(phi_vec)))
+    act_idx = np.flatnonzero((mask_f & 1) > 0)
+    phi_2d = np.zeros((n_wf, n_wf), dtype=np.float64)
+    phi_2d.ravel()[act_idx] = phi_vec
+    isl1 = ((mask_f >> 2) & 7) == 1
+    phi_2d[isl1] += 1.2
+    phi_2d[pup > 0.5] -= np.mean(phi_2d[pup > 0.5])
+
+    wfs_ab = sim_pywfs_exact(pup, phi_2d, n_fft, pup_sep, flux=2e6)
+    _, phi_rec = run_fft_recon_single_frame(env, work, caldir, [wfs_ab], fps_name="fft_192")
+
+    act = pup > 0.5
+    phi_rec_z = phi_rec[act] - np.mean(phi_rec[act])
+    phi_tru_z = phi_2d[act] - np.mean(phi_2d[act])
+    corr_phi = float(np.corrcoef(phi_tru_z, phi_rec_z)[0, 1])
+    err_rms = float(np.std(phi_rec_z - phi_tru_z))
+    assert corr_phi > 0.985, f"Expected N=192 AVX-512 phase corr > 0.985, got {corr_phi:.4f}"
+    assert err_rms < 0.12, f"Expected N=192 AVX-512 phase err < 0.12 rad, got {err_rms:.4f}"
+
+
+def test_generic_arbitrary_n100_fftw3f_fallback(tmp_path: Path):
+    """Non-AVX-512 arbitrary even grid N=100 exercising portable FFTW3F backend end-to-end."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 100, 50, 14, 24
+    pup_sep = 0.50
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    rr = np.hypot(xx - 0.5 * (n_wf - 1), yy - 0.5 * (n_wf - 1))
+    pup = ((rr <= 0.44 * n_wf) & (rr >= 0.12 * n_wf)).astype(np.float64)
+
+    wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=1e6)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+
+    wfsref_p = work / "wfsref100.fits"
+    cmdm_p = work / "CMmodesDM100.fits"
+    pup_p = work / "pup50.fits"
+    caldir = work / "cal_100_fftw"
+    fits.writeto(wfsref_p, wfsref, overwrite=True)
+    fits.writeto(cmdm_p, cm_dm, overwrite=True)
+    fits.writeto(pup_p, pup.astype(np.float32), overwrite=True)
+
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={wfsref_p}",
+            f".dmmodes={cmdm_p}",
+            f".outcaldir={caldir}",
+            f".pup={pup_p}",
+            ".lambda_um=0.85",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=0",
+        ],
+        env,
+        work,
+    )
+
+    meta = json.loads((caldir / "cal_meta.json").read_text())
+    assert meta["n_fft_f"] == 100
+    assert meta["n_fft_c"] == 50
+    assert meta["corr_flat_f"] > 0.999
+
+    m2p = np.asarray(fits.getdata(caldir / "m2p.fits"), dtype=np.float64)
+    mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
+    rng = np.random.default_rng(77)
+    c_true = rng.normal(0.0, 0.05, size=n_mode)
+    phi_vec = c_true @ m2p
+    phi_vec -= np.mean(phi_vec)
+    scale = 0.70 / float(np.std(phi_vec))
+    c_true *= scale
+    phi_vec *= scale
+    phi_2d = np.zeros((n_wf, n_wf), dtype=np.float64)
+    phi_2d.ravel()[np.flatnonzero((mask_f & 1) > 0)] = phi_vec
+
+    wfs_ab = sim_pywfs_exact(pup, phi_2d, n_fft, pup_sep, flux=1e6)
+    c_rec, phi_rec = run_fft_recon_single_frame(env, work, caldir, [wfs_ab], fps_name="fft_100")
+    corr_c = float(np.corrcoef(c_true, c_rec)[0, 1])
+    act = (pup > 0.5) & ((mask_f & 1) > 0)
+    err_rms = float(np.std(phi_rec[act] - phi_2d[act]))
+    assert corr_c > 0.97, f"Expected N=100 FFTW3F modal corr > 0.97, got {corr_c:.4f}"
+    assert err_rms < 0.14, f"Expected N=100 FFTW3F phase err < 0.14 rad, got {err_rms:.4f}"
+
+
+def test_parity_vs_ao3k_scexao_python_calibrator(tmp_path: Path):
+    """Compare cacao-fpsexec-pywfsfftcal against calib_pywfs_fft.py on real AO3k/SCExAO data."""
+    cw = Path("/home/guyon/src/cacao-work")
+    rm_s1 = cw / "_work/ao3k_scexao_rm/stage1"
+    rm_s2 = cw / "_work/ao3k_scexao_rm/stage2"
+    bench = cw / "benches/ao3k_scexao/ao3k_scexao.bench"
+    pup_p = cw / "_work/ao3k_scexao_2stage_fourier/csim_pup.fits"
+    if not (rm_s1.is_dir() and rm_s2.is_dir() and bench.is_file() and pup_p.is_file()):
+        pytest.skip("Real AO3k/SCExAO calibration artifacts not present on this host")
+
+    sys.path.insert(0, str(cw / "benches/ao3k_scexao"))
+    import calib_pywfs_fft as pycal
+
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+
+    # Stage 1: AO3k (160x160, continuous-facesheet biharmonic plate DM, 4-island Subaru pupil)
+    py_dir1 = work / "py_stg1"
+    c_dir1 = work / "c_stg1"
+    m_py1 = pycal.calibrate_stage(1, bench, pup_p, rm_s1, py_dir1)
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={rm_s1 / 'wfsref_full.fits'}",
+            f".dmmodes={rm_s1 / 'CMmodesDM.fits'}",
+            f".outcaldir={c_dir1}",
+            f".pup={pup_p}",
+            f".wfsmask={rm_s1 / 'wfsmask.fits'}",
+            f".cmwfs={rm_s1 / 'CMmodesWFS.fits'}",
+            f".lambda_um={m_py1['lambda_um']}",
+            f".pup_sep={m_py1['pup_sep']}",
+            f".fstop_frac={m_py1['fstop_frac']}",
+            f".dm_diam={m_py1['dm_diam']}",
+            f".if_coupling={m_py1['if_coupling']}",
+            f".plate_k2={m_py1['plate_k2']}",
+            f".plate_k4={m_py1['plate_k4']}",
+        ],
+        env,
+        work,
+    )
+    m_c1 = json.loads((c_dir1 / "cal_meta.json").read_text())
+    assert m_c1["n_islands"] == 4
+    assert m_c1["n_pup_f"] == m_py1["n_pup_f"]
+    assert abs(m_c1["corr_flat_f"] - m_py1["corr_flat_f"]) < 1e-4
+    assert abs(m_c1["gain_cal_med"] - m_py1["gain_cal_med"]) < 0.005
+
+    p2m_py = np.asarray(fits.getdata(py_dir1 / "p2m.fits"), dtype=np.float64)
+    p2m_c = np.asarray(fits.getdata(c_dir1 / "p2m.fits"), dtype=np.float64)
+    m2p_py = np.asarray(fits.getdata(py_dir1 / "m2p.fits"), dtype=np.float64)
+    m2p_c = np.asarray(fits.getdata(c_dir1 / "m2p.fits"), dtype=np.float64)
+    assert p2m_c.shape == p2m_py.shape
+    assert float(np.corrcoef(p2m_c.ravel(), p2m_py.ravel())[0, 1]) > 0.9999
+    assert float(np.corrcoef(m2p_c.ravel(), m2p_py.ravel())[0, 1]) > 0.9999
+
+    # Stage 2: SCExAO (120x120, MEMS Gaussian DM, 4-island Subaru pupil)
+    py_dir2 = work / "py_stg2"
+    c_dir2 = work / "c_stg2"
+    m_py2 = pycal.calibrate_stage(2, bench, pup_p, rm_s2, py_dir2)
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={rm_s2 / 'wfsref_full.fits'}",
+            f".dmmodes={rm_s2 / 'CMmodesDM.fits'}",
+            f".outcaldir={c_dir2}",
+            f".pup={pup_p}",
+            f".wfsmask={rm_s2 / 'wfsmask.fits'}",
+            f".cmwfs={rm_s2 / 'CMmodesWFS.fits'}",
+            f".lambda_um={m_py2['lambda_um']}",
+            f".pup_sep={m_py2['pup_sep']}",
+            f".fstop_frac={m_py2['fstop_frac']}",
+            f".dm_diam={m_py2['dm_diam']}",
+            f".if_coupling={m_py2['if_coupling']}",
+            ".plate_k2=0.0",
+            ".plate_k4=0.0",
+        ],
+        env,
+        work,
+    )
+    m_c2 = json.loads((c_dir2 / "cal_meta.json").read_text())
+    assert m_c2["n_islands"] == 4
+    assert m_c2["n_pup_f"] == m_py2["n_pup_f"]
+    assert abs(m_c2["corr_flat_f"] - m_py2["corr_flat_f"]) < 1e-4
+    p2m_py2 = np.asarray(fits.getdata(py_dir2 / "p2m.fits"), dtype=np.float64)
+    p2m_c2 = np.asarray(fits.getdata(c_dir2 / "p2m.fits"), dtype=np.float64)
+    assert float(np.corrcoef(p2m_c2.ravel(), p2m_py2.ravel())[0, 1]) > 0.9999
+
+
+def test_joint_amplitude_scintillation_output_and_phase_gain(tmp_path: Path):
+    """Joint (phase, beam amplitude) solver writes .outamp=A0*exp(chi) and improves phase & PSF."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 32
+    pup_sep = 0.50
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    u = (xx - 0.5 * (n_wf - 1)) / (0.5 * n_wf)
+    v = (yy - 0.5 * (n_wf - 1)) / (0.5 * n_wf)
+    rr = np.hypot(u, v)
+    pup0 = ((rr <= 0.88) & (rr >= 0.24)).astype(np.float64)
+
+    wfsref = sim_pywfs_exact(pup0, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=5e5)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "wfsref_sc.fits", wfsref, overwrite=True)
+    fits.writeto(work / "CMmodesDM_sc.fits", cm_dm, overwrite=True)
+    fits.writeto(work / "pup_sc.fits", pup0.astype(np.float32), overwrite=True)
+
+    caldir = work / "cal_scint96"
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={work / 'wfsref_sc.fits'}",
+            f".dmmodes={work / 'CMmodesDM_sc.fits'}",
+            f".outcaldir={caldir}",
+            f".pup={work / 'pup_sc.fits'}",
+            ".lambda_um=0.80",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=0",
+        ],
+        env,
+        work,
+    )
+
+    # Smooth Fresnel-like scintillation (40% intensity RMS -> chi_rms=0.20) + 0.35 rad phase
+    act = pup0 > 0.5
+    phi_true = 0.28 * np.cos(2.3 * u + 1.4 * v) + 0.22 * np.sin(3.1 * u - 2.0 * v) + 0.18 * (u**2 - v**2)
+    phi_true = np.where(act, phi_true - np.mean(phi_true[act]), 0.0)
+    phi_true *= 0.35 / float(np.std(phi_true[act]))
+
+    chi_true = 0.25 * np.cos(4.2 * u + 2.5 * v) + 0.20 * np.sin(3.5 * u - 4.1 * v) - 0.15 * np.cos(5.0 * v)
+    chi_true = np.where(act, chi_true - np.mean(chi_true[act]), 0.0)
+    chi_true *= 0.22 / float(np.std(chi_true[act]))
+    e_ratio = float(np.sum((pup0[act] ** 2) * np.exp(2.0 * chi_true[act])) / np.sum(pup0[act] ** 2))
+    chi_true = np.where(act, chi_true - 0.5 * math.log(e_ratio), 0.0)
+    amp_true = pup0 * np.exp(chi_true)
+
+    wfs_sc = sim_pywfs_exact(amp_true, phi_true, n_fft, pup_sep, flux=5e5)
+    fits.writeto(work / "wfs_sc_in.fits", wfs_sc, overwrite=True)
+
+    # (A) Phase-only solve (3 frames RTI warmup via hotstart_mode=1)
+    def run_mode(tag: str, solve_amp: str, n_frames: int = 3) -> tuple[np.ndarray, np.ndarray]:
+        init_cmd = (
+            f"iofits.loadfits wfs_sc_in.fits @S:sc_wfs 1; "
+            f"cacao-fpsexec-pywfsfft -n {tag} fpsinit "
+            f".inwfs=sc_wfs .outcoeff=sc_c .outphi=sc_phi .outamp=sc_amp "
+            f".caldir={caldir.name} .nthreads=2 .base_cpu=-2 .hotstart_mode=1 "
+            f".n_gn_f_cold=3 .n_cg_f_cold=4 .n_gn_rti=1 .n_cg_rti=3 "
+            f".solve_amp={solve_amp} .pub_phi=ON .pub_amp=ON .use_alpha=OFF "
+            f".lam_lap_amp=25.0 .lam_l2_amp=6.0; "
+            f"milk-fps-set -q {tag}.procinfo.loopcntMax={n_frames} {tag}.procinfo.triggermode=0"
+        )
+        run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+        run_cmd([str(BIN / "cacao-fpsexec-pywfsfft"), "-n", tag, "run"], env, work)
+        save_cmd = (
+            f"iofits.saveFITS sc_phi {tag}_phi.fits; "
+            f"iofits.saveFITS sc_amp {tag}_amp.fits; "
+            f"milk-fps-rm -f -q --ignore-missing {tag}; "
+            f"milk-stream-rm -q --ignore-missing sc_wfs sc_c sc_phi sc_amp"
+        )
+        run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", save_cmd], env, work)
+        return (
+            np.asarray(fits.getdata(work / f"{tag}_phi.fits"), dtype=np.float64),
+            np.asarray(fits.getdata(work / f"{tag}_amp.fits"), dtype=np.float64),
+        )
+
+    phi_po, amp_po = run_mode("sc_po", "OFF")
+    phi_jt, amp_jt = run_mode("sc_jt", "ON")
+
+    # When solve_amp=OFF, outamp matches nominal pup_amp_f; when ON, outamp recovers scintillation
+    pup_nom = np.asarray(fits.getdata(caldir / "pup_amp_f.fits"), dtype=np.float64)
+    assert np.allclose(amp_po, pup_nom, atol=1e-6)
+    assert amp_jt.shape == (n_wf, n_wf)
+    assert np.allclose(amp_jt[~act], 0.0, atol=1e-6)
+    # Exact total beam power conservation sum(A^2) == sum(A0^2)
+    pow_rel = abs(float(np.sum(amp_jt**2) - np.sum(pup_nom**2))) / float(np.sum(pup_nom**2))
+    assert pow_rel < 1e-3, f"Beam power conservation violated: {pow_rel:.3e}"
+
+    # Amplitude scintillation correlation
+    corr_amp = float(np.corrcoef((amp_jt - pup_nom)[act], (amp_true - pup0)[act])[0, 1])
+    assert corr_amp > 0.90, f"Expected beam amplitude corr > 0.90, got {corr_amp:.4f}"
+
+    # Joint amplitude improves phase reconstruction under scintillation
+    err_po = float(np.std((phi_po - phi_true)[act]))
+    err_jt = float(np.std((phi_jt - phi_true)[act]))
+    assert err_jt < 0.75 * err_po, f"Expected joint phase err < 0.75*phase-only ({err_jt:.4f} vs {err_po:.4f})"
+
+    # Joint complex field E = A*exp(i*phi) dramatically improves reconstructed PSF accuracy
+    def psf_of(a: np.ndarray, ph: np.ndarray) -> np.ndarray:
+        pad = (n_fft - n_wf) // 2
+        E = np.zeros((n_fft, n_fft), dtype=np.complex128)
+        E[pad : pad + n_wf, pad : pad + n_wf] = a * np.exp(1j * ph)
+        F = np.fft.fft2(E)
+        return F.real**2 + F.imag**2
+
+    psf_t = psf_of(amp_true, phi_true)
+    psf_po_err = float(np.linalg.norm(psf_of(pup_nom, phi_po) - psf_t) / np.linalg.norm(psf_t))
+    psf_jt_err = float(np.linalg.norm(psf_of(amp_jt, phi_jt) - psf_t) / np.linalg.norm(psf_t))
+    assert psf_jt_err < 0.5 * psf_po_err, (
+        f"Expected joint PSF err < 0.5*phase-only ({psf_jt_err:.4f} vs {psf_po_err:.4f})"
+    )
+
+
+def test_cli_wrappers_and_help(tmp_path: Path):
+    """Verify CLI wrappers and milk-cli Bash commands expose clean help output."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    for tool in ("cacao-fpsexec-pywfsfftcal", "cacao-fpsexec-pywfsfft",
+                 "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft"):
+        out = run_cmd([str(BIN / tool), "-h"], env, work).stdout
+        assert len(out.strip()) > 20
