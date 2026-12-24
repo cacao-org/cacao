@@ -68,14 +68,14 @@ static float    p_gamma_amp     = 0.95f;
 static float    p_lat_fr        = 2.50f;
 static float    p_eof_beta      = 0.50f;
 static float    p_chi2_cold_thr = 3.0f;
-static int32_t  p_pub_phi       = 0;
-static int32_t  p_solve_amp     = 0;
-static int32_t  p_pub_amp       = 0;
-static int32_t  p_use_alpha     = 1;
+static int64_t  p_pub_phi       = 0;
+static int64_t  p_solve_amp     = 0;
+static int64_t  p_pub_amp       = 0;
+static int64_t  p_use_alpha     = 1;
 static float    p_alpha_ema     = 0.04f;
 static uint32_t p_gemv_prec     = 1;
 static uint32_t p_spin_us       = 2000;
-static int32_t  p_reset         = 0;
+static int64_t  p_reset         = 0;
 
 /* Live FPS output telemetry */
 static uint64_t o_nframes   = 0;

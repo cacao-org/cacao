@@ -54,8 +54,8 @@ static char fname_loRM[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char fname_loRMmodes[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 
 // Toggles
-static int32_t update_RMfiles = 0;
-static int32_t update_align   = 0;
+static int64_t update_RMfiles = 0;
+static int64_t update_align   = 0;
 
 #define FPS_PARAMS(X)                                                                           \
     X(".AOloopindex", &AOloopindex, FPTYPE_INT32, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT), \
@@ -408,8 +408,7 @@ static errno_t customCONFcheck()
         }
 
         // Update RM files
-        if (fpi_upRMfiles > -1 &&
-            (milk_data.fpsptr->parray[fpi_upRMfiles].fpflag & FPFLAG_ONOFF))
+        if (fpi_upRMfiles > -1 && milk_data.fpsptr->parray[fpi_upRMfiles].val.i64[0])
         {
             if (FPS_zRMacqu.SMfd > 0)
             {
@@ -452,12 +451,11 @@ static errno_t customCONFcheck()
             }
 
             // set back to OFF
-            milk_data.fpsptr->parray[fpi_upRMfiles].fpflag &= ~FPFLAG_ONOFF;
+            milk_data.fpsptr->parray[fpi_upRMfiles].val.i64[0] = 0;
         }
 
         // update align params for auto mask
-        if (fpi_upAlign > -1 &&
-            (milk_data.fpsptr->parray[fpi_upAlign].fpflag & FPFLAG_ONOFF))
+        if (fpi_upAlign > -1 && milk_data.fpsptr->parray[fpi_upAlign].val.i64[0])
         {
             if (FPS_DMcomb.SMfd > 0)
             {
@@ -478,7 +476,7 @@ static errno_t customCONFcheck()
                 functionparameter_SetParamValue_FLOAT32(milk_data.fpsptr, ".DMgeom.align.OD", od);
                 functionparameter_SetParamValue_FLOAT32(milk_data.fpsptr, ".DMgeom.align.ID", id);
             }
-            milk_data.fpsptr->parray[fpi_upAlign].fpflag &= ~FPFLAG_ONOFF;
+            milk_data.fpsptr->parray[fpi_upAlign].val.i64[0] = 0;
         }
 
         if (fpi_DMmaskCTRL > -1)

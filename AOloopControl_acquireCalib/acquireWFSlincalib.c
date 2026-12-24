@@ -31,8 +31,8 @@ static char fpsname_mlat[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static FPS  FPS_mlat                                   = { 0 };
 
 // Toggles
-static int32_t update_mlat     = 0;
-static int32_t update_RMDMmask = 0;
+static int64_t update_mlat     = 0;
+static int64_t update_RMDMmask = 0;
 
 // WFS frame rate [Hz]
 static float WFSfrequ = 1000.0f;
@@ -47,7 +47,7 @@ static uint32_t NBexcl       = 1;
 static uint32_t NBcycle      = 10;
 static uint32_t NBinnerCycle = 10;
 
-static int32_t MaskMode = 0;
+static int64_t MaskMode = 0;
 
 static char fpsname_DMcomb[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static FPS  FPS_DMcomb                                   = { 0 };
@@ -73,13 +73,13 @@ static float RMDMmaskCx = 10.0f;
 static float RMDMmaskCy = 10.0f;
 static float RMDMmaskR  = 10.0f;
 
-static int32_t normalize = 1;
+static int64_t normalize = 1;
 
-static int32_t Hpokemode = 0;
+static int64_t Hpokemode = 0;
 
-static int32_t autotiming = 1;
+static int64_t autotiming = 1;
 
-static int32_t compPokeMat = 0;
+static int64_t compPokeMat = 0;
 
 // executable scripts
 static char exec_post_RMdecode[FUNCTION_PARAMETER_STRMAXLEN]     = "";
@@ -235,8 +235,7 @@ static errno_t customCONFcheck()
 
         // update hardware latency
         //
-        if (fpi_update_mlat > -1 &&
-            (milk_data.fpsptr->parray[fpi_update_mlat].fpflag & FPFLAG_ONOFF))
+        if (fpi_update_mlat > -1 && (milk_data.fpsptr->parray[fpi_update_mlat].val.i64[0]))
         {
             printf("Updating from mlat FPS\n");
 
@@ -251,14 +250,14 @@ static errno_t customCONFcheck()
                 functionparameter_SetParamValue_FLOAT32(milk_data.fpsptr, ".timing.hardwlatfr",
                                                         latencyfr);
             }
-            milk_data.fpsptr->parray[fpi_update_mlat].fpflag &= ~FPFLAG_ONOFF;
+            milk_data.fpsptr->parray[fpi_update_mlat].val.i64[0] = 0;
         }
 
 
         // Auto timing
         //
         if (fpi_autotiming > -1 &&
-            (milk_data.fpsptr->parray[fpi_autotiming].fpflag & FPFLAG_ONOFF)) // ON state
+            (milk_data.fpsptr->parray[fpi_autotiming].val.i64[0])) // ON state
         {
             printf("UPDATE TIMING >>>>>>>>>\n");
 
@@ -305,7 +304,7 @@ static errno_t customCONFcheck()
             long fpi_update_RMDMmask =
                 functionparameter_GetParamIndex(milk_data.fpsptr, ".RMDMmask.upmlat");
             if (fpi_update_RMDMmask > -1 &&
-                (milk_data.fpsptr->parray[fpi_update_RMDMmask].fpflag & FPFLAG_ONOFF))
+                (milk_data.fpsptr->parray[fpi_update_RMDMmask].val.i64[0]))
             {
                 printf("Updating RM DM mask\n");
 
@@ -393,7 +392,7 @@ static errno_t customCONFcheck()
                     functionparameter_SetParamValue_FLOAT32(milk_data.fpsptr, ".timing.hardwlatfr",
                                                             latencyfr);
                 }
-                milk_data.fpsptr->parray[fpi_update_RMDMmask].fpflag &= ~FPFLAG_ONOFF;
+                milk_data.fpsptr->parray[fpi_update_RMDMmask].val.i64[0] = 0;
             }
 
 
@@ -403,8 +402,7 @@ static errno_t customCONFcheck()
             //
             long fpi_compPokeMat =
                 functionparameter_GetParamIndex(milk_data.fpsptr, ".compPokeMat");
-            if (fpi_compPokeMat > -1 &&
-                (milk_data.fpsptr->parray[fpi_compPokeMat].fpflag & FPFLAG_ONOFF))
+            if (fpi_compPokeMat > -1 && (milk_data.fpsptr->parray[fpi_compPokeMat].val.i64[0]))
             {
                 imageID IDdmRM = image_ID(dmstream, dcimg, dcnimg);
 
@@ -412,8 +410,7 @@ static errno_t customCONFcheck()
                 {
                     long fpi_Hpokemode =
                         functionparameter_GetParamIndex(milk_data.fpsptr, ".Hpoke");
-                    if (fpi_Hpokemode > -1 &&
-                        (milk_data.fpsptr->parray[fpi_Hpokemode].fpflag & FPFLAG_ONOFF))
+                    if (fpi_Hpokemode > -1 && (milk_data.fpsptr->parray[fpi_Hpokemode].val.i64[0]))
                     {
                         AOloopControl_computeCalib_mkHadamardModes("RMDMmask", "Hpoke");
 
@@ -462,7 +459,7 @@ static errno_t customCONFcheck()
                     }
                 }
 
-                milk_data.fpsptr->parray[fpi_compPokeMat].fpflag &= ~FPFLAG_ONOFF;
+                milk_data.fpsptr->parray[fpi_compPokeMat].val.i64[0] = 0;
             }
         }
     }

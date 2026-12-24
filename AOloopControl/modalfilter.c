@@ -45,83 +45,83 @@
  * 1.  LOCAL PARAMETER VARIABLES
  * ============================================================= */
 
-static char     inmval[FUNCTION_PARAMETER_STRMAXLEN]  = "aol0_modevalWFS";
-static char     outmval[FUNCTION_PARAMETER_STRMAXLEN] = "aol0_modevalDM";
-static float    loopgain                              = 0.01f;
-static float    loopmult                              = 0.95f;
-static float    looplimit                             = 1.0f;
-static int32_t  loopZERO                              = 0;
-static uint64_t AOloopindex                           = 0;
-static int32_t  loopON                                = 0;
-static int64_t  loopNBstep                            = -1;
-static int32_t  compOL                                = 0;
-static float    psol_WFSfact                          = 1.0f;
-static float    latencyhardwfr                        = 1.7f;
-static float    latencysoftwfr                        = 1.5f;
-static int32_t  dynpsol_enable                        = 0;
+static char     inmval[FUNCTION_PARAMETER_STRMAXLEN]         = "aol0_modevalWFS";
+static char     outmval[FUNCTION_PARAMETER_STRMAXLEN]        = "aol0_modevalDM";
+static float    loopgain                                     = 0.01f;
+static float    loopmult                                     = 0.95f;
+static float    looplimit                                    = 1.0f;
+static int64_t  loopZERO                                     = 0;
+static uint64_t AOloopindex                                  = 0;
+static int64_t  loopON                                       = 0;
+static int64_t  loopNBstep                                   = -1;
+static int64_t  compOL                                       = 0;
+static float    psol_WFSfact                                 = 1.0f;
+static float    latencyhardwfr                               = 1.7f;
+static float    latencysoftwfr                               = 1.5f;
+static int64_t  dynpsol_enable                               = 0;
 static char     dynpsol_kernel[FUNCTION_PARAMETER_STRMAXLEN] = "";
-static int32_t  dynpsol_reload                        = 0;
-static uint32_t dynpsol_mode                          = 0;
-static uint32_t dynpsol_ntaps                         = 0;
-static uint32_t dynpsol_nmode                         = 0;
-static int32_t  ogprobe_enable                        = 0;
-static float    ogprobe_ampl                          = 0.002f;
-static uint32_t ogprobe_start                         = 0;
-static uint32_t ogprobe_nbmode                        = 64;
-static uint32_t ogprobe_stride                        = 1;
-static uint32_t ogprobe_hold                          = 3;
-static uint64_t ogprobe_seed                          = 0x506F6B654F47ULL;
-static int32_t  dmclip_enable                         = 0;
-static float    dmclip_maxstroke                      = 8.0f;
-static float    dmclip_gain                           = 0.38f;
-static uint32_t dmclip_start                          = 0;
+static int64_t  dynpsol_reload                               = 0;
+static uint32_t dynpsol_mode                                 = 0;
+static uint32_t dynpsol_ntaps                                = 0;
+static uint32_t dynpsol_nmode                                = 0;
+static int64_t  ogprobe_enable                               = 0;
+static float    ogprobe_ampl                                 = 0.002f;
+static uint32_t ogprobe_start                                = 0;
+static uint32_t ogprobe_nbmode                               = 64;
+static uint32_t ogprobe_stride                               = 1;
+static uint32_t ogprobe_hold                                 = 3;
+static uint64_t ogprobe_seed                                 = 0x506F6B654F47ULL;
+static int64_t  dmclip_enable                                = 0;
+static float    dmclip_maxstroke                             = 8.0f;
+static float    dmclip_gain                                  = 0.38f;
+static uint32_t dmclip_start                                 = 0;
 static char     dmclip_dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     dmclip_cmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
-static uint64_t dmclip_clip_frames                    = 0;
-static float    dmclip_peak_um                        = 0.0f;
-static int32_t  comptbuff                             = 0;
-static int32_t  autolim                               = 0;
-static float    autolimprobegain                      = 0.1f;
-static float    autolimsigmafact                      = 2.0f;
-static uint32_t tbuffsize                             = 512;
-static int32_t  auxDMmvalenable                       = 0;
-static float    auxDMmvalmixfact                      = 1.0f;
-static int32_t  auxDMmvalmodulate                     = 0;
-static float    auxDMmvalmodperiod                    = 20.0f;
-static int32_t  enablePF                              = 0;
-static uint32_t PF_NBblock                            = 0;
-static uint32_t PF_maxwaitus                          = 500;
-static float    PFmixcoeff                            = 1.0f;
-static float    PFleak                                = 0.0f;
-static uint32_t PFleak_start                          = 64;
-static uint64_t PF_timeout_cnt                        = 0;
-static int32_t  PF_mr_enable                          = 0;
-static float    PF_mr_velgain                         = 1.0f;
-static uint32_t PF_mr_substeps                        = 1;
-static int32_t  PF_mr_pacer_out                       = 0;
-static int32_t  autoloopenable                        = 0;
-static float    autoloopsleep                         = 0.001f;
-static int32_t  selfRMenable                          = 0;
-static uint32_t selfRMnbmode                          = 32;
-static float    selfRMpokeampl                        = 0.01f;
-static uint32_t selfRMzsize                           = 20;
-static uint32_t selfRMnbiter                          = 8;
-static uint32_t selfRMnbsettlestep                    = 1;
-static int32_t  selfRMsaveFITS                        = 1;
-static int32_t  testOL                                = 0;
-static int32_t  testOLloop                            = 0;
-static float    testOLupdategain                      = 0.5f;
-static uint32_t testOLmode                            = 0;
-static float    testOLampl                            = 0.01f;
-static uint32_t testOLnbsample                        = 400;
-static uint32_t testOLcnt                             = 0;
-static int32_t  offload                               = 0;
-static float    offloadloopgain                       = 0.01f;
-static float    offloadloopmult                       = 0.95f;
-static float    offloadlooplimit                      = 1.0f;
-static int32_t  recburst                              = 0;
-static uint32_t recburst_mode                         = 5;
-static uint32_t recburst_nbsample                     = 1000;
+static uint64_t dmclip_clip_frames                           = 0;
+static float    dmclip_peak_um                               = 0.0f;
+static int64_t  comptbuff                                    = 0;
+static int64_t  autolim                                      = 0;
+static float    autolimprobegain                             = 0.1f;
+static float    autolimsigmafact                             = 2.0f;
+static uint32_t tbuffsize                                    = 512;
+static int64_t  auxDMmvalenable                              = 0;
+static float    auxDMmvalmixfact                             = 1.0f;
+static int64_t  auxDMmvalmodulate                            = 0;
+static float    auxDMmvalmodperiod                           = 20.0f;
+static int64_t  enablePF                                     = 0;
+static uint32_t PF_NBblock                                   = 0;
+static uint32_t PF_maxwaitus                                 = 500;
+static float    PFmixcoeff                                   = 1.0f;
+static float    PFleak                                       = 0.0f;
+static uint32_t PFleak_start                                 = 64;
+static uint64_t PF_timeout_cnt                               = 0;
+static int64_t  PF_mr_enable                                 = 0;
+static float    PF_mr_velgain                                = 1.0f;
+static uint32_t PF_mr_substeps                               = 1;
+static int64_t  PF_mr_pacer_out                              = 0;
+static int64_t  autoloopenable                               = 0;
+static float    autoloopsleep                                = 0.001f;
+static int64_t  selfRMenable                                 = 0;
+static uint32_t selfRMnbmode                                 = 32;
+static float    selfRMpokeampl                               = 0.01f;
+static uint32_t selfRMzsize                                  = 20;
+static uint32_t selfRMnbiter                                 = 8;
+static uint32_t selfRMnbsettlestep                           = 1;
+static int64_t  selfRMsaveFITS                               = 1;
+static int64_t  testOL                                       = 0;
+static int64_t  testOLloop                                   = 0;
+static float    testOLupdategain                             = 0.5f;
+static uint32_t testOLmode                                   = 0;
+static float    testOLampl                                   = 0.01f;
+static uint32_t testOLnbsample                               = 400;
+static uint32_t testOLcnt                                    = 0;
+static int64_t  offload                                      = 0;
+static float    offloadloopgain                              = 0.01f;
+static float    offloadloopmult                              = 0.95f;
+static float    offloadlooplimit                             = 1.0f;
+static int64_t  recburst                                     = 0;
+static uint32_t recburst_mode                                = 5;
+static uint32_t recburst_nbsample                            = 1000;
 
 static uint64_t processinfo_change_cnt_local = 0;
 
@@ -191,6 +191,10 @@ typedef struct
     IMGID imgoffloadmlimit;
     IMGID imgoffloadmlimitfact;
     IMGID imgmvaloffloadDM;
+
+    // Change detection for gain/mult/limit outputs: [0..2] loop, [3..5] offload
+    float    gmlvalold[6];
+    uint64_t gmlcntold[6];
 
     // Counters
     long *mlimitcntarray;
@@ -811,6 +815,31 @@ static int mfilt_load_dyn_kernel(PROCESSINFO *processinfo,
 }
 
 /**
+ * @brief Recompute and post out = fact * val, only when val or the fact stream changed.
+ */
+static void mfilt_update_scaled(PROCESSINFO *processinfo,
+                                IMGID       *out,
+                                IMGID       *fact,
+                                float        val,
+                                float       *valold,
+                                uint64_t    *cntold,
+                                uint32_t     NBmode)
+{
+    uint64_t cnt = fact->md->cnt0;
+    if (val == *valold && cnt == *cntold)
+    {
+        return;
+    }
+    *valold = val;
+    *cntold = cnt;
+    for (uint32_t mi = 0; mi < NBmode; mi++)
+    {
+        out->im->array.F[mi] = fact->im->array.F[mi] * val;
+    }
+    processinfo_update_output_stream(processinfo, out->im, NULL);
+}
+
+/**
  * @brief Real-time modal filtering, PSOL reconstruction, and predictive control step.
  */
 static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
@@ -1208,7 +1237,7 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                 dynpsol_ntaps = 0;
                 dynpsol_nmode = 0;
             }
-            state->dyn_prev_enable = dynpsol_enable;
+            state->dyn_prev_enable = (dynpsol_enable != 0);
 
             state->imgOLmval.md[0].write = 1;
             if (dynpsol_enable == 1 && state->dyn_ready)
@@ -1369,7 +1398,7 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                     {
                         mixf = 1.0f;
                     }
-                    mix_out[mi]            = mixf;
+                    mix_out[mi]             = mixf;
                     state->mvalvelapply[mi] = 0.0f;
 
                     if (mixf > 0.0f)
@@ -1394,8 +1423,8 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                         {
                             cmd_pf += state->dmclip_aw[mi];
                         }
-                        float dmc_new   = mixf * cmd_pf + (1.0f - mixf) * state->mvalDMc[mi];
-                        float limit     = ml[mi];
+                        float dmc_new = mixf * cmd_pf + (1.0f - mixf) * state->mvalDMc[mi];
+                        float limit   = ml[mi];
                         if (dmc_new > limit)
                         {
                             dmc_new = limit;
@@ -1458,7 +1487,7 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                 if (PFmixcoeff != state->prev_pfmix ||
                     state->imgmPFmixfact.md[0].cnt0 != state->prev_mpf_cnt0)
                 {
-                    state->prev_pfmix   = PFmixcoeff;
+                    state->prev_pfmix    = PFmixcoeff;
                     state->prev_mpf_cnt0 = state->imgmPFmixfact.md[0].cnt0;
                     ImageStreamIO_UpdateIm(state->imgmPFmix.im);
                 }
@@ -1484,7 +1513,7 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                     &state->imgcbuff_mvalPF.im->array.F[(size_t) ti1 * NBmode];
                 for (uint32_t mi = 0; mi < NBmode; mi++)
                 {
-                    double pfold       = (double) (latfrac * pf_b0[mi] + w_b1 * pf_b1[mi]);
+                    double pfold         = (double) (latfrac * pf_b0[mi] + w_b1 * pf_b1[mi]);
                     state->mvalPFold[mi] = pfold;
                     state->mvalPFres[mi] = (double) ol_out[mi] - pfold;
                 }
@@ -1525,15 +1554,18 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         // Offload Loop
         if (offload == 1)
         {
+            mfilt_update_scaled(processinfo, &state->imgoffloadmgain, &state->imgoffloadmgainfact,
+                                offloadloopgain, &state->gmlvalold[3], &state->gmlcntold[3],
+                                NBmode);
+            mfilt_update_scaled(processinfo, &state->imgoffloadmmult, &state->imgoffloadmmultfact,
+                                offloadloopmult, &state->gmlvalold[4], &state->gmlcntold[4],
+                                NBmode);
+            mfilt_update_scaled(processinfo, &state->imgoffloadmlimit, &state->imgoffloadmlimitfact,
+                                offloadlooplimit, &state->gmlvalold[5], &state->gmlcntold[5],
+                                NBmode);
+
             for (uint32_t mi = 0; mi < NBmode; mi++)
             {
-                state->imgoffloadmgain.im->array.F[mi] =
-                    state->imgoffloadmgainfact.im->array.F[mi] * offloadloopgain;
-                state->imgoffloadmmult.im->array.F[mi] =
-                    state->imgoffloadmmultfact.im->array.F[mi] * offloadloopmult;
-                state->imgoffloadmlimit.im->array.F[mi] =
-                    state->imgoffloadmlimitfact.im->array.F[mi] * offloadlooplimit;
-
                 float val = state->imgmvaloffloadDM.im->array.F[mi];
                 val += state->imgoffloadmgain.im->array.F[mi] * imgout->array.F[mi];
                 val *= state->imgoffloadmmult.im->array.F[mi];
@@ -1819,170 +1851,162 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
  * 2.  UNIFIED PARAMETER TABLE (X-Macro)
  * ============================================================= */
 
-#define FPS_PARAMS(X)                                                                             \
-    X(".inmval", inmval, FPTYPE_STREAMNAME, 1,                                                    \
-      FPFLAG_DEFAULT_TRIGGER_STREAM | FPFLAG_PRIMARY_CLI_INPUT, "input mode values from WFS")     \
-    X(".outmval", outmval, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT, \
-      "output mode values to DM")                                                                 \
-    X(".loopgain", &loopgain, FPTYPE_FLOAT32, 0,                                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop gain")                     \
-    X(".loopmult", &loopmult, FPTYPE_FLOAT32, 0,                                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop mult")                     \
-    X(".looplimit", &looplimit, FPTYPE_FLOAT32, 0,                                                \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop limit")                    \
-    X(".loopZERO", &loopZERO, FPTYPE_ONOFF, 0,                                                    \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop zero")                     \
-    X(".AOloopindex", &AOloopindex, FPTYPE_UINT64, 1,                                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT, "AO loop index")                           \
-    X(".loopON", &loopON, FPTYPE_ONOFF, 0,                                                        \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop on/off (off=freeze)")      \
-    X(".loopNBstep", &loopNBstep, FPTYPE_INT64, 0,                                                \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop nb steps (-1 = inf)")      \
-    X(".comp.OLmodes", &compOL, FPTYPE_ONOFF, 0,                                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "compute open loop modes")       \
-    X(".comp.WFSfact", &psol_WFSfact, FPTYPE_FLOAT32, 0,                                          \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "ampl correction factor WFS")    \
-    X(".comp.latencyhardwfr", &latencyhardwfr, FPTYPE_FLOAT32, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "hw DM-to-WFS latency [fr]")     \
-    X(".comp.latencysoftwfr", &latencysoftwfr, FPTYPE_FLOAT32, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "sw latency [frame]")            \
-    X(".comp.dynpsol.enable", &dynpsol_enable, FPTYPE_ONOFF, 0,                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "enable 3D FIR dynamic PSOL")    \
-    X(".comp.dynpsol.kernel", dynpsol_kernel, FPTYPE_FITSFILENAME, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "H_diag/H_mimo FITS kernel")     \
-    X(".comp.dynpsol.reload", &dynpsol_reload, FPTYPE_ONOFF, 0,                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "reload dynamic PSOL kernel")    \
-    X(".comp.dynpsol.mode", &dynpsol_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
-      "active PSOL mode (0=2tap 1=diag 2=MIMO)")                                                  \
-    X(".comp.dynpsol.ntaps", &dynpsol_ntaps, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,             \
-      "active dynamic PSOL tap length L")                                                         \
-    X(".comp.dynpsol.nmode", &dynpsol_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,             \
-      "active dynamic PSOL modal span")                                                           \
-    X(".comp.ogprobe.enable", &ogprobe_enable, FPTYPE_ONOFF, 0,                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "enable online OG DM probe")     \
-    X(".comp.ogprobe.ampl", &ogprobe_ampl, FPTYPE_FLOAT32, 0,                                     \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "online OG probe amplitude")     \
-    X(".comp.ogprobe.start", &ogprobe_start, FPTYPE_UINT32, 0,                                    \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "first mode index probed")       \
-    X(".comp.ogprobe.nbmode", &ogprobe_nbmode, FPTYPE_UINT32, 0,                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "leading modes probed (0=all)")  \
-    X(".comp.ogprobe.stride", &ogprobe_stride, FPTYPE_UINT32, 0,                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mode stride for sparse probes") \
-    X(".comp.ogprobe.hold", &ogprobe_hold, FPTYPE_UINT32, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "frames per probe chip (>=1)")   \
-    X(".comp.ogprobe.seed", &ogprobe_seed, FPTYPE_UINT64, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "PRNG seed for Rademacher OG probe")               \
-    X(".comp.dmclip.enable", &dmclip_enable, FPTYPE_ONOFF, 0,                                     \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "enable DM actuator-stroke anti-windup & clipped-DM PSOL")                                  \
-    X(".comp.dmclip.maxstroke", &dmclip_maxstroke, FPTYPE_FLOAT32, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "symmetric DM actuator stroke rail [+/- um]")                                               \
-    X(".comp.dmclip.gain", &dmclip_gain, FPTYPE_FLOAT32, 0,                                       \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "modal anti-windup pullback gain [0..0.5]")                                                 \
-    X(".comp.dmclip.start", &dmclip_start, FPTYPE_UINT32, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "first mode index pulled back by dmclip (protects low-order/petal modes)")                  \
-    X(".comp.dmclip.dmstream", dmclip_dmstream, FPTYPE_STREAMNAME, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "total DM disp stream to monitor")                 \
-    X(".comp.dmclip.cmstream", dmclip_cmstream, FPTYPE_STREAMNAME, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "DM modal basis cube (def: aolN_CMmodesDM)")       \
-    X(".comp.dmclip.clip_frames", &dmclip_clip_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,   \
-      "cumulative frames with >= 1 clipped DM actuator")                                          \
-    X(".comp.dmclip.peak_um", &dmclip_peak_um, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,          \
-      "peak |dmstream| actuator command seen [um]")                                               \
-    X(".comp.tbuff", &comptbuff, FPTYPE_ONOFF, 0,                                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "compute telemetry buffers")     \
-    X(".comp.autolim", &autolim, FPTYPE_ONOFF, 0,                                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "automatic modal limits")        \
-    X(".comp.autolimprobegain", &autolimprobegain, FPTYPE_FLOAT32, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "sigma measurement gain")        \
-    X(".comp.autolimsigmafact", &autolimsigmafact, FPTYPE_FLOAT32, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "autolimit sigma clip factor")   \
-    X(".comp.tbuffsize", &tbuffsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
-      "buffer time size")                                                                         \
-    X(".auxDMmval.enable", &auxDMmvalenable, FPTYPE_ONOFF, 0,                                     \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mixing aux DM mode vals")       \
-    X(".auxDMmval.mixfact", &auxDMmvalmixfact, FPTYPE_FLOAT32, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mixing mult factor")            \
-    X(".auxDMmval.modulate", &auxDMmvalmodulate, FPTYPE_ONOFF, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "modulate auxDM temporally")     \
-    X(".auxDMmval.modperiod", &auxDMmvalmodperiod, FPTYPE_FLOAT32, 0,                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "auxDM mod period [frame]")      \
-    X(".PF.enable", &enablePF, FPTYPE_ONOFF, 0,                                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "enable predictive filter")      \
-    X(".PF.NBblock", &PF_NBblock, FPTYPE_UINT32, 0,                                               \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "nb blocks to wait from")        \
-    X(".PF.maxwaitus", &PF_maxwaitus, FPTYPE_UINT32, 0,                                           \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "max wait time blks [us]")       \
-    X(".PF.mixcoeff", &PFmixcoeff, FPTYPE_FLOAT32, 0,                                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mixing coeff")                  \
-    X(".PF.leak", &PFleak, FPTYPE_FLOAT32, 0,                                                     \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "PF modal leak scale on (1 - mmult) (0=off, 1=match integrator)")                           \
-    X(".PF.leak_start", &PFleak_start, FPTYPE_UINT32, 0,                                          \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "first mode index where PF.leak applies")                                                   \
-    X(".PF.mr_enable", &PF_mr_enable, FPTYPE_ONOFF, 0,                                            \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "enable multi-rate trajectory output and exposure-averaged PSOL")                           \
-    X(".PF.mr_velgain", &PF_mr_velgain, FPTYPE_FLOAT32, 0,                                        \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "multi-rate velocity ramp gain multiplier")                                                 \
-    X(".PF.mr_substeps", &PF_mr_substeps, FPTYPE_UINT32, 0,                                       \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "DM sub-steps per WFS frame (1=ZOH, >1=multi-rate)")                                        \
-    X(".PF.mr_pacer_out", &PF_mr_pacer_out, FPTYPE_ONOFF, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "suppress direct outmval write when mvalpacer owns modevalDM")                              \
-    X(".PF.timeout_cnt", &PF_timeout_cnt, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
-      "PF wait timeouts")                                                                         \
-    X(".autoloop.enable", &autoloopenable, FPTYPE_ONOFF, 0,                                       \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "autoloop self-test")                              \
-    X(".autoloop.sleep", &autoloopsleep, FPTYPE_FLOAT32, 0,                                       \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "loop sleep time")                                 \
-    X(".selfRM.enable", &selfRMenable, FPTYPE_ONOFF, 0,                                           \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "start self RM measurement")     \
-    X(".selfRM.NBmode", &selfRMnbmode, FPTYPE_UINT32, 0,                                          \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "number of mode poked")          \
-    X(".selfRM.pokeampl", &selfRMpokeampl, FPTYPE_FLOAT32, 0,                                     \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "poke amplitude")                \
-    X(".selfRM.zsize", &selfRMzsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
-      "nb time steps recorded")                                                                   \
-    X(".selfRM.nbiter", &selfRMnbiter, FPTYPE_UINT32, 0,                                          \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "nb iterations averaged")        \
-    X(".selfRM.nbsettle", &selfRMnbsettlestep, FPTYPE_UINT32, 0,                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "nb loop iter to settle")        \
-    X(".selfRM.saveFITS", &selfRMsaveFITS, FPTYPE_ONOFF, 0,                                       \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "save !selfRM.fits on done")     \
-    X(".testOL.enable", &testOL, FPTYPE_ONOFF, 0,                                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "OL reconstruction test")        \
-    X(".testOL.loop", &testOLloop, FPTYPE_ONOFF, 0,                                               \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "run inloop")                    \
-    X(".testOL.updategain", &testOLupdategain, FPTYPE_FLOAT32, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "update gain")                   \
-    X(".testOL.mode", &testOLmode, FPTYPE_UINT32, 0,                                              \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mode index")                    \
-    X(".testOL.ampl", &testOLampl, FPTYPE_FLOAT32, 0,                                             \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "amplitude")                     \
-    X(".testOL.nbsample", &testOLnbsample, FPTYPE_UINT32, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "number of samples")             \
-    X(".testOL.cnt", &testOLcnt, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT, "samples count")        \
-    X(".offload.enable", &offload, FPTYPE_ONOFF, 0,                                               \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "offload output ON/OFF")         \
-    X(".offload.loopgain", &offloadloopgain, FPTYPE_FLOAT32, 0,                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "offload loop gain")             \
-    X(".offload.loopmult", &offloadloopmult, FPTYPE_FLOAT32, 0,                                   \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "offload loop mult")             \
-    X(".offload.looplimit", &offloadlooplimit, FPTYPE_FLOAT32, 0,                                 \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "offload loop limit")            \
-    X(".rec.enable", &recburst, FPTYPE_ONOFF, 0,                                                  \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "telemetry burst write")         \
-    X(".rec.mode", &recburst_mode, FPTYPE_UINT32, 0,                                              \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "mode index")                    \
-    X(".rec.nbstep", &recburst_nbsample, FPTYPE_UINT32, 0,                                        \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "number of steps recorded")
+#define FPS_PARAMS(X)                                                                              \
+    X(".inmval", inmval, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_TRIGGER_STREAM,                      \
+      "input mode values from WFS")                                                                \
+    X(".outmval", outmval, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT,                             \
+      "output mode values to DM")                                                                  \
+    X(".loopgain", &loopgain, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,           \
+      "loop gain")                                                                                 \
+    X(".loopmult", &loopmult, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,           \
+      "loop mult")                                                                                 \
+    X(".looplimit", &looplimit, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,         \
+      "loop limit")                                                                                \
+    X(".loopZERO", &loopZERO, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,             \
+      "loop zero")                                                                                 \
+    X(".AOloopindex", &AOloopindex, FPTYPE_UINT64, 1, FPFLAG_DEFAULT_INPUT, "AO loop index")       \
+    X(".loopON", &loopON, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                 \
+      "loop on/off (off=freeze)")                                                                  \
+    X(".loopNBstep", &loopNBstep, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,         \
+      "loop nb steps (-1 = inf)")                                                                  \
+    X(".comp.OLmodes", &compOL, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,           \
+      "compute open loop modes")                                                                   \
+    X(".comp.WFSfact", &psol_WFSfact, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "ampl correction factor WFS")                                                                \
+    X(".comp.latencyhardwfr", &latencyhardwfr, FPTYPE_FLOAT32, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "hw DM-to-WFS latency [fr]")                         \
+    X(".comp.latencysoftwfr", &latencysoftwfr, FPTYPE_FLOAT32, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "sw latency [frame]")                                \
+    X(".comp.dynpsol.enable", &dynpsol_enable, FPTYPE_ONOFF, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "enable 3D FIR dynamic PSOL")                        \
+    X(".comp.dynpsol.kernel", dynpsol_kernel, FPTYPE_FITSFILENAME, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "H_diag/H_mimo FITS kernel")                         \
+    X(".comp.dynpsol.reload", &dynpsol_reload, FPTYPE_ONOFF, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "reload dynamic PSOL kernel")                        \
+    X(".comp.dynpsol.mode", &dynpsol_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
+      "active PSOL mode (0=2tap 1=diag 2=MIMO)")                                                   \
+    X(".comp.dynpsol.ntaps", &dynpsol_ntaps, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "active dynamic PSOL tap length L")                                                          \
+    X(".comp.dynpsol.nmode", &dynpsol_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "active dynamic PSOL modal span")                                                            \
+    X(".comp.ogprobe.enable", &ogprobe_enable, FPTYPE_ONOFF, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "enable online OG DM probe")                         \
+    X(".comp.ogprobe.ampl", &ogprobe_ampl, FPTYPE_FLOAT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "online OG probe amplitude")                         \
+    X(".comp.ogprobe.start", &ogprobe_start, FPTYPE_UINT32, 0,                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "first mode index probed")                           \
+    X(".comp.ogprobe.nbmode", &ogprobe_nbmode, FPTYPE_UINT32, 0,                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "leading modes probed (0=all)")                      \
+    X(".comp.ogprobe.stride", &ogprobe_stride, FPTYPE_UINT32, 0,                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "mode stride for sparse probes")                     \
+    X(".comp.ogprobe.hold", &ogprobe_hold, FPTYPE_UINT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "frames per probe chip (>=1)")                       \
+    X(".comp.ogprobe.seed", &ogprobe_seed, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_INPUT,                 \
+      "PRNG seed for Rademacher OG probe")                                                         \
+    X(".comp.dmclip.enable", &dmclip_enable, FPTYPE_ONOFF, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "enable DM actuator-stroke anti-windup & clipped-DM PSOL")                                   \
+    X(".comp.dmclip.maxstroke", &dmclip_maxstroke, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "symmetric DM actuator stroke rail [+/- um]")        \
+    X(".comp.dmclip.gain", &dmclip_gain, FPTYPE_FLOAT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "modal anti-windup pullback gain [0..0.5]")          \
+    X(".comp.dmclip.start", &dmclip_start, FPTYPE_UINT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "first mode index pulled back by dmclip (protects low-order/petal modes)")                   \
+    X(".comp.dmclip.dmstream", dmclip_dmstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
+      "total DM disp stream to monitor")                                                           \
+    X(".comp.dmclip.cmstream", dmclip_cmstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
+      "DM modal basis cube (def: aolN_CMmodesDM)")                                                 \
+    X(".comp.dmclip.clip_frames", &dmclip_clip_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,    \
+      "cumulative frames with >= 1 clipped DM actuator")                                           \
+    X(".comp.dmclip.peak_um", &dmclip_peak_um, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
+      "peak |dmstream| actuator command seen [um]")                                                \
+    X(".comp.tbuff", &comptbuff, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,          \
+      "compute telemetry buffers")                                                                 \
+    X(".comp.autolim", &autolim, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,          \
+      "automatic modal limits")                                                                    \
+    X(".comp.autolimprobegain", &autolimprobegain, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "sigma measurement gain")                            \
+    X(".comp.autolimsigmafact", &autolimsigmafact, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "autolimit sigma clip factor")                       \
+    X(".comp.tbuffsize", &tbuffsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT, "buffer time size")   \
+    X(".auxDMmval.enable", &auxDMmvalenable, FPTYPE_ONOFF, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "mixing aux DM mode vals")                           \
+    X(".auxDMmval.mixfact", &auxDMmvalmixfact, FPTYPE_FLOAT32, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "mixing mult factor")                                \
+    X(".auxDMmval.modulate", &auxDMmvalmodulate, FPTYPE_ONOFF, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "modulate auxDM temporally")                         \
+    X(".auxDMmval.modperiod", &auxDMmvalmodperiod, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "auxDM mod period [frame]")                          \
+    X(".PF.enable", &enablePF, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,            \
+      "enable predictive filter")                                                                  \
+    X(".PF.NBblock", &PF_NBblock, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,        \
+      "nb blocks to wait from")                                                                    \
+    X(".PF.maxwaitus", &PF_maxwaitus, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
+      "max wait time blks [us]")                                                                   \
+    X(".PF.mixcoeff", &PFmixcoeff, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,      \
+      "mixing coeff")                                                                              \
+    X(".PF.leak", &PFleak, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,              \
+      "PF modal leak scale on (1 - mmult) (0=off, 1=match integrator)")                            \
+    X(".PF.leak_start", &PFleak_start, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "first mode index where PF.leak applies")                                                    \
+    X(".PF.mr_enable", &PF_mr_enable, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,     \
+      "enable multi-rate trajectory output and exposure-averaged PSOL")                            \
+    X(".PF.mr_velgain", &PF_mr_velgain, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, \
+      "multi-rate velocity ramp gain multiplier")                                                  \
+    X(".PF.mr_substeps", &PF_mr_substeps, FPTYPE_UINT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "DM sub-steps per WFS frame (1=ZOH, >1=multi-rate)")                                         \
+    X(".PF.mr_pacer_out", &PF_mr_pacer_out, FPTYPE_ONOFF, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "suppress direct outmval write when mvalpacer owns modevalDM")                               \
+    X(".PF.timeout_cnt", &PF_timeout_cnt, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                 \
+      "PF wait timeouts")                                                                          \
+    X(".autoloop.enable", &autoloopenable, FPTYPE_ONOFF, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "autoloop self-test")                                \
+    X(".autoloop.sleep", &autoloopsleep, FPTYPE_FLOAT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "loop sleep time")                                   \
+    X(".selfRM.enable", &selfRMenable, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
+      "start self RM measurement")                                                                 \
+    X(".selfRM.NBmode", &selfRMnbmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "number of mode poked")                                                                      \
+    X(".selfRM.pokeampl", &selfRMpokeampl, FPTYPE_FLOAT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "poke amplitude")                                    \
+    X(".selfRM.zsize", &selfRMzsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT,                       \
+      "nb time steps recorded")                                                                    \
+    X(".selfRM.nbiter", &selfRMnbiter, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "nb iterations averaged")                                                                    \
+    X(".selfRM.nbsettle", &selfRMnbsettlestep, FPTYPE_UINT32, 0,                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "nb loop iter to settle")                            \
+    X(".selfRM.saveFITS", &selfRMsaveFITS, FPTYPE_ONOFF, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "save !selfRM.fits on done")                         \
+    X(".testOL.enable", &testOL, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,          \
+      "OL reconstruction test")                                                                    \
+    X(".testOL.loop", &testOLloop, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,        \
+      "run inloop")                                                                                \
+    X(".testOL.updategain", &testOLupdategain, FPTYPE_FLOAT32, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "update gain")                                       \
+    X(".testOL.mode", &testOLmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,       \
+      "mode index")                                                                                \
+    X(".testOL.ampl", &testOLampl, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,      \
+      "amplitude")                                                                                 \
+    X(".testOL.nbsample", &testOLnbsample, FPTYPE_UINT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "number of samples")                                 \
+    X(".testOL.cnt", &testOLcnt, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT, "samples count")         \
+    X(".offload.enable", &offload, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,        \
+      "offload output ON/OFF")                                                                     \
+    X(".offload.loopgain", &offloadloopgain, FPTYPE_FLOAT32, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "offload loop gain")                                 \
+    X(".offload.loopmult", &offloadloopmult, FPTYPE_FLOAT32, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "offload loop mult")                                 \
+    X(".offload.looplimit", &offloadlooplimit, FPTYPE_FLOAT32, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "offload loop limit")                                \
+    X(".rec.enable", &recburst, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,           \
+      "telemetry burst write")                                                                     \
+    X(".rec.mode", &recburst_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,       \
+      "mode index")                                                                                \
+    X(".rec.nbstep", &recburst_nbsample, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, \
+      "number of steps recorded")
 
 
 /* ================================================================

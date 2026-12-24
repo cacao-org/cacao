@@ -83,6 +83,10 @@ static MILK_HOT errno_t applyARPF_compute(const MILK_RUNNABLE *self)
     }
 
     IMGID imgPFmat = stream_connect_create_2Df32(p_PFmat, NBmode, P);
+    if (imgPFmat.ID == -1 || imgPFmat.md == NULL)
+    {
+        return RETURN_FAILURE;
+    }
     if (imgPFmat.md[0].size[1] >= 1 && imgPFmat.md[0].size[1] <= ARPF_MAX_ORDER)
     {
         P = imgPFmat.md[0].size[1];
@@ -90,6 +94,10 @@ static MILK_HOT errno_t applyARPF_compute(const MILK_RUNNABLE *self)
 
     IMGID imgout     = stream_connect_create_2Df32(p_outdata, NBmode, 1);
     IMGID imgoutstat = stream_connect_create_2Df32(p_outstat, NBmode, 1);
+    if (imgout.ID == -1 || imgoutstat.ID == -1)
+    {
+        return RETURN_FAILURE;
+    }
 
     memset(imgout.im->array.F, 0, sizeof(float) * NBmode);
     memset(imgoutstat.im->array.F, 0, sizeof(float) * NBmode);

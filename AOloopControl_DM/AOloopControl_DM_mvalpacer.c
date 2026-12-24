@@ -58,7 +58,7 @@ static uint32_t p_trig_decim                               = 1;
 static float    p_rate_hz                                  = 1000.0f;
 static uint32_t p_k_sub                                    = 1;
 static uint32_t p_spinus                                   = 60;
-static int32_t  p_enable                                   = 1;
+static int64_t  p_enable                                   = 1;
 static float    p_vel_gain                                 = 1.0f;
 
 static uint64_t o_in_cnt    = 0;

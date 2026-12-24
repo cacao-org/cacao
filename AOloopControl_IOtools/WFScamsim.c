@@ -19,11 +19,12 @@
 // Local variables
 static char    wfssignal_in[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char    wfsim_out[FUNCTION_PARAMETER_STRMAXLEN]    = "";
-static int32_t compdarkadd                                = 0;
+static int64_t compdarkadd                                = 0;
 static char    wfsdark[FUNCTION_PARAMETER_STRMAXLEN]      = "";
+static float   zerolevel                                  = 0.0f;
 static float   fluxtotal                                  = -1.0f;
 static float   camgain                                    = 1.0f;
-static int32_t compphnoise                                = 0;
+static int64_t compphnoise                                = 0;
 static float   camRON                                     = 0.0f;
 
 #define FPS_PARAMS(X)                                                                              \
@@ -35,6 +36,8 @@ static float   camRON                                     = 0.0f;
       "subtract dark")                                                                             \
     X(".camdark", wfsdark, FPTYPE_STREAMNAME, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT),        \
       "camera dark frame")                                                                         \
+    X(".zerolevel", &zerolevel, FPTYPE_FLOAT32, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),       \
+      "added to the input signal before scaling [signal units]")                                   \
     X(".fluxtotal", &fluxtotal, FPTYPE_FLOAT32, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),       \
       "total output flux [phe-], <0 if no scaling")                                                \
     X(".camgain", &camgain, FPTYPE_FLOAT32, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN),           \
@@ -55,6 +58,7 @@ static errno_t customCONFcheck()
     if (milk_data.fpsptr != NULL)
     {
         long fpi_compdarkadd = functionparameter_GetParamIndex(milk_data.fpsptr, ".compdarkadd");
+        long fpi_zerolevel   = functionparameter_GetParamIndex(milk_data.fpsptr, ".zerolevel");
         long fpi_fluxtotal   = functionparameter_GetParamIndex(milk_data.fpsptr, ".fluxtotal");
         long fpi_camgain     = functionparameter_GetParamIndex(milk_data.fpsptr, ".camgain");
         long fpi_compphnoise = functionparameter_GetParamIndex(milk_data.fpsptr, ".compphnoise");
@@ -63,6 +67,10 @@ static errno_t customCONFcheck()
         if (fpi_compdarkadd > -1)
         {
             milk_data.fpsptr->parray[fpi_compdarkadd].fpflag |= FPFLAG_WRITERUN;
+        }
+        if (fpi_zerolevel > -1)
+        {
+            milk_data.fpsptr->parray[fpi_zerolevel].fpflag |= FPFLAG_WRITERUN;
         }
         if (fpi_fluxtotal > -1)
         {
@@ -135,15 +143,19 @@ static MILK_HOT errno_t WFScamsim_compute(const MILK_RUNNABLE *self)
         if (fluxtotal < 0.0)
         {
             // do not scale
-            memcpy(imcamtmpimg.im->array.F, wfssignalimg.im->array.F, sizeof(float) * sizexWFS);
+            for (uint64_t ii = 0; ii < sizeWFS; ii++)
+            {
+                imcamtmpimg.im->array.F[ii] = wfssignalimg.im->array.F[ii] + zerolevel;
+            }
         }
         else
         {
             for (uint64_t ii = 0; ii < sizeWFS; ii++)
             {
-                if (wfssignalimg.im->array.F[ii] > 0.0)
+                float val = wfssignalimg.im->array.F[ii] + zerolevel;
+                if (val > 0.0)
                 {
-                    imcamtmpimg.im->array.F[ii] = fluxtotal * wfssignalimg.im->array.F[ii];
+                    imcamtmpimg.im->array.F[ii] = fluxtotal * val;
                 }
                 else
                 {

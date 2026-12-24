@@ -38,7 +38,7 @@ static uint32_t p_blocksize                                = 128;
 static uint32_t p_nbmodemax                                = 4096;
 static uint32_t p_rampsteps                                = 64;
 static uint32_t p_nthreads                                 = 4;
-static int32_t  p_mr_enable                                = 0;
+static int64_t  p_mr_enable                                = 0;
 
 static uint64_t o_active_frames = 0;
 

@@ -20,31 +20,31 @@
  * ============================================================= */
 
 static char     insname[FUNCTION_PARAMETER_STRMAXLEN]     = "inV";
-static uint32_t AOloopindex                                 = 0;
-static uint32_t semindex                                    = 1;
-static float    fluxtotal                                   = 0.0f;
-static float    GPUalpha                                    = 0.0f;
-static float    GPUbeta                                     = 0.0f;
-static float    WFSnormfloor                                = 0.0f;
-static float    WFStaveragegain                             = 0.01f;
-static float    WFStaveragemult                             = 0.999f;
-static float    WFSrefcgain                                 = 0.0f;
-static float    WFSrefcmult                                 = 1.0f;
-static int32_t  compWFSsubdark                              = 1;
-static int32_t  compWFSnormalize                            = 1;
-static int32_t  compWFSmask                                 = 1;
-static int32_t  compWFSrefsub                               = 1;
-static int32_t  compWFSsigav                                = 1;
-static int32_t  compWFSrefc                                 = 1;
-static int32_t  resetWFSrefc                                = 0;
-static float    WFSzpogain                                  = 1.0f;
+static uint32_t AOloopindex                               = 0;
+static uint32_t semindex                                  = 1;
+static float    fluxtotal                                 = 0.0f;
+static float    GPUalpha                                  = 0.0f;
+static float    GPUbeta                                   = 0.0f;
+static float    WFSnormfloor                              = 0.0f;
+static float    WFStaveragegain                           = 0.01f;
+static float    WFStaveragemult                           = 0.999f;
+static float    WFSrefcgain                               = 0.0f;
+static float    WFSrefcmult                               = 1.0f;
+static int64_t  compWFSsubdark                            = 1;
+static int64_t  compWFSnormalize                          = 1;
+static int64_t  compWFSmask                               = 1;
+static int64_t  compWFSrefsub                             = 1;
+static int64_t  compWFSsigav                              = 1;
+static int64_t  compWFSrefc                               = 1;
+static int64_t  resetWFSrefc                              = 0;
+static float    WFSzpogain                                = 1.0f;
 static char     wfszposname[FUNCTION_PARAMETER_STRMAXLEN] = "aolX_wfszpo";
-static int32_t  compWFSbias                                 = 0;
-static float    WFSbias_gain                                = 1.0f;
-static float    WFSbias_ema                                 = 0.02f;
-static float    WFSbias_max                                 = 1.3f;
-static float    WFSbias_alpha                               = 0.0f;
-static float    WFSbias_alpha_raw                           = 0.0f;
+static int64_t  compWFSbias                               = 0;
+static float    WFSbias_gain                              = 1.0f;
+static float    WFSbias_ema                               = 0.02f;
+static float    WFSbias_max                               = 1.3f;
+static float    WFSbias_alpha                             = 0.0f;
+static float    WFSbias_alpha_raw                         = 0.0f;
 
 
 /* ================================================================
@@ -52,7 +52,8 @@ static float    WFSbias_alpha_raw                           = 0.0f;
  * ============================================================= */
 
 #define FPS_PARAMS(X)                                                                               \
-    X(".insname", insname, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT, "input stream name")         \
+    X(".insname", insname, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_TRIGGER_STREAM,                     \
+      "input stream name")                                                                          \
     X(".AOloopindex", &AOloopindex, FPTYPE_UINT32, 1, FPFLAG_DEFAULT_INPUT, "loop index")           \
     X(".semindex", &semindex, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT, "input semaphore index")      \
     X(".WFStaveragegain", &WFStaveragegain, FPTYPE_FLOAT32, 0,                                      \

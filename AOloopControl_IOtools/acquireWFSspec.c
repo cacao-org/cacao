@@ -21,13 +21,13 @@ static char     specmask_shm_name[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static uint32_t binning                                         = 1;
 static uint32_t AOloopindex                                     = 0;
 static uint32_t semindex                                        = 1;
-static int32_t  compWFSsubdark                                  = 0;
-static int32_t  compWFSnormalize                                = 0;
-static int32_t  compWFSrefsub                                   = 0;
+static int64_t  compWFSsubdark                                  = 0;
+static int64_t  compWFSnormalize                                = 0;
+static int64_t  compWFSrefsub                                   = 0;
 
 #define FPS_PARAMS(X)                                                                            \
-    X(".wfsin", input_shm_name, FPTYPE_STREAMNAME, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT), \
-      "Wavefront sensor input")                                                                  \
+    X(".wfsin", input_shm_name, FPTYPE_STREAMNAME, 1,                                            \
+      (FPFLAG_DEFAULT_TRIGGER_STREAM | FPFLAG_CLI_INPUT), "Wavefront sensor input")              \
     X(".wfsmask", specmask_shm_name, FPTYPE_STREAMNAME, 1,                                       \
       (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT), "wfs spectral extraction mask")                 \
     X(".binning", &binning, FPTYPE_UINT32, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT),         \

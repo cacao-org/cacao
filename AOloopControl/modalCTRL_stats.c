@@ -53,7 +53,7 @@ static uint32_t block8NBsample = 30000;
 static uint32_t block9NBmode   = 256;
 static uint32_t block9NBsample = 30000;
 
-static int32_t compstatswrite = 0;
+static int64_t compstatswrite = 0;
 
 #define FPS_PARAMS(X)                                                                            \
     X(".AOloopindex", &AOloopindex, FPTYPE_UINT64, 1, (FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT), \

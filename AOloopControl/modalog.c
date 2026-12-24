@@ -62,14 +62,14 @@ static char     p_inprobe[FUNCTION_PARAMETER_STRMAXLEN]  = "aol0_modevalprobe_bu
 static char     p_kernel[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static float    p_latency_fr                             = 2.0f;
 static uint32_t p_nbwin                                  = 2048;
-static int32_t  p_use_diff                               = 1;
+static int64_t  p_use_diff                               = 1;
 static uint32_t p_n_free                                 = 2;
 static float    p_smooth_bw                              = 1.5f;
 static float    p_snr_min                                = 3.0f;
 static float    p_g_min                                  = 0.20f;
 static float    p_g_max                                  = 2.50f;
 static float    p_ema_alpha                              = 0.35f;
-static int32_t  p_apply                                  = 0;
+static int64_t  p_apply                                  = 0;
 
 static uint32_t o_n_samples     = 0;
 static uint32_t o_n_valid_modes = 0;

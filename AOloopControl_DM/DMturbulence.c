@@ -34,15 +34,15 @@
  * 2.  LOCAL PARAMETER VARIABLES
  * ============================================================= */
 
-static int32_t  turbON                                 = 0;
-static int32_t  turbZERO                               = 0;
-static int32_t  seedZERO                               = 0;
+static int64_t  turbON                                 = 0;
+static int64_t  turbZERO                               = 0;
+static int64_t  seedZERO                               = 0;
 static char     dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static float    DMpixscale                             = 0;
 static float    turbwspeed                             = 0;
 static float    turbwangle                             = 0;
 static float    turbampl                               = 0;
-static int32_t  compTurbSeed                           = 0;
+static int64_t  compTurbSeed                           = 0;
 static uint32_t turbseedsize                           = 0;
 static float    turbseedpixscale                       = 0;
 static float    turbseedinnerscale                     = 0;
@@ -298,13 +298,14 @@ static errno_t check_recompute_seed()
         {
             turbseedinnerscale = 0.01f;
         }
-        printf("RECOMPUTING DM TURB SEED\n");
+        printf("RECOMPUTING DM TURB SEED...");
         make_seed_turbulence_screen("tseed0", "tseed1", turbseedsize,
                                     (turbseedouterscale) / (turbseedpixscale),
                                     (turbseedinnerscale) / (turbseedpixscale));
         save_fits("tseed0", "!../conf/turbseed0.fits");
         save_fits("tseed1", "!../conf/turbseed1.fits");
         compTurbSeed = 0;
+        printf("   COMPLETED.\n");
     }
     return RETURN_SUCCESS;
 }
@@ -346,11 +347,13 @@ static DMTURB_STATE *dmturb_init()
 
     // Load seed 0 (or generate into ../conf/turbseed0.fits when absent)
     state->IDts0 = -1;
-    if (load_fits("../conf/turbseed0.fits", "tseed0", 0, &state->IDts0) != 0 || state->IDts0 == -1)
+    load_fits("../conf/turbseed0.fits", "tseed0", 1, &state->IDts0);
+    if (state->IDts0 == -1)
     {
+        // No seed on disk: compute it (also saves it), use the in-memory image
         compTurbSeed = 1;
         check_recompute_seed();
-        load_fits("../conf/turbseed0.fits", "tseed0", 1, &state->IDts0);
+        state->IDts0 = image_ID("tseed0", dcimg, dcnimg);
     }
     if (state->IDts0 == -1)
     {

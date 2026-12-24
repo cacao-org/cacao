@@ -55,7 +55,7 @@ static float    timing_latencyfr                        = 1.0f;
 static uint32_t NBave                                   = 5;
 static uint32_t NBexcl                                  = 1;
 static uint32_t NBinnerCycle                            = 10;
-static int32_t  saveALL                                 = 0;
+static int64_t  saveALL                                 = 0;
 
 
 #define FPS_PARAMS(X)                                                                              \
@@ -507,6 +507,9 @@ static errno_t Measure_Linear_Response_Modal(const MILK_RUNNABLE *self,
             }
         }
 
+        // Drop frames posted during setup or the previous cycle's save: the first poke must
+        // wait for a fresh frame.
+        ImageStreamIO_semflush(imgout.im, semindexout);
 
         /* Flush pre-queued WFS semaphores so backlog does not rush initial pokes */
         ImageStreamIO_semflush(imgout.im, semindexout);
@@ -802,8 +805,7 @@ static MILK_HOT errno_t measlinresp_compute(const MILK_RUNNABLE *self)
     WRITE_DIRNAME(savedir, "measlinrespm/%s", timestring);
 
     Measure_Linear_Response_Modal(self, imgin, imgout, imginmodeC, pokeampl, timing_framerateHz,
-                                  timing_latencyfr, NBave, NBexcl, 1, outmodeC, savedir,
-                                  saveALL);
+                                  timing_latencyfr, NBave, NBexcl, 1, outmodeC, savedir, saveALL);
 
     list_image_ID();
 

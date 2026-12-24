@@ -72,9 +72,9 @@ static double   p_plate_k2      = 0.0;
 static double   p_plate_k4      = 0.0;
 static double   p_dm_sign       = -1.0; /* -1 reflective (-4pi/lam), +1 inverted */
 static double   p_proj_ridge    = 1e-4;
-static int32_t  p_seg_islands   = 1;
-static int32_t  p_gain_cal      = 1;
-static int32_t  p_null_islands  = 0;
+static int64_t  p_seg_islands   = 1;
+static int64_t  p_gain_cal      = 1;
+static int64_t  p_null_islands  = 0;
 static uint32_t p_n_inc_samples = 64;
 
 /* Live FPS calibration telemetry outputs */

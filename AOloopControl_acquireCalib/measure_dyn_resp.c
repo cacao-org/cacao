@@ -59,7 +59,7 @@ static char     p_trigstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_outcube[FUNCTION_PARAMETER_STRMAXLEN]    = "resp3D.fits";
 static char     p_outdir[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static float    p_ampl                                     = 0.01f;
-static int32_t  p_normalize                                = 0;
+static int64_t  p_normalize                                = 0;
 static float    p_wfsfrequ                                 = 0.0f;
 static float    p_frameratewait                            = 1.0f;
 static uint32_t p_nbsubfr                                  = 8;
@@ -70,7 +70,7 @@ static uint32_t p_nbcycle                                  = 1;
 static uint32_t p_spinus                                   = 60;
 static uint32_t p_pokemode                                 = 0;
 static uint32_t p_phaseorder                               = 0;
-static int32_t  p_saveall                                  = 0;
+static int64_t  p_saveall                                  = 0;
 
 static float    o_framerateHz    = 0.0f;
 static float    o_dt_us          = 0.0f;

@@ -68,11 +68,11 @@ static char     p_streamout[FUNCTION_PARAMETER_STRMAXLEN]  = "dm01disp";
 static char     p_kernelfile[FUNCTION_PARAMETER_STRMAXLEN] = "dm_preshaper.fits";
 static char     p_trigstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static float    p_rate_hz                                  = 0.0f;
-static int32_t  p_freerun                                  = 0;
+static int64_t  p_freerun                                  = 0;
 static uint32_t p_spinus                                   = 60;
-static int32_t  p_enable                                   = 1;
+static int64_t  p_enable                                   = 1;
 static float    p_gain                                     = 1.0f;
-static int32_t  p_clip_enable                              = 0;
+static int64_t  p_clip_enable                              = 0;
 static float    p_clip_min                                 = -10.0f;
 static float    p_clip_max                                 = 10.0f;
 

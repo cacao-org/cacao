@@ -29,15 +29,15 @@
  * 1.  LOCAL PARAMETER VARIABLES
  * ============================================================= */
 
-static uint64_t AOloopindex                    = 0;
+static uint64_t AOloopindex                           = 0;
 static char     inzval[FUNCTION_PARAMETER_STRMAXLEN]  = "aol0_actvalDM";
 static char     outzval[FUNCTION_PARAMETER_STRMAXLEN] = "aol0_actvalDMf";
-static int32_t  loopON                         = 1;
-static int64_t  loopNBstep                     = -1;
-static int32_t  loopZERO                       = 0;
-static float    loopgain                       = 0.01f;
-static float    loopmult                       = 0.95f;
-static float    looplimit                      = 1.0f;
+static int64_t  loopON                                = 1;
+static int64_t  loopNBstep                            = -1;
+static int64_t  loopZERO                              = 0;
+static float    loopgain                              = 0.01f;
+static float    loopmult                              = 0.95f;
+static float    looplimit                             = 1.0f;
 
 /* Internal state */
 static float *zvalDMc = NULL;
@@ -53,7 +53,7 @@ static float *zvalDMc = NULL;
     X(".inzval", inzval, FPTYPE_STREAMNAME, 1,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_STREAM_RUN_REQUIRED | FPFLAG_CHECKSTREAM, \
       "input DM zonal values")                                                                   \
-    X(".outzval", outzval, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
+    X(".outzval", outzval, FPTYPE_STREAMNAME, 1, FPFLAG_DEFAULT_INPUT,                           \
       "output DM zonal values")                                                                  \
     X(".loopON", &loopON, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,               \
       "loop on/off (off=freeze)")                                                                \

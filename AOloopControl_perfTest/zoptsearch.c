@@ -74,10 +74,10 @@ static char     senssname[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char     sensproc[FUNCTION_PARAMETER_STRMAXLEN]   = "null";
 static char     sensref0[FUNCTION_PARAMETER_STRMAXLEN]   = "null";
 static char     sensmask0[FUNCTION_PARAMETER_STRMAXLEN]  = "null";
-static int32_t  sensnorm0                                = 0;
+static int64_t  sensnorm0                                = 0;
 static char     sensref1[FUNCTION_PARAMETER_STRMAXLEN]   = "null";
 static char     sensmask1[FUNCTION_PARAMETER_STRMAXLEN]  = "null";
-static int32_t  sensnorm1                                = 0;
+static int64_t  sensnorm1                                = 0;
 static uint32_t opttype                                  = 0;
 static uint32_t optcomp                                  = 0;
 static float    optparam0                                = 0.0f;
@@ -551,7 +551,7 @@ static MILK_HOT errno_t zoptsearch_compute(const MILK_RUNNABLE *self)
         }
 
 
-        //        if(milk_data.fpsptr->parray[fpi_compWFSrefc].fpflag & FPFLAG_ONOFF)
+        //        if(milk_data.fpsptr->parray[fpi_compWFSrefc].val.i64[0])
     }
     MILK_PROCINFO_END(self)
 

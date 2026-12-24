@@ -47,7 +47,7 @@ static uint32_t p_qshared    = 2;      /* Shared low-order cross-talk features (
 static uint32_t p_nwarmup    = 40;     /* Per-cluster shrinkage warmup count */
 static uint32_t p_keywarmup  = 200;    /* Key standardization warmup frames */
 static uint32_t p_rampsteps  = 64;     /* Smooth PF active-status ramp steps */
-static int32_t  p_blend_soft = 1;      /* 1=soft Gaussian LWPR blend, 0=hard nearest */
+static int64_t  p_blend_soft = 1;      /* 1=soft Gaussian LWPR blend, 0=hard nearest */
 static float    p_rlim       = 2.0f;   /* GRIC cluster spawn radius */
 static float    p_gate_mult  = 1.5f;   /* Fail-safe distance gate multiplier */
 static float    p_blend_bw   = 1.0f;   /* Soft kernel bandwidth multiplier */
@@ -67,12 +67,12 @@ static float    p_max_tweak    = 0.25f;  /* Per-mode absolute tweak cap [modal u
 static float    p_outlier      = 12.0f;  /* Outlier rejection threshold [sigma] */
 
 /* Live runtime toggles (FPFLAG_WRITERUN) for online A/B testing & safety */
-static int32_t p_learn_on   = 1;
-static int32_t p_shadow     = 0;
-static int32_t p_enable_l0  = 1;
-static int32_t p_enable_l1  = 1;
+static int64_t p_learn_on   = 1;
+static int64_t p_shadow     = 0;
+static int64_t p_enable_l0  = 1;
+static int64_t p_enable_l1  = 1;
 static float   p_apply_gain = 1.0f;
-static int32_t p_reset      = 0;
+static int64_t p_reset      = 0;
 
 /* Live diagnostic outputs */
 static uint64_t o_frames         = 0;

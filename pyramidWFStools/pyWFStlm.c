@@ -51,12 +51,12 @@ static uint32_t p_stride     = 1;
 static uint32_t p_reg_stride = 20;
 static uint32_t p_autocal_n  = 64;
 static uint32_t p_npix       = 0;
-static int32_t  p_sub_bg     = 1;
+static int64_t  p_sub_bg     = 1;
 static int32_t  p_norm_mode  = 0;
 static int32_t  p_edge_mode  = 1;
 static int32_t  p_maxshift   = 6;
-static int32_t  p_pub_maps   = 1;
-static int32_t  p_reset      = 0;
+static int64_t  p_pub_maps   = 1;
+static int64_t  p_reset      = 0;
 
 static float p_dt_phys    = 0.0f;
 static float p_bg_const   = 0.0f;
