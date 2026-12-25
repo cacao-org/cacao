@@ -581,6 +581,8 @@ pyrwfs.fft_start() {
           'caldir:str=../conf/pywfsfft:Cal-FFT-GN calibration directory' \
           'inwfs:str=:input dark-sub WFS stream (default aol<loop>_imWFS0)' \
           'outcoeff:str=:output modal WFS stream (default aol<loop>_modevalWFS)' \
+          'outrecgain:str=:optional live reconstructor modal transfer stream (default aol<loop>_wfsRecGain)' \
+          'outrecvar:str=:optional live Fisher noise variance stream (default aol<loop>_wfsRecVar)' \
           'trigger:str=:optional trigger stream (default aol<loop>_imWFS2 if present)' \
           'outphi:str=:optional 2D reconstructed phase stream (default aol<loop>_fft_phi)' \
           'outamp:str=:optional 2D reconstructed beam amplitude stream (default aol<loop>_fft_amp)' \
@@ -589,6 +591,12 @@ pyrwfs.fft_start() {
           'inpfstat:str=:optional EOF active status stream (default aol<loop>_outPFstat)' \
           'nthreads:int=4:worker threads for 2D FFT & modal projection' \
           'hotstart_mode:int=1:0=cold TURBO, 1=PSOL DM hot-start, 2=EOF-guided' \
+          'reg_mode:int=1:0=legacy pixel Lap, 1=null-space R_null (auto fallback to 0 if uncalibrated)' \
+          'lam_null:float=0.35:null-space Laplacian weight R_null (reg_mode=1)' \
+          'faint_noise_max_rad:float=0.0:optional faint-star proportional modal safety floor [rad RMS] (0=off)' \
+          'ws_jacobi:int=2:branch-safe warm-start Jacobi steps on phi_init (reg_mode=1)' \
+          'ws_ema:float=0.0:optional faint-star warm-start EMA blend weight on phi_init (0=off)' \
+          'flux_conserve:bool=1:conserve detector flux across finite focal-mask spill' \
           'lat_fr:float=2.5:DM/EOF ring lag [frames]' \
           'ron_e:float=0.5:WFS readout noise [e- RMS]' \
           'use_alpha:bool=1:jointly track incoherent super-Nyquist halo alpha' \
@@ -601,17 +609,20 @@ pyrwfs.fft_start() {
 
     local _wfs="${inwfs:-aol${loop}_imWFS0}"
     local _out="${outcoeff:-aol${loop}_modevalWFS}"
+    local _rg="${outrecgain:-aol${loop}_wfsRecGain}"
+    local _rv="${outrecvar:-aol${loop}_wfsRecVar}"
     local _phi="${outphi:-aol${loop}_fft_phi}"
     local _amp="${outamp:-aol${loop}_fft_amp}"
     local _dm="${indm:-aol${loop}_modevalDM}"
     local _pf="${inpf:-aol${loop}_modevalPF}"
     local _ps="${inpfstat:-aol${loop}_outPFstat}"
     local _fps="${fpsname:-wfs2cmodeval-${loop}}"
-    local _ua_s="OFF" _sa_s="OFF" _pp_s="OFF" _pa_s="OFF"
-    (( use_alpha )) && _ua_s="ON"
-    (( solve_amp )) && _sa_s="ON"
-    (( pub_phi ))   && _pp_s="ON"
-    (( pub_amp ))   && _pa_s="ON"
+    local _ua_s="OFF" _sa_s="OFF" _pp_s="OFF" _pa_s="OFF" _fc_s="OFF"
+    (( use_alpha ))     && _ua_s="ON"
+    (( solve_amp ))     && _sa_s="ON"
+    (( pub_phi ))       && _pp_s="ON"
+    (( pub_amp ))       && _pa_s="ON"
+    (( flux_conserve )) && _fc_s="ON"
 
     local _trig="${trigger}"
     if [[ -z "${_trig}" ]]; then
@@ -632,6 +643,8 @@ pyrwfs.fft_start() {
         ".AOloopindex=${loop}"
         ".inwfs=${_wfs}"
         ".outcoeff=${_out}"
+        ".outrecgain=${_rg}"
+        ".outrecvar=${_rv}"
         ".outphi=${_phi}"
         ".outamp=${_amp}"
         ".indm=${_dm}"
@@ -640,6 +653,12 @@ pyrwfs.fft_start() {
         ".caldir=${_cal}"
         ".nthreads=${nthreads}"
         ".hotstart_mode=${hotstart_mode}"
+        ".reg_mode=${reg_mode}"
+        ".lam_null=${lam_null}"
+        ".faint_noise_max_rad=${faint_noise_max_rad}"
+        ".ws_jacobi=${ws_jacobi}"
+        ".ws_ema=${ws_ema}"
+        ".flux_conserve=${_fc_s}"
         ".lat_fr=${lat_fr}"
         ".ron_e=${ron_e}"
         ".use_alpha=${_ua_s}"

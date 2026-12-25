@@ -56,6 +56,10 @@ static int64_t  loopON                                       = 0;
 static int64_t  loopNBstep                                   = -1;
 static int64_t  compOL                                       = 0;
 static float    psol_WFSfact                                 = 1.0f;
+static int64_t  use_recgain                                  = 1;
+static char     inrecgain[FUNCTION_PARAMETER_STRMAXLEN]      = "";
+static float    recgain_min                                  = 0.25f;
+static int64_t  integrator_use_recgain                       = 0;
 static float    latencyhardwfr                               = 1.7f;
 static float    latencysoftwfr                               = 1.5f;
 static int64_t  dynpsol_enable                               = 0;
@@ -139,6 +143,9 @@ typedef struct
     int      DMtstep;
     IMGID    imgOLmval;
     IMGID    imgmWFSfact;
+    IMGID    imgrecgain;
+    char     recgain_name[STRINGMAXLEN_STREAMNAME];
+    uint64_t recgain_probe_cnt;
     IMGID    imgmvalPFvel;
     IMGID    imgDMtraj;
     int      dyn_ready;
@@ -304,6 +311,20 @@ static void init_ones_if_all_zero(IMGID img, uint32_t n)
     }
 }
 
+static int mfilt_try_attach_shm(const char *sname, IMGID *out, IMAGE *imgarr, long nimg)
+{
+    if (sname == NULL || sname[0] == '\0') return 0;
+    const char *shmdir = getenv("MILK_SHM_DIR");
+    if (shmdir == NULL || shmdir[0] == '\0') shmdir = "/milk/shm";
+    char sm_path[512];
+    snprintf(sm_path, sizeof(sm_path), "%s/%s.im.shm", shmdir, sname);
+    if (access(sm_path, R_OK) != 0) return 0;
+    if (read_sharedmem_image(sname, imgarr, nimg) == -1) return 0;
+    *out = imgid_make_from_name(sname);
+    resolveIMGID(out, ERRMODE_NULL, imgarr, nimg);
+    return (out->ID != -1) ? 1 : 0;
+}
+
 static MFILT_STATE *modal_filter_init(uint32_t NBmode)
 {
     MFILT_STATE *state = (MFILT_STATE *) calloc(1, sizeof(MFILT_STATE));
@@ -326,6 +347,21 @@ static MFILT_STATE *modal_filter_init(uint32_t NBmode)
     WRITE_IMAGENAME(name, "aol%lu_mWFSfact", AOloopindex);
     state->imgmWFSfact = stream_connect_create_2Df32(name, NBmode, 1);
     init_ones_if_all_zero(state->imgmWFSfact, NBmode);
+
+    state->imgrecgain.ID     = -1;
+    state->recgain_probe_cnt = 0;
+    if (inrecgain[0] != '\0')
+    {
+        snprintf(state->recgain_name, sizeof(state->recgain_name), "%s", inrecgain);
+    }
+    else
+    {
+        WRITE_IMAGENAME(state->recgain_name, "aol%lu_wfsRecGain", AOloopindex);
+    }
+    if (use_recgain == 1)
+    {
+        (void) mfilt_try_attach_shm(state->recgain_name, &state->imgrecgain, dcimg, dcnimg);
+    }
 
     WRITE_IMAGENAME(name, "aol%lu_modevalPF_vel", AOloopindex);
     state->imgmvalPFvel = stream_connect_create_2Df32(name, NBmode, 1);
@@ -1113,6 +1149,19 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             }
         }
 
+        // Optional live reconstructor modal gain stream (aol<N>_wfsRecGain)
+        if (use_recgain == 1 && state->imgrecgain.ID == -1 && (state->recgain_probe_cnt++ % 200u) == 0u)
+        {
+            (void) mfilt_try_attach_shm(state->recgain_name, &state->imgrecgain, dcimg, dcnimg);
+        }
+        const float *restrict recg =
+            (use_recgain == 1 && state->imgrecgain.ID != -1 &&
+             state->imgrecgain.md[0].datatype == _DATATYPE_FLOAT &&
+             state->imgrecgain.md[0].nelement >= NBmode)
+                ? state->imgrecgain.im->array.F
+                : NULL;
+        const float rg_floor = (recgain_min > 0.05f && recgain_min <= 1.0f) ? recgain_min : 0.25f;
+
         // Standard Modal Leaky-Integrator Step
         const float *restrict wfs_in = imginWFS->array.F;
         const float *restrict zpo    = state->imgmzeropoint.im->array.F;
@@ -1123,7 +1172,16 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
 
         for (uint32_t mi = 0; mi < NBmode; mi++)
         {
-            float dmval = (zpo[mi] - wfs_in[mi]) * mg[mi];
+            float eff_mg = mg[mi];
+            if (integrator_use_recgain == 1 && recg != NULL)
+            {
+                float rg = recg[mi];
+                if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                else if (rg > 4.0f) rg = 4.0f;
+                eff_mg /= rg;
+                if (eff_mg > 0.95f) eff_mg = 0.95f;
+            }
+            float dmval = (zpo[mi] - wfs_in[mi]) * eff_mg;
             float dmc   = dmval + state->mvalDMc[mi] * mm[mi];
             float limit = ml[mi];
             if (dmc > limit)
@@ -1312,7 +1370,15 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                 }
                 for (uint32_t mi = 0; mi < NBmode; mi++)
                 {
-                    ol_out[mi] = (psol_WFSfact * mwfsf[mi]) * wfs_in[mi] - state->mvalDMOL[mi];
+                    float rg = 1.0f;
+                    if (recg != NULL)
+                    {
+                        rg = recg[mi];
+                        if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                        else if (rg > 4.0f) rg = 4.0f;
+                    }
+                    ol_out[mi] =
+                        ((psol_WFSfact * mwfsf[mi]) / rg) * wfs_in[mi] - state->mvalDMOL[mi];
                 }
             }
             else
@@ -1326,7 +1392,14 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                     float tmpmDMval = latfrac * dm_b0[mi] + w_b1 * dm_b1[mi] +
                                       c_ramp * (dmv_b0[mi] - dmv_b1[mi]);
                     state->mvalDMOL[mi] = tmpmDMval;
-                    ol_out[mi]          = (psol_WFSfact * mwfsf[mi]) * wfs_in[mi] - tmpmDMval;
+                    float rg            = 1.0f;
+                    if (recg != NULL)
+                    {
+                        rg = recg[mi];
+                        if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                        else if (rg > 4.0f) rg = 4.0f;
+                    }
+                    ol_out[mi] = ((psol_WFSfact * mwfsf[mi]) / rg) * wfs_in[mi] - tmpmDMval;
                 }
             }
             processinfo_update_output_stream(processinfo, state->imgOLmval.im, NULL);
@@ -1403,8 +1476,15 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
 
                     if (mixf > 0.0f)
                     {
-                        // PSOL modevalOL/PF has +phi_turb sign in DM units; scale WFS zpo by 1/g
-                        float wfs_to_dm = psol_WFSfact * mwfsf[mi];
+                        // PSOL modevalOL/PF has +phi_turb sign in DM units; scale WFS zpo by 1/(g*H_reg)
+                        float rg = 1.0f;
+                        if (recg != NULL)
+                        {
+                            rg = recg[mi];
+                            if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                            else if (rg > 4.0f) rg = 4.0f;
+                        }
+                        float wfs_to_dm = (psol_WFSfact * mwfsf[mi]) / rg;
                         float cmd_pf    = wfs_to_dm * zpo[mi] - mval_pf[mi];
                         if (PFleak > 0.0f && mi >= PFleak_start)
                         {
@@ -1873,6 +1953,15 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       "compute open loop modes")                                                                   \
     X(".comp.WFSfact", &psol_WFSfact, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
       "ampl correction factor WFS")                                                                \
+    X(".comp.use_recgain", &use_recgain, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,  \
+      "divide WFS PSOL/ZPO by live reconstructor gain aolN_wfsRecGain")                            \
+    X(".comp.inrecgain", inrecgain, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,                    \
+      "optional reconstructor gain stream (empty = auto aolN_wfsRecGain)")                         \
+    X(".comp.recgain_min", &recgain_min, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,\
+      "minimum safety clamp on wfsRecGain (default 0.25)")                                         \
+    X(".comp.integrator_use_recgain", &integrator_use_recgain, FPTYPE_ONOFF, 0,                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "also apply 1/wfsRecGain inside leaky integrator (capped at 0.95)")                          \
     X(".comp.latencyhardwfr", &latencyhardwfr, FPTYPE_FLOAT32, 0,                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "hw DM-to-WFS latency [fr]")                         \
     X(".comp.latencysoftwfr", &latencysoftwfr, FPTYPE_FLOAT32, 0,                                  \

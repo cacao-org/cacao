@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #ifdef HAVE_BLAS
 #    include "milk_blas_lapacke.h"
@@ -59,6 +60,8 @@ static uint64_t p_loopindex                              = 0;
 static char     p_inwfs[FUNCTION_PARAMETER_STRMAXLEN]    = "aol0_modevalWFS_buff";
 static char     p_indm[FUNCTION_PARAMETER_STRMAXLEN]     = "aol0_modevalDM_buff";
 static char     p_inprobe[FUNCTION_PARAMETER_STRMAXLEN]  = "aol0_modevalprobe_buff";
+static char     p_inrecgain[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static int64_t  p_use_recgain                            = 1;
 static char     p_kernel[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static float    p_latency_fr                             = 2.0f;
 static uint32_t p_nbwin                                  = 2048;
@@ -91,6 +94,11 @@ static float    o_probe_rms     = 0.0f;
       "input DM controller double buffer")                                                         \
     X(".inprobe", p_inprobe, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "input exogenous OG probe double buffer")                                                    \
+    X(".inrecgain", p_inrecgain, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
+      "optional reconstructor modal gain stream (empty = auto aolN_wfsRecGain)")                   \
+    X(".use_recgain", &p_use_recgain, FPTYPE_ONOFF, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                   \
+      "factor out wfsRecGain so mWFSfact tracks pure optical gain (no double-counting)")           \
     X(".kernel", p_kernel, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "optional H_mimo/H_diag FITS kernel (empty = 2-tap)")                                        \
     X(".latency_fr", &p_latency_fr, FPTYPE_FLOAT32, 0,                                             \
@@ -317,6 +325,20 @@ static int mog_load_kernel(MOG_KERN *k, uint32_t nbmode, const char *raw_path)
 #endif
 }
 
+static int mog_try_attach_shm(const char *sname, IMGID *out, IMAGE *imgarr, long nimg)
+{
+    if (sname == NULL || sname[0] == '\0') return 0;
+    const char *shmdir = getenv("MILK_SHM_DIR");
+    if (shmdir == NULL || shmdir[0] == '\0') shmdir = "/milk/shm";
+    char sm_path[512];
+    snprintf(sm_path, sizeof(sm_path), "%s/%s.im.shm", shmdir, sname);
+    if (access(sm_path, R_OK) != 0) return 0;
+    if (read_sharedmem_image(sname, imgarr, nimg) == -1) return 0;
+    *out = imgid_make_from_name(sname);
+    resolveIMGID(out, ERRMODE_NULL, imgarr, nimg);
+    return (out->ID != -1) ? 1 : 0;
+}
+
 static int mog_cmp_f64(const void *a, const void *b)
 {
     double da = *(const double *) a;
@@ -494,6 +516,22 @@ static MILK_HOT errno_t modalog_compute(const MILK_RUNNABLE *self)
     WRITE_IMAGENAME(sname, "aol%lu_mWFSfact", p_loopindex);
     IMGID img_mwfs = stream_connect_create_2Df32(sname, NBmode, 1);
 
+    // Optional live reconstructor modal gain stream (aol<N>_wfsRecGain) for zero double-counting
+    IMGID img_recg = { .ID = -1 };
+    char  recg_name[STRINGMAXLEN_STREAMNAME];
+    if (p_inrecgain[0] != '\0')
+    {
+        snprintf(recg_name, sizeof(recg_name), "%s", p_inrecgain);
+    }
+    else
+    {
+        WRITE_IMAGENAME(recg_name, "aol%lu_wfsRecGain", p_loopindex);
+    }
+    if (p_use_recgain == 1)
+    {
+        (void) mog_try_attach_shm(recg_name, &img_recg, dcimg, dcnimg);
+    }
+
     // Initialize smoothed OG state to 1.0
     float *g_ema = (float *) malloc(sizeof(float) * NBmode);
     for (uint32_t m = 0; m < NBmode; m++)
@@ -635,6 +673,15 @@ static MILK_HOT errno_t modalog_compute(const MILK_RUNNABLE *self)
         int      use_diff  = (p_use_diff != 0);
 
         uint32_t n_valid = 0;
+        if (p_use_recgain == 1 && img_recg.ID == -1)
+        {
+            (void) mog_try_attach_shm(recg_name, &img_recg, dcimg, dcnimg);
+        }
+        const float *recg_ptr =
+            (p_use_recgain == 1 && img_recg.ID != -1 && img_recg.md[0].datatype == _DATATYPE_FLOAT &&
+             img_recg.md[0].nelement >= NBmode)
+                ? img_recg.im->array.F
+                : NULL;
         for (uint32_t m = 0; m < NBmode; m++)
         {
             double s_zw = 0.0;
@@ -664,8 +711,8 @@ static MILK_HOT errno_t modalog_compute(const MILK_RUNNABLE *self)
             {
                 continue;
             }
-            double gh = s_zw / s_zy;
-            if (!isfinite(gh))
+            double gh_tot = s_zw / s_zy;
+            if (!isfinite(gh_tot))
             {
                 continue;
             }
@@ -687,11 +734,19 @@ static MILK_HOT errno_t modalog_compute(const MILK_RUNNABLE *self)
                                            : (double) W_lin[idx];
                     double y    = use_diff ? ((double) Y_dm[idx] - (double) Y_dm[pidx])
                                            : (double) Y_dm[idx];
-                    sb         += z * (w - gh * y);
+                    sb         += z * (w - gh_tot * y);
                 }
                 s_blk2 += sb * sb;
             }
-            double se  = sqrt(s_blk2) / fabs(s_zy);
+            double rg_m = 1.0;
+            if (recg_ptr != NULL && isfinite(recg_ptr[m]))
+            {
+                rg_m = (double) recg_ptr[m];
+                if (rg_m < 0.25) rg_m = 0.25;
+                if (rg_m > 4.0) rg_m = 4.0;
+            }
+            double gh  = gh_tot / rg_m;
+            double se  = (sqrt(s_blk2) / fabs(s_zy)) / rg_m;
             double snr = (se > 1.0e-12) ? (fabs(gh) / se) : 1.0e6;
 
             g_raw[m] = gh;

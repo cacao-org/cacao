@@ -1871,6 +1871,360 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     free(gsort);
     free(gain_cal);
 
+    /* 7b. Exact Null-Space Regularizer Calibration (R_null = N_perp L N_perp = B_null^T B_null)
+     *     and unit-flux flat-reference Fisher sensitivity / exact modal noise covariance. */
+    int     has_rnull     = 0;
+    int     n_null        = 0;
+    double  cond_h_dm     = 0.0;
+    double  min_h_dm      = 0.0;
+    double  rnull_err     = 0.0;
+    double  rnull_nullity = 0.0;
+    double *Q_dm          = NULL; /* [n_mode  x n_pup_f] orthonormal rows */
+    double *B_null        = NULL; /* [n_null  x n_pup_f] exact PSD factor: B_null^T B_null = R_null */
+    double *rnull_diag    = NULL; /* [n_pup_f] exact diag(R_null) */
+    double *mode_fish_tbl = NULL; /* [2 x n_mode]: row0=diag(H_Q), row1=diag(H_Q^-1) */
+    double *mode_nvar_m   = NULL; /* [n_mode]: exact unit-flux noise var of output DM modes */
+
+    if (n_mode > 0 && n_mode < n_pup_f)
+    {
+        Q_dm = (double *) malloc((size_t) n_mode * (size_t) n_pup_f * sizeof(double));
+        double *tau_lq = (double *) calloc((size_t) n_mode, sizeof(double));
+        if (Q_dm != NULL && tau_lq != NULL)
+        {
+            memcpy(Q_dm, B_row, (size_t) n_mode * (size_t) n_pup_f * sizeof(double));
+            lapack_int info_lq = LAPACKE_dgelqf(LAPACK_ROW_MAJOR, (lapack_int) n_mode,
+                                                (lapack_int) n_pup_f, Q_dm, (lapack_int) n_pup_f,
+                                                tau_lq);
+            if (info_lq == 0)
+            {
+                info_lq = LAPACKE_dorglq(LAPACK_ROW_MAJOR, (lapack_int) n_mode,
+                                         (lapack_int) n_pup_f, (lapack_int) n_mode, Q_dm,
+                                         (lapack_int) n_pup_f, tau_lq);
+            }
+            free(tau_lq);
+
+            if (info_lq == 0)
+            {
+                /* Build N_perp = I - Q_dm^T Q_dm [n_pup_f x n_pup_f] */
+                size_t  np2_sz = (size_t) n_pup_f * (size_t) n_pup_f;
+                double *Nperp  = (double *) calloc(np2_sz, sizeof(double));
+                double *LNperp = (double *) calloc(np2_sz, sizeof(double));
+                double *Rnull  = (double *) calloc(np2_sz, sizeof(double));
+                int    *wf2p   = (int *) malloc((size_t) n_wf_f * (size_t) n_wf_f * sizeof(int));
+                if (Nperp && LNperp && Rnull && wf2p)
+                {
+                    for (int i = 0; i < n_wf_f * n_wf_f; i++) wf2p[i] = -1;
+                    for (int p = 0; p < n_pup_f; p++) wf2p[act_yx[p]] = p;
+
+                    for (int p = 0; p < n_pup_f; p++)
+                    {
+                        Nperp[(size_t) p * (size_t) n_pup_f + (size_t) p] = 1.0;
+                    }
+                    cblas_dsyrk(CblasRowMajor, CblasUpper, CblasTrans, n_pup_f, n_mode, -1.0, Q_dm,
+                                n_pup_f, 1.0, Nperp, n_pup_f);
+                    for (int r = 0; r < n_pup_f; r++)
+                    {
+                        for (int c = 0; c < r; c++)
+                        {
+                            Nperp[(size_t) r * (size_t) n_pup_f + (size_t) c] =
+                                Nperp[(size_t) c * (size_t) n_pup_f + (size_t) r];
+                        }
+                    }
+
+                    /* Apply exact spider-island 4-neighbor graph Laplacian L to columns of N_perp:
+                     * island ID is encoded identically to pywfs_fft_core.h as (mask_f >> 2) & 7 */
+                    const int dy4[4] = { -1, 1, 0, 0 };
+                    const int dx4[4] = { 0, 0, -1, 1 };
+                    for (int p = 0; p < n_pup_f; p++)
+                    {
+                        int     yx = act_yx[p];
+                        int     py = yx / n_wf_f;
+                        int     px = yx % n_wf_f;
+                        uint8_t qp = (uint8_t) ((mask_f[yx] >> 2) & 7u);
+                        int     nb[4];
+                        int     deg = 0;
+                        for (int d = 0; d < 4; d++)
+                        {
+                            int ny = py + dy4[d];
+                            int nx = px + dx4[d];
+                            if (ny < 0 || ny >= n_wf_f || nx < 0 || nx >= n_wf_f) continue;
+                            int nyx = ny * n_wf_f + nx;
+                            int q   = wf2p[nyx];
+                            if (q < 0) continue;
+                            uint8_t qq = (uint8_t) ((mask_f[nyx] >> 2) & 7u);
+                            if (qp == 0u || qq == 0u || qp == qq)
+                            {
+                                nb[deg++] = q;
+                            }
+                        }
+                        double       *dst = LNperp + (size_t) p * (size_t) n_pup_f;
+                        const double *src = Nperp + (size_t) p * (size_t) n_pup_f;
+                        double        df  = (double) deg;
+                        for (int c = 0; c < n_pup_f; c++)
+                        {
+                            double acc = df * src[c];
+                            for (int k = 0; k < deg; k++)
+                            {
+                                acc -= Nperp[(size_t) nb[k] * (size_t) n_pup_f + (size_t) c];
+                            }
+                            dst[c] = acc;
+                        }
+                    }
+
+                    /* R_null = N_perp * (L N_perp), exact symmetrization */
+                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n_pup_f, n_pup_f,
+                                n_pup_f, 1.0, Nperp, n_pup_f, LNperp, n_pup_f, 0.0, Rnull, n_pup_f);
+                    rnull_diag = (double *) calloc((size_t) n_pup_f, sizeof(double));
+                    for (int r = 0; r < n_pup_f; r++)
+                    {
+                        rnull_diag[r] = Rnull[(size_t) r * (size_t) n_pup_f + (size_t) r];
+                        if (rnull_diag[r] < 0.0) rnull_diag[r] = 0.0;
+                        for (int c = r + 1; c < n_pup_f; c++)
+                        {
+                            double avg =
+                                0.5 * (Rnull[(size_t) r * (size_t) n_pup_f + (size_t) c] +
+                                       Rnull[(size_t) c * (size_t) n_pup_f + (size_t) r]);
+                            Rnull[(size_t) r * (size_t) n_pup_f + (size_t) c] = avg;
+                            Rnull[(size_t) c * (size_t) n_pup_f + (size_t) r] = avg;
+                        }
+                    }
+
+                    /* Eigendecompose symmetric PSD R_null -> exact factor B_null = Sigma^{1/2} U^T */
+                    double    *evals   = (double *) calloc((size_t) n_pup_f, sizeof(double));
+                    lapack_int info_ev = LAPACKE_dsyevd(LAPACK_ROW_MAJOR, 'V', 'U',
+                                                        (lapack_int) n_pup_f, Rnull,
+                                                        (lapack_int) n_pup_f, evals);
+                    if (info_ev == 0 && evals[n_pup_f - 1] > 1e-12)
+                    {
+                        double ev_thr = 1e-5 * evals[n_pup_f - 1];
+                        int    k_cnt  = 0;
+                        for (int i = n_pup_f - 1; i >= 0; i--)
+                        {
+                            if (evals[i] > ev_thr) k_cnt++;
+                            else break;
+                        }
+                        if (k_cnt > 0)
+                        {
+                            B_null = (double *) calloc((size_t) k_cnt * (size_t) n_pup_f,
+                                                       sizeof(double));
+                            if (B_null != NULL)
+                            {
+                                /* Columns of Rnull are eigenvectors in ascending order; store
+                                 * rows of B_null in descending eigenvalue order. */
+                                for (int k = 0; k < k_cnt; k++)
+                                {
+                                    int     col = n_pup_f - 1 - k;
+                                    double  sv  = sqrt(evals[col]);
+                                    double *row = B_null + (size_t) k * (size_t) n_pup_f;
+                                    for (int p = 0; p < n_pup_f; p++)
+                                    {
+                                        row[p] = sv * Rnull[(size_t) p * (size_t) n_pup_f + (size_t) col];
+                                    }
+                                }
+                                /* Verify exact diagonal reconstruction and DM nullity ||B Q^T|| / ||B|| */
+                                double max_derr = 0.0;
+                                double b_frob2  = 0.0;
+                                for (int p = 0; p < n_pup_f; p++)
+                                {
+                                    double acc = 0.0;
+                                    for (int k = 0; k < k_cnt; k++)
+                                    {
+                                        double v = B_null[(size_t) k * (size_t) n_pup_f + (size_t) p];
+                                        acc += v * v;
+                                    }
+                                    b_frob2 += acc;
+                                    double d = fabs(acc - rnull_diag[p]);
+                                    if (d > max_derr) max_derr = d;
+                                }
+                                double *BQt = (double *) calloc((size_t) k_cnt * (size_t) n_mode,
+                                                                sizeof(double));
+                                if (BQt != NULL)
+                                {
+                                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, k_cnt,
+                                                n_mode, n_pup_f, 1.0, B_null, n_pup_f, Q_dm,
+                                                n_pup_f, 0.0, BQt, n_mode);
+                                    double bq2 = 0.0;
+                                    for (size_t i = 0; i < (size_t) k_cnt * (size_t) n_mode; i++)
+                                    {
+                                        bq2 += BQt[i] * BQt[i];
+                                    }
+                                    rnull_nullity = sqrt(bq2 / (b_frob2 > 1e-18 ? b_frob2 : 1.0));
+                                    free(BQt);
+                                }
+                                rnull_err = max_derr;
+                                n_null    = k_cnt;
+                                has_rnull = 1;
+                            }
+                        }
+                    }
+                    free(evals);
+                }
+                free(wf2p);
+                free(Rnull);
+                free(LNperp);
+                free(Nperp);
+
+                /* Exact unit-flux flat-reference Fisher matrix H_Q = J_Q J_Q^T in Q_dm basis */
+                if (has_rnull)
+                {
+                    float *J_q = (float *) calloc((size_t) n_mode * n_f2, sizeof(float));
+                    double *inv_sqI = (double *) malloc(n_f2 * sizeof(double));
+                    if (J_q != NULL && inv_sqI != NULL)
+                    {
+                        for (size_t i = 0; i < n_f2; i++)
+                        {
+                            inv_sqI[i] = (I0_f_cal[i] > 1e-10) ? (1.0 / sqrt(I0_f_cal[i])) : 0.0;
+                        }
+                        for (int m = 0; m < n_mode; m++)
+                        {
+                            const double *qm = Q_dm + (size_t) m * (size_t) n_pup_f;
+                            memset(fb_in, 0, n_f2 * sizeof(fftw_complex));
+                            for (int p = 0; p < n_pup_f; p++)
+                            {
+                                int    y   = act_yx[p] / n_wf_f;
+                                int    x   = act_yx[p] % n_wf_f;
+                                size_t dst = (size_t) (pad_f + y) * (size_t) n_f + (size_t) (pad_f + x);
+                                fb_in[dst][1] = pup_f[act_yx[p]] * qm[p]; /* i * A * q_m */
+                            }
+                            fftw_execute(pf_fwd);
+                            for (size_t i = 0; i < n_f2; i++)
+                            {
+                                double ar    = fb_out[i][0];
+                                double ai    = fb_out[i][1];
+                                double mr    = mfoc_re_f[i] * inv_n2f;
+                                double mi    = mfoc_im_f[i] * inv_n2f;
+                                fb_out[i][0] = ar * mr - ai * mi;
+                                fb_out[i][1] = ar * mi + ai * mr;
+                            }
+                            fftw_execute(pf_inv2);
+                            float *jm = J_q + (size_t) m * n_f2;
+                            for (size_t i = 0; i < n_f2; i++)
+                            {
+                                double dI = 2.0 * pg_f[i] *
+                                            (Ew0_f[i][0] * Ew_tmp[i][0] +
+                                             Ew0_f[i][1] * Ew_tmp[i][1]);
+                                jm[i] = (float) (dI * inv_sqI[i]);
+                            }
+                        }
+                        free(inv_sqI);
+
+                        float *H_f32 = (float *) calloc((size_t) n_mode * (size_t) n_mode,
+                                                        sizeof(float));
+                        double *H_q  = (double *) calloc((size_t) n_mode * (size_t) n_mode,
+                                                         sizeof(double));
+                        mode_fish_tbl = (double *) calloc((size_t) 2 * (size_t) n_mode,
+                                                          sizeof(double));
+                        mode_nvar_m   = (double *) calloc((size_t) n_mode, sizeof(double));
+                        if (H_f32 && H_q && mode_fish_tbl && mode_nvar_m)
+                        {
+                            cblas_ssyrk(CblasRowMajor, CblasUpper, CblasNoTrans, n_mode, (int) n_f2,
+                                        1.0f, J_q, (int) n_f2, 0.0f, H_f32, n_mode);
+                            double tr_h = 0.0;
+                            double hmin_d = 1e30, hmax_d = 0.0;
+                            for (int r = 0; r < n_mode; r++)
+                            {
+                                double diag = (double) H_f32[(size_t) r * (size_t) n_mode + (size_t) r];
+                                mode_fish_tbl[r] = diag;
+                                tr_h += diag;
+                                if (diag < hmin_d) hmin_d = diag;
+                                if (diag > hmax_d) hmax_d = diag;
+                                for (int c = r; c < n_mode; c++)
+                                {
+                                    double v = (double) H_f32[(size_t) r * (size_t) n_mode + (size_t) c];
+                                    H_q[(size_t) r * (size_t) n_mode + (size_t) c] = v;
+                                    H_q[(size_t) c * (size_t) n_mode + (size_t) r] = v;
+                                }
+                            }
+                            double h_reg = 1e-6 * (tr_h / (double) n_mode);
+                            if (h_reg < 1e-12) h_reg = 1e-12;
+                            for (int r = 0; r < n_mode; r++)
+                            {
+                                H_q[(size_t) r * (size_t) n_mode + (size_t) r] += h_reg;
+                            }
+                            free(H_f32);
+                            H_f32 = NULL;
+
+                            /* Cholesky factor H_q = U^T U -> exact diag(H_q^-1) and diag(A H_q^-1 A^T) */
+                            lapack_int info_c = LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U',
+                                                               (lapack_int) n_mode, H_q,
+                                                               (lapack_int) n_mode);
+                            if (info_c == 0)
+                            {
+                                /* A = P_row @ Q_dm^T [n_mode x n_mode] -> solve X U = A (so X = A U^-1) */
+                                double *A_pq = (double *) calloc((size_t) n_mode * (size_t) n_mode,
+                                                                 sizeof(double));
+                                if (A_pq != NULL)
+                                {
+                                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_mode,
+                                                n_mode, n_pup_f, 1.0, P_row, n_pup_f, Q_dm,
+                                                n_pup_f, 0.0, A_pq, n_mode);
+                                    cblas_dtrsm(CblasRowMajor, CblasRight, CblasUpper, CblasNoTrans,
+                                                CblasNonUnit, n_mode, n_mode, 1.0, H_q, n_mode,
+                                                A_pq, n_mode);
+                                    for (int m = 0; m < n_mode; m++)
+                                    {
+                                        const double *xr = A_pq + (size_t) m * (size_t) n_mode;
+                                        double        s2 = 0.0;
+                                        for (int k = 0; k < n_mode; k++) s2 += xr[k] * xr[k];
+                                        mode_nvar_m[m] = s2;
+                                    }
+                                    free(A_pq);
+                                }
+                                /* Invert H_q in-place for exact diag(H_q^-1) -> mode_fish_tbl[n_mode..] */
+                                if (LAPACKE_dpotri(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_mode,
+                                                   H_q, (lapack_int) n_mode) == 0)
+                                {
+                                    double vmax_inv = 0.0;
+                                    for (int m = 0; m < n_mode; m++)
+                                    {
+                                        double vi = H_q[(size_t) m * (size_t) n_mode + (size_t) m];
+                                        if (vi < 0.0) vi = 0.0;
+                                        mode_fish_tbl[n_mode + m] = vi;
+                                        if (vi > vmax_inv) vmax_inv = vi;
+                                    }
+                                    min_h_dm  = (vmax_inv > 1e-18) ? (1.0 / vmax_inv) : hmin_d;
+                                    cond_h_dm = (min_h_dm > 1e-18) ? (hmax_d / min_h_dm) : 0.0;
+                                }
+                                else
+                                {
+                                    for (int m = 0; m < n_mode; m++)
+                                    {
+                                        double d = mode_fish_tbl[m];
+                                        mode_fish_tbl[n_mode + m] = (d > 1e-12) ? (1.0 / d) : 0.0;
+                                    }
+                                    min_h_dm  = hmin_d;
+                                    cond_h_dm = (hmin_d > 1e-18) ? (hmax_d / hmin_d) : 0.0;
+                                }
+                            }
+                            else
+                            {
+                                for (int m = 0; m < n_mode; m++)
+                                {
+                                    double d = mode_fish_tbl[m];
+                                    mode_fish_tbl[n_mode + m] = (d > 1e-12) ? (1.0 / d) : 0.0;
+                                    mode_nvar_m[m]            = mode_fish_tbl[n_mode + m];
+                                }
+                                min_h_dm  = hmin_d;
+                                cond_h_dm = (hmin_d > 1e-18) ? (hmax_d / hmin_d) : 0.0;
+                            }
+                        }
+                        free(H_f32);
+                        free(H_q);
+                    }
+                    else
+                    {
+                        free(inv_sqI);
+                    }
+                    free(J_q);
+                }
+            }
+        }
+        else
+        {
+            free(tau_lq);
+        }
+    }
+
     /* 8. Write generic FITS calibration bundle + cal_meta.json to p_outcaldir */
     if (mkdir_p(p_outcaldir) != 0)
     {
@@ -1914,6 +2268,31 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     err |= save_fits_f32(path, P_row, n_pup_f, n_mode);
     snprintf(path, sizeof(path), "%s/m2p.fits", p_outcaldir);
     err |= save_fits_f32(path, B_row, n_pup_f, n_mode);
+
+    if (has_rnull && B_null != NULL && Q_dm != NULL && rnull_diag != NULL)
+    {
+        snprintf(path, sizeof(path), "%s/b_null.fits", p_outcaldir);
+        err |= save_fits_f32(path, B_null, n_pup_f, n_null);
+        snprintf(path, sizeof(path), "%s/q_dm.fits", p_outcaldir);
+        err |= save_fits_f32(path, Q_dm, n_pup_f, n_mode);
+        snprintf(path, sizeof(path), "%s/rnull_diag.fits", p_outcaldir);
+        err |= save_fits_f32(path, rnull_diag, n_pup_f, 1);
+        if (mode_fish_tbl != NULL)
+        {
+            snprintf(path, sizeof(path), "%s/mode_fish.fits", p_outcaldir);
+            err |= save_fits_f32(path, mode_fish_tbl, n_mode, 2);
+        }
+        if (mode_nvar_m != NULL)
+        {
+            snprintf(path, sizeof(path), "%s/mode_nvar.fits", p_outcaldir);
+            err |= save_fits_f32(path, mode_nvar_m, n_mode, 1);
+        }
+    }
+    free(Q_dm);
+    free(B_null);
+    free(rnull_diag);
+    free(mode_fish_tbl);
+    free(mode_nvar_m);
 
     /* Direct DM-to-mode ZPO projection cube dm2m [dmx x dmy x n_mode]:
      * dm2m[m, a] = sum_p P_row[m, p] * (dm_scale * st_w[p, a]), matching pyWFSfft exact response
@@ -1977,11 +2356,18 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                 "  \"gain_cal_med\": %.4f,\n"
                 "  \"gain_cal_max\": %.4f,\n"
                 "  \"null_islands\": %d,\n"
+                "  \"has_rnull\": %d,\n"
+                "  \"n_null\": %d,\n"
+                "  \"rnull_err\": %.3e,\n"
+                "  \"rnull_nullity\": %.3e,\n"
+                "  \"cond_h_dm\": %.3e,\n"
+                "  \"min_h_dm\": %.3e,\n"
                 "  \"calib_sec\": %.3f\n"
                 "}\n",
                 n_f, n_wf_f, n_pup_f, n_c, n_wf_c, n_pup_c, n_mode, n_isl_f, p_lambda_um, dmx, dmy,
                 p_dm_diam, p_if_coupling, p_plate_k2, p_plate_k4, sep_x, sep_y, p_fstop_frac,
-                corr_flat_f, corr_flat_c, g_min, g_med, g_max, p_null_islands ? n_isl_f : 0, dt_s);
+                corr_flat_f, corr_flat_c, g_min, g_med, g_max, p_null_islands ? n_isl_f : 0,
+                has_rnull, n_null, rnull_err, rnull_nullity, cond_h_dm, min_h_dm, dt_s);
         fclose(fp);
     }
 
@@ -2005,9 +2391,10 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     }
 
     printf("[pyWFSfftcal] Calibrated in %.2fs: N=%d/%d, n_pup=%d, islands=%d, M=%d, "
-           "sep=(%.4f,%.4f), flat_corr=%.5f, g_cal=%.3f..%.3f -> %s\n",
-           dt_s, n_f, n_c, n_pup_f, n_isl_f, n_mode, sep_x, sep_y, corr_flat_f, g_min, g_max,
-           p_outcaldir);
+           "rnull=%d(K=%d,derr=%.1e,null=%.1e), sep=(%.4f,%.4f), flat_corr=%.5f, "
+           "g_cal=%.3f..%.3f -> %s\n",
+           dt_s, n_f, n_c, n_pup_f, n_isl_f, n_mode, has_rnull, n_null, rnull_err, rnull_nullity,
+           sep_x, sep_y, corr_flat_f, g_min, g_max, p_outcaldir);
 
     fftw_destroy_plan(pf_fwd);
     fftw_destroy_plan(pf_inv);
