@@ -703,20 +703,17 @@ static int pywfs_level_init(
                         if (top_d < 0) break;
                         int p        = bhead[top_d];
                         bhead[top_d] = bnext[p];
-                        int k        = out_k++;
+                        int k              = out_k++;
                         lv->unwrap_ord[k]  = p;
                         lv->unwrap_2d_i[k] = lv->pup_2d_i[p];
-                        uint8_t nvis       = 0u;
-                        for (int j = 0; j < (int) lv->nbr_cnt[p]; j++)
+                        uint8_t nall       = lv->nbr_cnt[p];
+                        lv->unwrap_ncnt[k] = nall;
+                        for (int j = 0; j < (int) nall; j++)
                         {
                             int q = lv->nbr_idx[p * PYWFS_FFT_MAX_NBR + j];
-                            if (done[q])
-                            {
-                                lv->unwrap_nidx[k * PYWFS_FFT_MAX_NBR + nvis] = q;
-                                lv->unwrap_n2d[k * PYWFS_FFT_MAX_NBR + nvis]  = lv->pup_2d_i[q];
-                                nvis++;
-                            }
-                            else if (!enq[q])
+                            lv->unwrap_nidx[k * PYWFS_FFT_MAX_NBR + j] = q;
+                            lv->unwrap_n2d[k * PYWFS_FFT_MAX_NBR + j]  = lv->pup_2d_i[q];
+                            if (!done[q] && !enq[q])
                             {
                                 int dq    = bdist[q];
                                 bnext[q]  = bhead[dq];
@@ -725,8 +722,7 @@ static int pywfs_level_init(
                                 if (dq > top_d) top_d = dq;
                             }
                         }
-                        lv->unwrap_ncnt[k] = nvis;
-                        done[p]            = 1u;
+                        done[p] = 1u;
                     }
                 }
                 free(bhead);
@@ -2416,6 +2412,10 @@ static float pywfs_level_compute_chi2(const pywfs_fft_level_t *lv, float ron2, f
     return (n_act > 0) ? (float) (acc / (double) n_act) : 1.0f;
 }
 
+/* Exact coordinate descent on same-island Dirichlet roughness E(phi) = sum_{(p,q)} (phi_p - phi_q)^2
+ * over integer 2*pi shifts using ALL same-island neighbors (never BFS parents only).
+ * Every accepted flip strictly lowers E(phi), making single-pixel +-2*pi avalanches impossible
+ * while pulling local wrap outliers back to the smooth sheet and preserving smooth >pi ramps. */
 static void pywfs_level_unwrap_compact(const pywfs_fft_level_t *lv, float *phi)
 {
     if (!lv->do_unwrap || lv->unwrap_ord == NULL || lv->n_pup <= 1)
@@ -2427,29 +2427,38 @@ static void pywfs_level_unwrap_compact(const pywfs_fft_level_t *lv, float *phi)
     const uint8_t *ncnt  = lv->unwrap_ncnt;
     const int32_t *nidx  = lv->unwrap_nidx;
     int            n_unw = 0;
-    for (int k = 0; k < n_pup; k++)
+    for (int pass = 0; pass < 4; pass++)
     {
-        int nc = (int) ncnt[k];
-        if (nc <= 0)
+        int n_flips = 0;
+        for (int k = 0; k < n_pup; k++)
         {
-            continue;
+            int nc = (int) ncnt[k];
+            if (nc <= 0)
+            {
+                continue;
+            }
+            int            p   = ord[k];
+            const int32_t *nb  = nidx + (size_t) k * PYWFS_FFT_MAX_NBR;
+            float          ref = 0.0f;
+            for (int j = 0; j < nc; j++)
+            {
+                ref += phi[nb[j]];
+            }
+            ref /= (float) nc;
+            float d = phi[p] - ref;
+            if (d > 3.14159265f || d < -3.14159265f)
+            {
+                float v = phi[p] - 6.283185307f * roundf(d * 0.159154943f);
+                if (v > 12.0f) v = 12.0f;
+                if (v < -12.0f) v = -12.0f;
+                phi[p] = v;
+                n_flips++;
+                n_unw++;
+            }
         }
-        int            p   = ord[k];
-        const int32_t *nb  = nidx + (size_t) k * PYWFS_FFT_MAX_NBR;
-        float          ref = 0.0f;
-        for (int j = 0; j < nc; j++)
+        if (n_flips == 0)
         {
-            ref += phi[nb[j]];
-        }
-        ref /= (float) nc;
-        float d = phi[p] - ref;
-        if (d > 3.14159265f || d < -3.14159265f)
-        {
-            float v = phi[p] - 6.283185307f * roundf(d * 0.159154943f);
-            if (v > 12.0f) v = 12.0f;
-            if (v < -12.0f) v = -12.0f;
-            phi[p] = v;
-            n_unw++;
+            break;
         }
     }
     if (n_unw > 0)
@@ -2479,29 +2488,38 @@ static void pywfs_level_unwrap_2d(const pywfs_fft_level_t *lv, float *phi_2d)
     const uint8_t *ncnt  = lv->unwrap_ncnt;
     const int32_t *n2d   = lv->unwrap_n2d;
     int            n_unw = 0;
-    for (int k = 0; k < n_pup; k++)
+    for (int pass = 0; pass < 4; pass++)
     {
-        int nc = (int) ncnt[k];
-        if (nc <= 0)
+        int n_flips = 0;
+        for (int k = 0; k < n_pup; k++)
         {
-            continue;
+            int nc = (int) ncnt[k];
+            if (nc <= 0)
+            {
+                continue;
+            }
+            int            i2d = ord2d[k];
+            const int32_t *nb  = n2d + (size_t) k * PYWFS_FFT_MAX_NBR;
+            float          ref = 0.0f;
+            for (int j = 0; j < nc; j++)
+            {
+                ref += phi_2d[nb[j]];
+            }
+            ref /= (float) nc;
+            float d = phi_2d[i2d] - ref;
+            if (d > 3.14159265f || d < -3.14159265f)
+            {
+                float v = phi_2d[i2d] - 6.283185307f * roundf(d * 0.159154943f);
+                if (v > 12.0f) v = 12.0f;
+                if (v < -12.0f) v = -12.0f;
+                phi_2d[i2d] = v;
+                n_flips++;
+                n_unw++;
+            }
         }
-        int            i2d = ord2d[k];
-        const int32_t *nb  = n2d + (size_t) k * PYWFS_FFT_MAX_NBR;
-        float          ref = 0.0f;
-        for (int j = 0; j < nc; j++)
+        if (n_flips == 0)
         {
-            ref += phi_2d[nb[j]];
-        }
-        ref /= (float) nc;
-        float d = phi_2d[i2d] - ref;
-        if (d > 3.14159265f || d < -3.14159265f)
-        {
-            float v = phi_2d[i2d] - 6.283185307f * roundf(d * 0.159154943f);
-            if (v > 12.0f) v = 12.0f;
-            if (v < -12.0f) v = -12.0f;
-            phi_2d[i2d] = v;
-            n_unw++;
+            break;
         }
     }
     if (n_unw > 0)
@@ -5336,7 +5354,7 @@ static void pywfs_fft_solve_frame_ex(
     ctx->fine.do_unwrap = 1;
     if (ctx->has_coarse)
     {
-        ctx->coarse.do_unwrap = 0;
+        ctx->coarse.do_unwrap = 1;
     }
 
     float n_lit_w         = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)

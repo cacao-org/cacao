@@ -794,6 +794,88 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
     assert rel_live < 1e-2 and rel_live < 0.05 * rel_flat
 
 
+def test_rnull_4island_no_branch_cut_blister(tmp_path: Path):
+    """Under R_null (reg_mode=1) + Cold TURBO, strong nonlinear 4-island frames must not suffer 2*pi BFS blisters."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 48
+    pup_sep = 0.50
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    c = 0.5 * (n_wf - 1)
+    rr = np.hypot(xx - c, yy - c)
+    pup = (
+        (rr <= 0.44 * n_wf)
+        & (rr >= 0.12 * n_wf)
+        & (np.abs(xx - c) >= 1.1)
+        & (np.abs(yy - c) >= 1.1)
+    ).astype(np.float64)
+
+    flux = 3e4  # realistic photon-limited J-band regime where noisy interior pixels occur
+    wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=flux)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "wfsref_rn.fits", wfsref, overwrite=True)
+    fits.writeto(work / "cmdm_rn.fits", cm_dm, overwrite=True)
+    fits.writeto(work / "pup_rn.fits", pup.astype(np.float32), overwrite=True)
+
+    caldir = work / "cal_rnull96"
+    run_cmd(
+        [
+            str(BIN / "cacao-fpsexec-pywfsfftcal"),
+            "-n",
+            "fftcal_rn",
+            "exec",
+            ".inwfsref=wfsref_rn.fits",
+            ".indmmodes=cmdm_rn.fits",
+            ".inpup=pup_rn.fits",
+            ".outcaldir=cal_rnull96",
+            ".lambda_um=1.205",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=OFF",
+        ],
+        env,
+        work,
+    )
+
+    # Strong nonlinear turbulence (~1.1 rad RMS) + photon/readout noise under reg_mode=1 (R_null)
+    rng = np.random.default_rng(12345)
+    act = pup > 0.5
+    u = (xx - c) / (0.44 * n_wf)
+    v = (yy - c) / (0.44 * n_wf)
+    phi_true = (
+        0.9 * np.cos(2.2 * u + 1.1 * v)
+        - 0.7 * np.sin(3.1 * u - 1.9 * v)
+        + 0.6 * (u**2 - v**2)
+        + 0.5 * np.cos(4.0 * u - 3.0 * v)
+    )
+    phi_true = np.where(act, phi_true - np.mean(phi_true[act]), 0.0)
+    phi_true *= 1.15 / float(np.std(phi_true[act]))
+
+    wfs_clean = sim_pywfs_exact(pup, phi_true, n_fft, pup_sep, flux=flux)
+    wfs_noisy = np.maximum(
+        rng.poisson(np.maximum(wfs_clean, 0.0)).astype(np.float64)
+        + rng.normal(0.0, 1.5, size=wfs_clean.shape),
+        0.0,
+    ).astype(np.float32)
+
+    _, phi_rec = run_fft_recon_single_frame(
+        env,
+        work,
+        caldir,
+        [wfs_noisy],
+        fps_name="fft_rnull",
+        extra_args=".reg_mode=1 .faint_noise_max_rad=0.0",
+    )
+    # Check against branch-cut blister: difference vs phi_true must not have a 2*pi-shifted island patch
+    diff = phi_rec[act] - phi_true[act]
+    diff -= np.median(diff)
+    n_blister = int(np.sum(np.abs(diff) > 3.5))
+    assert n_blister < 10, f"Detected 2*pi branch-cut blister under R_null: {n_blister} pixels with |err|>3.5 rad"
+    assert float(np.std(diff)) < 0.60, f"Unexpectedly large phase residual under R_null: {float(np.std(diff)):.3f} rad"
+
+
 def test_cli_wrappers_and_help(tmp_path: Path):
     """Verify CLI wrappers and milk-cli Bash commands expose clean help output."""
     env = make_env(tmp_path)
