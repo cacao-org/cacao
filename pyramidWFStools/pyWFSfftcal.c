@@ -1923,9 +1923,10 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     double *rnull_diag    = NULL; /* [n_pup_f] exact diag(R_null) */
     double *mode_fish_tbl = NULL; /* [2 x n_mode]: row0=diag(H_Q), row1=diag(H_Q^-1) */
     double *mode_nvar_m   = NULL; /* [n_mode]: exact unit-flux noise var of output DM modes */
-    double *mode_fish_m   = NULL; /* [n_mode]: exact unit-flux Fisher diag in output DM basis */
-    double *mode_fish_blk = NULL; /* [n_fish_blk x n_fish_blk]: leading output-DM Fisher block */
-    int     n_fish_blk    = 0;
+    double *mode_fish_m       = NULL; /* [n_mode]: exact unit-flux Fisher diag in output DM basis */
+    double *mode_fish_blk     = NULL; /* [n_fish_blk x n_fish_blk]: leading output-DM Fisher block */
+    double *mode_cov_marg_blk = NULL; /* [n_fish_blk x n_fish_blk]: exact marginal (F^-1)_lo,lo */
+    int     n_fish_blk        = 0;
 
     if (n_mode > 0 && n_mode < n_pup_f)
     {
@@ -2210,6 +2211,34 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                                         for (int k = 0; k < n_mode; k++) s2 += xr[k] * xr[k];
                                         mode_nvar_m[m] = s2;
                                     }
+                                    /* Exact marginal covariance block (F_full^-1)_lo,lo = X_lo X_lo^T */
+                                    if (p_fish_blk_nmode > 0u)
+                                    {
+                                        int nb = ((int) p_fish_blk_nmode < n_mode)
+                                                     ? (int) p_fish_blk_nmode
+                                                     : n_mode;
+                                        mode_cov_marg_blk = (double *) calloc(
+                                            (size_t) nb * (size_t) nb, sizeof(double));
+                                        if (mode_cov_marg_blk != NULL)
+                                        {
+                                            cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, nb,
+                                                        n_mode, 1.0, A_pq, n_mode, 0.0,
+                                                        mode_cov_marg_blk, nb);
+                                            for (int r = 0; r < nb; r++)
+                                            {
+                                                for (int c = r + 1; c < nb; c++)
+                                                {
+                                                    size_t i_rc = (size_t) r * (size_t) nb +
+                                                                  (size_t) c;
+                                                    size_t i_cr = (size_t) c * (size_t) nb +
+                                                                  (size_t) r;
+                                                    mode_cov_marg_blk[i_cr] =
+                                                        mode_cov_marg_blk[i_rc];
+                                                }
+                                            }
+                                            n_fish_blk = nb;
+                                        }
+                                    }
                                     free(A_pq);
                                 }
                                 /* Exact output-DM-mode Fisher F_c = L H_q L^T = (L U^T)(L U^T)^T
@@ -2387,6 +2416,11 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
             snprintf(path, sizeof(path), "%s/mode_fish_blk.fits", p_outcaldir);
             err |= save_fits_f32(path, mode_fish_blk, n_fish_blk, n_fish_blk);
         }
+        if (mode_cov_marg_blk != NULL && n_fish_blk > 0)
+        {
+            snprintf(path, sizeof(path), "%s/mode_cov_marg_blk.fits", p_outcaldir);
+            err |= save_fits_f32(path, mode_cov_marg_blk, n_fish_blk, n_fish_blk);
+        }
     }
     free(Q_dm);
     free(B_null);
@@ -2395,6 +2429,7 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     free(mode_nvar_m);
     free(mode_fish_m);
     free(mode_fish_blk);
+    free(mode_cov_marg_blk);
 
     /* Direct DM-to-mode ZPO projection cube dm2m [dmx x dmy x n_mode]:
      * dm2m[m, a] = sum_p P_row[m, p] * (dm_scale * st_w[p, a]), matching pyWFSfft exact response

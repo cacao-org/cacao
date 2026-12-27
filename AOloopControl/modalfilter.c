@@ -34,6 +34,7 @@
 #include "processtools.h"
 
 #include "AOloopControl.h"
+#include "modalfilter_fgate.h"
 
 #ifndef M_PI
 #    define M_PI 3.14159265358979323846
@@ -61,6 +62,25 @@ static int64_t  use_recgain                                  = 1;
 static char     inrecgain[FUNCTION_PARAMETER_STRMAXLEN]      = "";
 static float    recgain_min                                  = 0.25f;
 static int64_t  integrator_use_recgain                       = 0;
+static int64_t  fgate_enable                                 = 0;
+static uint32_t fgate_mode                                   = 2;
+static int64_t  fgate_blk_enable                             = 1;
+static int64_t  fgate_psol                                   = 1;
+static uint32_t fgate_sig_source                             = 0;
+static float    fgate_gamma                                  = 1.0f;
+static float    fgate_noise_max                              = 0.0f;
+static float    fgate_leak_blind                             = 0.02f;
+static float    fgate_ema_alpha                              = 0.01f;
+static float    fgate_ref_alpha                              = 0.0002f;
+static float    fgate_w_min                                  = 0.0f;
+static uint32_t fgate_min_period                             = 8;
+static char     fgate_infishdiag[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     fgate_infishblk[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static float    fgate_out_w_min                              = 1.0f;
+static float    fgate_out_w_lo_med                           = 1.0f;
+static float    fgate_out_w_hi_med                           = 1.0f;
+static float    fgate_out_dt_us                              = 0.0f;
+static uint64_t fgate_out_updates                            = 0;
 static float    latencyhardwfr                               = 1.7f;
 static float    latencysoftwfr                               = 1.5f;
 static int64_t  dynpsol_enable                               = 0;
@@ -299,6 +319,9 @@ typedef struct
     uint32_t *dmclip_idx;
     float    *dmclip_du;
 
+    // Live Fisher-information dynamical information-gate matrix W_k
+    MFILT_FGATE_STATE fgate;
+
 } MFILT_STATE;
 
 /* ============================================================================================== */
@@ -531,6 +554,9 @@ static MFILT_STATE *modal_filter_init(uint32_t NBmode)
     state->imgmodevalDMf      = stream_connect_create_2Df32(name, NBmode, 1);
     state->imgmodevalDMfcnt0old = state->imgmodevalDMf.md[0].cnt0;
 
+    // Live Fisher information gate (opt-in via .comp.fgate.enable)
+    mfilt_fgate_init(&state->fgate, NBmode, AOloopindex, fgate_infishdiag, fgate_infishblk);
+
     return state;
 }
 
@@ -580,6 +606,7 @@ static void modal_filter_cleanup(MFILT_STATE *state)
     free(state->dmclip_aw);
     free(state->dmclip_idx);
     free(state->dmclip_du);
+    mfilt_fgate_free(&state->fgate);
     free(state);
 }
 
@@ -1069,6 +1096,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         dmclip_clip_frames      = 0;
         dmclip_peak_um          = 0.0f;
         dmclip_peak_deficit_um  = 0.0f;
+        mfilt_fgate_reset(&state->fgate);
+        fgate_out_w_min         = 1.0f;
+        fgate_out_w_lo_med      = 1.0f;
+        fgate_out_w_hi_med      = 1.0f;
+        fgate_out_dt_us         = 0.0f;
+        fgate_out_updates       = 0;
         imgout->md[0].write = 1;
         memset(imgout->array.F, 0, sizeof(float) * NBmode);
         processinfo_update_output_stream(processinfo, imgout, NULL);
@@ -1443,6 +1476,38 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         int use_pf      = (enablePF == 1) && (compOL == 1);
         int pf_parallel = (PF_mode == 1u);
 
+        // Optional live Fisher-information gate matrix W_k
+        MFILT_FGATE_CFG fg_cfg = {
+            .enable      = (fgate_enable == 1 && testOL == 0 && selfRMenable == 0),
+            .mode        = fgate_mode,
+            .blk_enable  = (fgate_blk_enable == 1),
+            .psol_enable = (fgate_psol == 1),
+            .sig_source  = fgate_sig_source,
+            .gamma       = fgate_gamma,
+            .noise_max   = fgate_noise_max,
+            .leak_blind  = (fgate_leak_blind >= 0.0f && fgate_leak_blind <= 0.5f) ? fgate_leak_blind
+                                                                                  : 0.0f,
+            .ema_alpha   = fgate_ema_alpha,
+            .ref_alpha   = fgate_ref_alpha,
+            .w_min       = fgate_w_min,
+            .min_period  = fgate_min_period,
+        };
+        int use_fgate = 0;
+        if (fg_cfg.enable)
+        {
+            const float *pfs_cur =
+                (state->imgoutPFstat.im != NULL) ? state->imgoutPFstat.im->array.F : NULL;
+            mfilt_fgate_step_update(&state->fgate, &fg_cfg, pfs_cur, use_pf, (compOL == 1),
+                                    state->imgmgainfact.md[0].cnt0, dcimg, dcnimg,
+                                    mfilt_try_attach_shm);
+            use_fgate          = state->fgate.has_valid_w;
+            fgate_out_w_min    = state->fgate.out_w_min;
+            fgate_out_w_lo_med = state->fgate.out_w_lo_med;
+            fgate_out_w_hi_med = state->fgate.out_w_hi_med;
+            fgate_out_dt_us    = state->fgate.out_dt_us;
+            fgate_out_updates  = state->fgate.n_updates;
+        }
+
         // If parallel PF was previously active and PF is now disabled or switched back to
         // convex, bumplessly absorb the previous feedforward offset into the integrator state.
         if (!use_pf || !pf_parallel)
@@ -1469,6 +1534,29 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             }
         }
 
+        if (use_fgate)
+        {
+            for (uint32_t mi = 0; mi < NBmode; mi++)
+            {
+                float e = zpo[mi] - wfs_in[mi];
+                /* Prevent double-shrinkage with faint_noise_max_rad wfsRecGain in absolute mode */
+                if (recg != NULL && integrator_use_recgain == 0)
+                {
+                    float ib = state->fgate.inc_blend[mi];
+                    if (ib < 0.999f)
+                    {
+                        float rg = recg[mi];
+                        if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                        else if (rg > 4.0f) rg = 4.0f;
+                        float rg_eff = 1.0f + (rg - 1.0f) * (1.0f - ib);
+                        e /= rg_eff;
+                    }
+                }
+                state->fgate.e_raw[mi] = e;
+            }
+            mfilt_fgate_apply_ctrl(&state->fgate, &fg_cfg, state->mvalDMc);
+        }
+
         for (uint32_t mi = 0; mi < NBmode; mi++)
         {
             float eff_mg = mg[mi];
@@ -1480,8 +1568,13 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                 eff_mg /= rg;
                 if (eff_mg > 0.95f) eff_mg = 0.95f;
             }
-            float dmval = (zpo[mi] - wfs_in[mi]) * eff_mg;
+            float err_m = use_fgate ? state->fgate.e_gated[mi] : (zpo[mi] - wfs_in[mi]);
+            float dmval = err_m * eff_mg;
             float dmc   = dmval + state->mvalDMc[mi] * mm[mi];
+            if (use_fgate && fg_cfg.leak_blind > 0.0f)
+            {
+                dmc -= fg_cfg.leak_blind * state->fgate.u_blind[mi];
+            }
             float limit = ml[mi];
             if (dmc > limit)
             {
@@ -1515,6 +1608,11 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         // Emit immediately on critical path when PF is disabled
         if (!use_pf)
         {
+            if (fg_cfg.enable && compOL == 0)
+            {
+                mfilt_fgate_update_stats_from_prev(&state->fgate, NULL,
+                                                   use_fgate ? state->fgate.e_raw : NULL, &fg_cfg);
+            }
             memset(state->mvalvelapply, 0, sizeof(float) * NBmode);
             if (PF_mr_enable == 1)
             {
@@ -1697,6 +1795,28 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                         else if (rg > 4.0f) rg = 4.0f;
                     }
                     ol_out[mi] = ((psol_WFSfact * mwfsf[mi]) / rg) * wfs_in[mi] - tmpmDMval;
+                }
+            }
+
+            // Update Fisher-gate variance EMAs from RAW un-gated PSOL/WFS (prevents self-shrinkage)
+            if (fg_cfg.enable)
+            {
+                mfilt_fgate_update_stats_from_prev(&state->fgate, ol_out,
+                                                   use_fgate ? state->fgate.e_raw : NULL, &fg_cfg);
+                if (use_fgate && fg_cfg.psol_enable && use_pf &&
+                    state->imgmvalPF.md[0].cnt0 > 0 && state->imgoutPFstat.im != NULL)
+                {
+                    int pti1 = (int) state->PFcbuff_index - latint;
+                    int pti0 = pti1 - 1;
+                    while (pti1 < 0) pti1 += MFILT_PFCBUFF_SIZE;
+                    while (pti0 < 0) pti0 += MFILT_PFCBUFF_SIZE;
+                    const float *restrict p_b0 =
+                        &state->imgcbuff_mvalPF.im->array.F[(size_t) pti0 * NBmode];
+                    const float *restrict p_b1 =
+                        &state->imgcbuff_mvalPF.im->array.F[(size_t) pti1 * NBmode];
+                    mfilt_fgate_apply_psol(&state->fgate, &fg_cfg, p_b0, p_b1,
+                                           state->imgoutPFstat.im->array.F, latfrac, latint,
+                                           ol_out);
                 }
             }
             processinfo_update_output_stream(processinfo, state->imgOLmval.im, NULL);
@@ -2390,6 +2510,49 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
     X(".comp.integrator_use_recgain", &integrator_use_recgain, FPTYPE_ONOFF, 0,                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
       "also apply 1/wfsRecGain inside leaky integrator (capped at 0.95)")                          \
+    X(".comp.fgate.enable", &fgate_enable, FPTYPE_ONOFF, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "enable live Fisher-information dynamical gate matrix W_k")                                  \
+    X(".comp.fgate.mode", &fgate_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "gate mode: 0=incremental vs F_ref, 1=absolute (F+Lam0)^-1 F, 2=auto handoff")               \
+    X(".comp.fgate.blk_enable", &fgate_blk_enable, FPTYPE_ONOFF, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "use coupled wfsFishBlk matrix (OFF=diagonal-only wfsFishDiag)")                             \
+    X(".comp.fgate.psol", &fgate_psol, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
+      "shield EOF PSOL innovation with W_k using delayed mvalPF predictions")                      \
+    X(".comp.fgate.sig_source", &fgate_sig_source, FPTYPE_UINT32, 0,                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "signal variance source: 0=OL debiased, 1=WFS debiased, 2=fixed noise_max")                  \
+    X(".comp.fgate.gamma", &fgate_gamma, FPTYPE_FLOAT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "prior precision multiplier gamma (>0)")             \
+    X(".comp.fgate.noise_max", &fgate_noise_max, FPTYPE_FLOAT32, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "optional hard noise RMS cap [mode units] (0=off)")  \
+    X(".comp.fgate.leak_blind", &fgate_leak_blind, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "extra anti-windup leak rate on persistently blind subspace [0..0.5]")                       \
+    X(".comp.fgate.ema_alpha", &fgate_ema_alpha, FPTYPE_FLOAT32, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "EMA rate for signal variance and slow W_bar")       \
+    X(".comp.fgate.ref_alpha", &fgate_ref_alpha, FPTYPE_FLOAT32, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "slow EMA rate for F_ref in incremental mode (default 0.0002)")                              \
+    X(".comp.fgate.w_min", &fgate_w_min, FPTYPE_FLOAT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "minimum eigenvalue floor on W_k [0..0.95]")         \
+    X(".comp.fgate.min_period", &fgate_min_period, FPTYPE_UINT32, 0,                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "min frames between full block W_k solves")          \
+    X(".comp.fgate.infishdiag", fgate_infishdiag, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,      \
+      "optional Fisher diagonal stream (empty = auto aolN_wfsFishDiag)")                           \
+    X(".comp.fgate.infishblk", fgate_infishblk, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
+      "optional Fisher block stream (empty = auto aolN_wfsFishBlk)")                               \
+    X(".comp.fgate.w_min_out", &fgate_out_w_min, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
+      "minimum live Fisher gate weight across modes")                                              \
+    X(".comp.fgate.w_lo_med", &fgate_out_w_lo_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "median live Fisher gate weight on low-order block")                                         \
+    X(".comp.fgate.w_hi_med", &fgate_out_w_hi_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "median live Fisher gate weight on high-order modes")                                        \
+    X(".comp.fgate.dt_us", &fgate_out_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,             \
+      "EMA per-frame Fisher gate compute time [us]")                                               \
+    X(".comp.fgate.updates", &fgate_out_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,          \
+      "completed coupled Fisher block matrix solves")                                              \
     X(".comp.latencyhardwfr", &latencyhardwfr, FPTYPE_FLOAT32, 0,                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "hw DM-to-WFS latency [fr]")                         \
     X(".comp.latencysoftwfr", &latencysoftwfr, FPTYPE_FLOAT32, 0,                                  \

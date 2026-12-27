@@ -82,22 +82,31 @@ typedef struct
 {
     int active;
     int mode;       /* 0=static, 1=async live coarse, 2=async live fine */
+    int marginal;   /* 1=Schur-complement marginal Fisher (B_perp + S_cal), 0=conditional m2p */
     int eff_coarse; /* 1 if live block runs on ctx->coarse, 0 if on ctx->fine */
     int n_mode;
     int n_blk;      /* M_lo: coupled Fisher block dimension */
     int n_probe;    /* number of fine-grid radial optical-gain probes for m >= n_blk */
     int n_threads;
     int base_cpu;
-    int has_cal_m;   /* 1 if unit-flux mode_fish_m loaded */
-    int has_cal_blk; /* 1 if unit-flux mode_fish_blk loaded */
+    int has_cal_m;       /* 1 if unit-flux output diagonal cal_fish_m loaded */
+    int has_cal_probe_m; /* 1 if unit-flux conditional m2p diagonal for radial probes loaded */
+    int has_cal_blk;     /* 1 if unit-flux static Fisher block loaded */
+    int has_scal;        /* 1 if lower-triangular marginal congruence S_cal is active */
     int cal_blk_dim;
 
     const pywfs_fft_ctx_t *ctx;
     IMAGE                 *img_blk; /* optional async target SHM for aolN_wfsFishBlk */
 
     /* Static unit-flux flat-WF calibration tables (output DM modal basis) */
-    float *cal_fish_m;   /* [n_mode] */
-    float *cal_fish_blk; /* [n_blk * n_blk] */
+    float *cal_fish_m;       /* [n_mode] output-basis diag (marginal 1/nvar if marginal=1) */
+    float *cal_fish_probe_m; /* [n_mode] conditional m2p diag for normalizing radial OG probes */
+    float *cal_fish_blk;     /* [n_blk * n_blk] */
+    float *S_cal;            /* [n_blk * n_blk] lower-tri congruence L_marg L_flat^-1 */
+    float *F_tmp;            /* [n_blk * n_blk] scratch for S_cal @ F_blk @ S_cal^T */
+    double *work_d1;         /* [n_blk * n_blk] FP64 scratch for marginal diag 1/(F_blk^-1)_mm */
+    double *work_d2;         /* [n_blk * n_blk] */
+    double *work_d3;         /* [n_blk * n_blk] */
     float  n_det_lit;
 
     /* Modal synthesis rows for live JVP */
@@ -886,6 +895,125 @@ static int pywfs_fish_cmp_f32(const void *a, const void *b)
     return (fa > fb) - (fa < fb);
 }
 
+/* Self-contained double-precision Cholesky helpers (nb <= 256, zero external LAPACK dep) */
+static int pywfs_fish_chol_f64(const double *A, double *L, int n)
+{
+    memset(L, 0, (size_t) n * (size_t) n * sizeof(double));
+    for (int i = 0; i < n; i++)
+    {
+        for (int j = 0; j <= i; j++)
+        {
+            double s = A[(size_t) i * (size_t) n + (size_t) j];
+            for (int k = 0; k < j; k++)
+            {
+                s -= L[(size_t) i * (size_t) n + (size_t) k] *
+                     L[(size_t) j * (size_t) n + (size_t) k];
+            }
+            if (i == j)
+            {
+                if (!(s > 0.0) || !isfinite(s)) return -1;
+                L[(size_t) i * (size_t) n + (size_t) i] = sqrt(s);
+            }
+            else
+            {
+                L[(size_t) i * (size_t) n + (size_t) j] =
+                    s / L[(size_t) j * (size_t) n + (size_t) j];
+            }
+        }
+    }
+    return 0;
+}
+
+static void pywfs_fish_tril_inv_f64(const double *L, double *Linv, int n)
+{
+    memset(Linv, 0, (size_t) n * (size_t) n * sizeof(double));
+    for (int j = 0; j < n; j++)
+    {
+        double d = L[(size_t) j * (size_t) n + (size_t) j];
+        Linv[(size_t) j * (size_t) n + (size_t) j] = (d > 1e-30) ? (1.0 / d) : 0.0;
+        for (int i = j + 1; i < n; i++)
+        {
+            double s = 0.0;
+            for (int k = j; k < i; k++)
+            {
+                s += L[(size_t) i * (size_t) n + (size_t) k] *
+                     Linv[(size_t) k * (size_t) n + (size_t) j];
+            }
+            double di = L[(size_t) i * (size_t) n + (size_t) i];
+            Linv[(size_t) i * (size_t) n + (size_t) j] = (di > 1e-30) ? (-s / di) : 0.0;
+        }
+    }
+}
+
+static int pywfs_fish_spd_inv_f64(const double *A, double *Ainv, int n)
+{
+    double *L    = (double *) calloc((size_t) n * (size_t) n, sizeof(double));
+    double *Linv = (double *) calloc((size_t) n * (size_t) n, sizeof(double));
+    if (!L || !Linv)
+    {
+        free(L);
+        free(Linv);
+        return -1;
+    }
+    int rc = pywfs_fish_chol_f64(A, L, n);
+    if (rc == 0)
+    {
+        pywfs_fish_tril_inv_f64(L, Linv, n);
+        /* A^-1 = Linv^T @ Linv */
+        for (int i = 0; i < n; i++)
+        {
+            for (int j = i; j < n; j++)
+            {
+                double s = 0.0;
+                for (int k = j; k < n; k++)
+                {
+                    s += Linv[(size_t) k * (size_t) n + (size_t) i] *
+                         Linv[(size_t) k * (size_t) n + (size_t) j];
+                }
+                Ainv[(size_t) i * (size_t) n + (size_t) j] = s;
+                Ainv[(size_t) j * (size_t) n + (size_t) i] = s;
+            }
+        }
+    }
+    free(L);
+    free(Linv);
+    return rc;
+}
+
+/* Apply lower-triangular congruence F <- S @ F @ S^T in-place using scratch T [n x n] */
+static void pywfs_fish_apply_congruence(const float *S, float *F, float *T, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        const float *sr = S + (size_t) i * (size_t) n;
+        float       *tr = T + (size_t) i * (size_t) n;
+        for (int j = 0; j < n; j++)
+        {
+            float acc = 0.0f;
+            for (int k = 0; k <= i; k++)
+            {
+                acc += sr[k] * F[(size_t) k * (size_t) n + (size_t) j];
+            }
+            tr[j] = acc;
+        }
+    }
+    for (int i = 0; i < n; i++)
+    {
+        const float *ti = T + (size_t) i * (size_t) n;
+        for (int j = i; j < n; j++)
+        {
+            const float *sj  = S + (size_t) j * (size_t) n;
+            float        acc = 0.0f;
+            for (int k = 0; k <= j; k++)
+            {
+                acc += ti[k] * sj[k];
+            }
+            F[(size_t) i * (size_t) n + (size_t) j] = acc;
+            F[(size_t) j * (size_t) n + (size_t) i] = acc;
+        }
+    }
+}
+
 static void pywfs_fish_run_snapshot(pywfs_fisher_t *f)
 {
     struct timespec ts0, ts1;
@@ -923,6 +1051,10 @@ static void pywfs_fish_run_snapshot(pywfs_fisher_t *f)
                 f->F_blk[(size_t) r * (size_t) nb + (size_t) c];
         }
     }
+    if (f->has_scal && f->S_cal != NULL && f->F_tmp != NULL)
+    {
+        pywfs_fish_apply_congruence(f->S_cal, f->F_blk, f->F_tmp, nb);
+    }
 
     /* 3. Optional fine-grid radial optical-gain probes for m >= n_blk */
     if (f->n_probe > 0)
@@ -955,15 +1087,54 @@ static void pywfs_fish_run_snapshot(pywfs_fisher_t *f)
     int next_slot = (cur_slot == 0) ? 1 : 0;
 
     float *dst_bd = f->live_blk_diag[next_slot];
-    for (int m = 0; m < nb; m++)
+    int    marg_diag_ok = 0;
+    if (f->marginal && f->work_d1 != NULL && f->work_d2 != NULL && f->work_d3 != NULL)
     {
-        float d   = f->F_blk[(size_t) m * (size_t) nb + (size_t) m];
-        dst_bd[m] = (isfinite(d) && d > 0.0f) ? d : 0.0f;
+        double tr = 0.0;
+        for (int r = 0; r < nb; r++)
+        {
+            for (int c = 0; c < nb; c++)
+            {
+                f->work_d1[(size_t) r * (size_t) nb + (size_t) c] =
+                    (double) f->F_blk[(size_t) r * (size_t) nb + (size_t) c];
+            }
+            tr += f->work_d1[(size_t) r * (size_t) nb + (size_t) r];
+        }
+        if (tr > 0.0)
+        {
+            double jit = 1e-10 * (tr / (double) nb);
+            if (jit < 1e-18) jit = 1e-18;
+            for (int r = 0; r < nb; r++) f->work_d1[(size_t) r * (size_t) nb + (size_t) r] += jit;
+            if (pywfs_fish_chol_f64(f->work_d1, f->work_d2, nb) == 0)
+            {
+                pywfs_fish_tril_inv_f64(f->work_d2, f->work_d3, nb);
+                /* (F_blk^-1)_mm = sum_{k=m}^{nb-1} (L^-1)_{k,m}^2 -> marginal precision 1/C_mm */
+                for (int m = 0; m < nb; m++)
+                {
+                    double v = 0.0;
+                    for (int k = m; k < nb; k++)
+                    {
+                        double e = f->work_d3[(size_t) k * (size_t) nb + (size_t) m];
+                        v += e * e;
+                    }
+                    dst_bd[m] = (isfinite(v) && v > 1e-18) ? (float) (1.0 / v) : 0.0f;
+                }
+                marg_diag_ok = 1;
+            }
+        }
+    }
+    if (!marg_diag_ok)
+    {
+        for (int m = 0; m < nb; m++)
+        {
+            float d   = f->F_blk[(size_t) m * (size_t) nb + (size_t) m];
+            dst_bd[m] = (isfinite(d) && d > 0.0f) ? d : 0.0f;
+        }
     }
 
     float *dst_og2 = f->live_og2[next_slot];
     float  og_med  = coh_s;
-    if (f->n_probe > 0 && f->has_cal_m)
+    if (f->n_probe > 0 && f->has_cal_probe_m)
     {
         float raw[PYWFS_FISH_MAX_PROBES];
         float srt[PYWFS_FISH_MAX_PROBES];
@@ -971,7 +1142,7 @@ static void pywfs_fish_run_snapshot(pywfs_fisher_t *f)
         for (int k = 0; k < f->n_probe; k++)
         {
             int   m   = f->probe_idx[k];
-            float f0  = f->cal_fish_m[m] * fscale;
+            float f0  = f->cal_fish_probe_m[m] * fscale;
             float rho = (f0 > 1e-18f && isfinite(f->pr_val[k])) ? (f->pr_val[k] / f0) : def_og2;
             if (rho < 0.01f) rho = 0.01f;
             if (rho > 4.0f) rho = 4.0f;
@@ -995,7 +1166,10 @@ static void pywfs_fish_run_snapshot(pywfs_fisher_t *f)
         {
             if (m < nb)
             {
-                float f0  = f->cal_fish_m[m] * fscale;
+                float f0_base = f->marginal
+                                    ? f->cal_fish_m[m]
+                                    : f->cal_fish_blk[(size_t) m * (size_t) nb + (size_t) m];
+                float f0  = f0_base * fscale;
                 float rho = (f0 > 1e-18f) ? (dst_bd[m] / f0) : def_og2;
                 if (rho < 0.01f) rho = 0.01f;
                 if (rho > 4.0f) rho = 4.0f;
@@ -1137,7 +1311,13 @@ static void pywfs_fisher_free(pywfs_fisher_t *f)
         free(f->restr.w);
     }
     free(f->cal_fish_m);
+    free(f->cal_fish_probe_m);
     free(f->cal_fish_blk);
+    free(f->S_cal);
+    free(f->F_tmp);
+    free(f->work_d1);
+    free(f->work_d2);
+    free(f->work_d3);
     free(f->m2p_blk);
     free(f->probe_idx);
     free(f->probe_r);
@@ -1158,9 +1338,10 @@ static void pywfs_fisher_free(pywfs_fisher_t *f)
 }
 
 static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int mode,
-                             int n_blk_req, int n_probe_req, int n_threads_req, int base_cpu,
-                             const float *cal_fish_m_raw, int has_cal_m,
+                             int marginal, int n_blk_req, int n_probe_req, int n_threads_req,
+                             int base_cpu, const float *cal_fish_m_raw, int has_cal_m,
                              const float *cal_fish_blk_raw, int cal_blk_dim,
+                             const float *cal_cov_marg_raw, int cal_cov_dim,
                              const float *m2p_all_raw, IMAGE *img_blk)
 {
     memset(f, 0, sizeof(*f));
@@ -1173,6 +1354,7 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
 
     f->ctx        = ctx;
     f->mode       = (mode >= 0 && mode <= 2) ? mode : 0;
+    f->marginal   = (marginal != 0) ? 1 : 0;
     f->n_mode     = nm;
     f->n_blk      = nb;
     f->img_blk    = img_blk;
@@ -1185,10 +1367,37 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
                        ? ctx->rnull.n_det_lit
                        : (4.0f * (float) ctx->fine.n_pup);
 
-    /* Load/fallback unit-flux output-DM Fisher diagonal */
-    f->cal_fish_m = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
-    if (f->cal_fish_m == NULL) return -1;
+    /* Load/fallback unit-flux conditional m2p diagonal (exact denominator for radial OG probes)
+     * and output diagonal (exact marginal 1/mode_nvar_m when marginal=1, else mode_fish_m). */
+    f->cal_fish_m       = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    f->cal_fish_probe_m = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    if (!f->cal_fish_m || !f->cal_fish_probe_m)
+    {
+        f->active = 1;
+        pywfs_fisher_free(f);
+        return -1;
+    }
     if (has_cal_m && cal_fish_m_raw != NULL)
+    {
+        memcpy(f->cal_fish_probe_m, cal_fish_m_raw, (size_t) nm * sizeof(float));
+        f->has_cal_probe_m = 1;
+    }
+    else
+    {
+        for (int m = 0; m < nm; m++) f->cal_fish_probe_m[m] = 1.0f;
+        f->has_cal_probe_m = 0;
+    }
+
+    if (f->marginal && ctx->rnull.active && ctx->rnull.mode_nvar_m != NULL)
+    {
+        for (int m = 0; m < nm; m++)
+        {
+            float v          = ctx->rnull.mode_nvar_m[m];
+            f->cal_fish_m[m] = (v > 1e-18f) ? (1.0f / v) : 0.0f;
+        }
+        f->has_cal_m = 1;
+    }
+    else if (has_cal_m && cal_fish_m_raw != NULL)
     {
         memcpy(f->cal_fish_m, cal_fish_m_raw, (size_t) nm * sizeof(float));
         f->has_cal_m = 1;
@@ -1208,51 +1417,167 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
         f->has_cal_m = 0;
     }
 
-    /* Load/fallback static Fisher block (mode=0 & warmup before first live solve) */
+    /* Load/compute static unit-flux Fisher block (exact Schur marginal if marginal=1 & cal_cov_marg) */
     f->cal_fish_blk = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) nb, sizeof(float));
     if (f->cal_fish_blk == NULL)
     {
+        f->active = 1;
         pywfs_fisher_free(f);
         return -1;
     }
-    if (cal_fish_blk_raw != NULL && cal_blk_dim > 0)
+    int have_exact_marg_blk = 0;
+    double *L_marg_f64      = NULL;
+    if (f->marginal && cal_cov_marg_raw != NULL && cal_cov_dim >= nb)
     {
-        int copy_d = (cal_blk_dim < nb) ? cal_blk_dim : nb;
-        for (int r = 0; r < copy_d; r++)
+        double *C_m = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        double *F_m = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        L_marg_f64  = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        if (C_m && F_m && L_marg_f64)
         {
-            memcpy(f->cal_fish_blk + (size_t) r * (size_t) nb,
-                   cal_fish_blk_raw + (size_t) r * (size_t) cal_blk_dim,
-                   (size_t) copy_d * sizeof(float));
+            double tr = 0.0;
+            for (int r = 0; r < nb; r++)
+            {
+                for (int c = 0; c < nb; c++)
+                {
+                    double v = 0.5 * ((double) cal_cov_marg_raw[(size_t) r * (size_t) cal_cov_dim +
+                                                                (size_t) c] +
+                                      (double) cal_cov_marg_raw[(size_t) c * (size_t) cal_cov_dim +
+                                                                (size_t) r]);
+                    C_m[(size_t) r * (size_t) nb + (size_t) c] = v;
+                }
+                tr += C_m[(size_t) r * (size_t) nb + (size_t) r];
+            }
+            double jit = 1e-10 * (tr / (double) nb);
+            if (jit < 1e-18) jit = 1e-18;
+            for (int r = 0; r < nb; r++) C_m[(size_t) r * (size_t) nb + (size_t) r] += jit;
+
+            if (pywfs_fish_spd_inv_f64(C_m, F_m, nb) == 0 &&
+                pywfs_fish_chol_f64(F_m, L_marg_f64, nb) == 0)
+            {
+                for (int i = 0; i < nb * nb; i++) f->cal_fish_blk[i] = (float) F_m[i];
+                f->has_cal_blk      = 1;
+                f->cal_blk_dim      = nb;
+                have_exact_marg_blk = 1;
+            }
         }
-        for (int m = copy_d; m < nb; m++)
+        free(C_m);
+        free(F_m);
+        if (!have_exact_marg_blk)
         {
-            f->cal_fish_blk[(size_t) m * (size_t) nb + (size_t) m] = f->cal_fish_m[m];
+            free(L_marg_f64);
+            L_marg_f64 = NULL;
         }
-        f->has_cal_blk = 1;
-        f->cal_blk_dim = copy_d;
     }
-    else
+    if (!have_exact_marg_blk)
     {
-        for (int m = 0; m < nb; m++)
+        if (cal_fish_blk_raw != NULL && cal_blk_dim > 0)
         {
-            f->cal_fish_blk[(size_t) m * (size_t) nb + (size_t) m] = f->cal_fish_m[m];
+            int copy_d = (cal_blk_dim < nb) ? cal_blk_dim : nb;
+            for (int r = 0; r < copy_d; r++)
+            {
+                memcpy(f->cal_fish_blk + (size_t) r * (size_t) nb,
+                       cal_fish_blk_raw + (size_t) r * (size_t) cal_blk_dim,
+                       (size_t) copy_d * sizeof(float));
+            }
+            for (int m = copy_d; m < nb; m++)
+            {
+                f->cal_fish_blk[(size_t) m * (size_t) nb + (size_t) m] = f->cal_fish_m[m];
+            }
+            f->has_cal_blk = 1;
+            f->cal_blk_dim = copy_d;
         }
-        f->has_cal_blk = 0;
-        f->cal_blk_dim = 0;
+        else
+        {
+            for (int m = 0; m < nb; m++)
+            {
+                f->cal_fish_blk[(size_t) m * (size_t) nb + (size_t) m] = f->cal_fish_m[m];
+            }
+            f->has_cal_blk = 0;
+            f->cal_blk_dim = 0;
+        }
     }
 
     /* Mode 0 (static flat-WF scaled): done, zero background threads */
     if (f->mode == 0)
     {
+        free(L_marg_f64);
         f->active = 1;
         return 0;
     }
 
-    /* Live modes (1=coarse, 2=fine): require m2p basis rows */
-    if (m2p_all_raw == NULL)
+    /* Live modes (1=coarse, 2=fine): build biorthogonal B_perp = (P_lo P_lo^T)^-1 P_lo if
+     * marginal=1 (orthogonal to all m >= nb), else use raw m2p[0..nb-1]. */
+    const pywfs_fft_level_t *blk_lv = f->eff_coarse ? &ctx->coarse : &ctx->fine;
+    const pywfs_fft_level_t *fin_lv = &ctx->fine;
+
+    float *blk_src_f = NULL;
+    int    own_src_f = 0;
+    if (f->marginal && ctx->p2m != NULL)
+    {
+        const int npf  = fin_lv->n_pup;
+        const int nppf = fin_lv->n_pup_pad;
+        double   *Gpp  = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        double   *Ginv = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        blk_src_f      = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) npf, sizeof(float));
+        if (Gpp && Ginv && blk_src_f)
+        {
+            double tr = 0.0;
+            for (int i = 0; i < nb; i++)
+            {
+                const float *pi = ctx->p2m + (size_t) i * (size_t) nppf;
+                for (int j = i; j < nb; j++)
+                {
+                    const float *pj = ctx->p2m + (size_t) j * (size_t) nppf;
+                    double       s  = 0.0;
+                    for (int p = 0; p < npf; p++) s += (double) pi[p] * (double) pj[p];
+                    Gpp[(size_t) i * (size_t) nb + (size_t) j] = s;
+                    Gpp[(size_t) j * (size_t) nb + (size_t) i] = s;
+                }
+                tr += Gpp[(size_t) i * (size_t) nb + (size_t) i];
+            }
+            double jit = 1e-10 * (tr / (double) nb);
+            if (jit < 1e-18) jit = 1e-18;
+            for (int i = 0; i < nb; i++) Gpp[(size_t) i * (size_t) nb + (size_t) i] += jit;
+
+            if (pywfs_fish_spd_inv_f64(Gpp, Ginv, nb) == 0)
+            {
+                for (int i = 0; i < nb; i++)
+                {
+                    float *dst = blk_src_f + (size_t) i * (size_t) npf;
+                    for (int p = 0; p < npf; p++)
+                    {
+                        double acc = 0.0;
+                        for (int j = 0; j < nb; j++)
+                        {
+                            acc += Ginv[(size_t) i * (size_t) nb + (size_t) j] *
+                                   (double) ctx->p2m[(size_t) j * (size_t) nppf + (size_t) p];
+                        }
+                        dst[p] = (float) acc;
+                    }
+                }
+                own_src_f = 1;
+            }
+            else
+            {
+                free(blk_src_f);
+                blk_src_f = NULL;
+            }
+        }
+        else
+        {
+            free(blk_src_f);
+            blk_src_f = NULL;
+        }
+        free(Gpp);
+        free(Ginv);
+    }
+
+    const float *blk_rows_f = own_src_f ? blk_src_f : m2p_all_raw;
+    if (blk_rows_f == NULL)
     {
         fprintf(stderr,
-                "[pyWFSfft] WARNING: m2p unavailable for live Fisher; falling back to mode=0\n");
+                "[pyWFSfft] WARNING: basis unavailable for live Fisher; falling back to mode=0\n");
+        free(L_marg_f64);
         f->mode   = 0;
         f->active = 1;
         return 0;
@@ -1263,21 +1588,22 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
     f->n_threads = nth;
     f->base_cpu  = base_cpu;
 
-    const pywfs_fft_level_t *blk_lv = f->eff_coarse ? &ctx->coarse : &ctx->fine;
-    const pywfs_fft_level_t *fin_lv = &ctx->fine;
-
     if (pywfs_fish_lvlstate_init(&f->st_blk, blk_lv, f->eff_coarse ? 4.0f : 1.0f) != 0)
     {
+        if (own_src_f) free(blk_src_f);
+        free(L_marg_f64);
         f->active = 1;
         pywfs_fisher_free(f);
         return -1;
     }
 
-    /* Prepare m2p rows on blk_lv */
+    /* Prepare probe basis rows on blk_lv */
     f->m2p_blk =
         (float *) pywfs_aligned_calloc((size_t) nb * (size_t) blk_lv->n_pup_pad, sizeof(float));
     if (f->m2p_blk == NULL)
     {
+        if (own_src_f) free(blk_src_f);
+        free(L_marg_f64);
         f->active = 1;
         pywfs_fisher_free(f);
         return -1;
@@ -1286,6 +1612,8 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
     {
         if (pywfs_fish_build_restrict(&f->restr, fin_lv, blk_lv) != 0)
         {
+            if (own_src_f) free(blk_src_f);
+            free(L_marg_f64);
             f->active = 1;
             pywfs_fisher_free(f);
             return -1;
@@ -1294,6 +1622,8 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
         f->work_chi_c = (float *) pywfs_aligned_calloc((size_t) blk_lv->n_pup_pad, sizeof(float));
         if (!f->work_phi_c || !f->work_chi_c)
         {
+            if (own_src_f) free(blk_src_f);
+            free(L_marg_f64);
             f->active = 1;
             pywfs_fisher_free(f);
             return -1;
@@ -1301,7 +1631,7 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
         for (int m = 0; m < nb; m++)
         {
             pywfs_fish_apply_restrict(&f->restr,
-                                      m2p_all_raw + (size_t) m * (size_t) fin_lv->n_pup,
+                                      blk_rows_f + (size_t) m * (size_t) fin_lv->n_pup,
                                       f->m2p_blk + (size_t) m * (size_t) blk_lv->n_pup_pad);
         }
     }
@@ -1310,13 +1640,14 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
         for (int m = 0; m < nb; m++)
         {
             memcpy(f->m2p_blk + (size_t) m * (size_t) fin_lv->n_pup_pad,
-                   m2p_all_raw + (size_t) m * (size_t) fin_lv->n_pup,
+                   blk_rows_f + (size_t) m * (size_t) fin_lv->n_pup,
                    (size_t) fin_lv->n_pup * sizeof(float));
         }
     }
+    if (own_src_f) free(blk_src_f);
 
-    /* Optional fine-grid radial optical-gain probes spanning [n_blk .. n_mode-1] */
-    int rem_m = nm - nb;
+    /* Optional fine-grid radial optical-gain probes spanning [n_blk .. n_mode-1] (need m2p_all_raw) */
+    int rem_m = (m2p_all_raw != NULL) ? (nm - nb) : 0;
     int np    = (n_probe_req > 0 && rem_m > 0) ? n_probe_req : 0;
     if (np > rem_m) np = rem_m;
     if (np > PYWFS_FISH_MAX_PROBES) np = PYWFS_FISH_MAX_PROBES;
@@ -1327,6 +1658,7 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
         {
             if (pywfs_fish_lvlstate_init(&f->st_fine, fin_lv, 1.0f) != 0)
             {
+                free(L_marg_f64);
                 f->active = 1;
                 pywfs_fisher_free(f);
                 return -1;
@@ -1340,6 +1672,7 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
             (float *) pywfs_aligned_calloc((size_t) np * (size_t) fin_lv->n_pup_pad, sizeof(float));
         if (!f->probe_idx || !f->probe_r || !f->pr_val || !f->pr_rho || !f->m2p_probe)
         {
+            free(L_marg_f64);
             f->active = 1;
             pywfs_fisher_free(f);
             return -1;
@@ -1383,6 +1716,12 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
     f->J_blk = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) f->st_blk.det_stride,
                                               sizeof(float));
     f->F_blk = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) nb, sizeof(float));
+    if (f->marginal)
+    {
+        f->work_d1 = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        f->work_d2 = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+        f->work_d3 = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+    }
     f->live_blk_diag[0] = (float *) pywfs_aligned_calloc((size_t) nb, sizeof(float));
     f->live_blk_diag[1] = (float *) pywfs_aligned_calloc((size_t) nb, sizeof(float));
     f->live_og2[0]      = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
@@ -1399,6 +1738,7 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
     if (!f->J_blk || !f->F_blk || !f->live_blk_diag[0] || !f->live_blk_diag[1] ||
         !f->live_og2[0] || !f->live_og2[1] || !f->snap_phi || !f->snap_chi || !f->ws)
     {
+        free(L_marg_f64);
         f->active = 1;
         pywfs_fisher_free(f);
         return -1;
@@ -1407,11 +1747,85 @@ static int pywfs_fisher_init(pywfs_fisher_t *f, const pywfs_fft_ctx_t *ctx, int 
     {
         if (pywfs_fish_ws_init(&f->ws[t], max_n, max_s, max_wf_size, need_fftw) != 0)
         {
+            free(L_marg_f64);
             f->active = 1;
             pywfs_fisher_free(f);
             return -1;
         }
     }
+
+    /* One-time flat-WF calibration congruence S_cal = L_marg @ L_flat^-1 (exact flat-WF
+     * Schur marginalization on both fine and coarse grids while preserving live nonlinearity) */
+    if (have_exact_marg_blk && L_marg_f64 != NULL)
+    {
+        float *zphi = (float *) calloc((size_t) blk_lv->n_pup_pad, sizeof(float));
+        if (zphi != NULL)
+        {
+            const float f_ref = 1.0e8f;
+            pywfs_fish_build_ep(&f->st_blk, zphi, NULL);
+            pywfs_fish_prop_1t(&f->st_blk, &f->ws[0], 0, f_ref, 0.0f, 0.0f, NULL, NULL, NULL);
+            const int    npp = blk_lv->n_pup_pad;
+            const size_t ds  = (size_t) f->st_blk.det_stride;
+            for (int m = 0; m < nb; m++)
+            {
+                pywfs_fish_prop_1t(&f->st_blk, &f->ws[0], 1, 0.0f, 0.0f, 0.0f,
+                                   f->m2p_blk + (size_t) m * (size_t) npp,
+                                   f->J_blk + (size_t) m * ds, NULL);
+            }
+            double *F0_flat = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+            double *L_flat  = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+            double *Lf_inv  = (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+            f->S_cal        = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) nb, sizeof(float));
+            f->F_tmp        = (float *) pywfs_aligned_calloc((size_t) nb * (size_t) nb, sizeof(float));
+            if (F0_flat && L_flat && Lf_inv && f->S_cal && f->F_tmp)
+            {
+                double inv_f = 1.0 / (double) f_ref;
+                double tr    = 0.0;
+                for (int i = 0; i < nb; i++)
+                {
+                    const float *ri = f->J_blk + (size_t) i * ds;
+                    for (int j = i; j < nb; j++)
+                    {
+                        const float *rj = f->J_blk + (size_t) j * ds;
+                        double       s  = 0.0;
+                        for (size_t k = 0; k < ds; k++) s += (double) ri[k] * (double) rj[k];
+                        s *= inv_f;
+                        F0_flat[(size_t) i * (size_t) nb + (size_t) j] = s;
+                        F0_flat[(size_t) j * (size_t) nb + (size_t) i] = s;
+                    }
+                    tr += F0_flat[(size_t) i * (size_t) nb + (size_t) i];
+                }
+                double jit = 1e-8 * (tr / (double) nb);
+                if (jit < 1e-18) jit = 1e-18;
+                for (int i = 0; i < nb; i++) F0_flat[(size_t) i * (size_t) nb + (size_t) i] += jit;
+
+                if (pywfs_fish_chol_f64(F0_flat, L_flat, nb) == 0)
+                {
+                    pywfs_fish_tril_inv_f64(L_flat, Lf_inv, nb);
+                    /* S_cal = L_marg @ L_flat^-1 (both lower triangular) */
+                    for (int i = 0; i < nb; i++)
+                    {
+                        for (int j = 0; j <= i; j++)
+                        {
+                            double acc = 0.0;
+                            for (int k = j; k <= i; k++)
+                            {
+                                acc += L_marg_f64[(size_t) i * (size_t) nb + (size_t) k] *
+                                       Lf_inv[(size_t) k * (size_t) nb + (size_t) j];
+                            }
+                            f->S_cal[(size_t) i * (size_t) nb + (size_t) j] = (float) acc;
+                        }
+                    }
+                    f->has_scal = 1;
+                }
+            }
+            free(F0_flat);
+            free(L_flat);
+            free(Lf_inv);
+            free(zphi);
+        }
+    }
+    free(L_marg_f64);
 
     pthread_mutex_init(&f->snap_mu, NULL);
     pthread_cond_init(&f->snap_cv, NULL);
@@ -1466,7 +1880,15 @@ static inline void pywfs_fisher_eval_rt(const pywfs_fisher_t *f, float flux, flo
         {
             for (int m = 0; m < f->n_mode; m++)
             {
-                out_diag[m] = f->cal_fish_m[m] * fc2;
+                if (!f->marginal && m < f->n_blk && f->has_cal_blk)
+                {
+                    out_diag[m] =
+                        f->cal_fish_blk[(size_t) m * (size_t) f->n_blk + (size_t) m] * fc2;
+                }
+                else
+                {
+                    out_diag[m] = f->cal_fish_m[m] * fc2;
+                }
             }
         }
     }

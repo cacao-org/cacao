@@ -89,6 +89,7 @@ static float    p_alpha_ema         = 0.04f;
 static uint32_t p_gemv_prec         = 1;
 static uint32_t p_spin_us           = 2000;
 static int32_t  p_fish_mode         = 0; /* 0=static, 1=async live coarse, 2=async live fine */
+static int64_t  p_fish_marginal     = 1; /* 1=Schur marginal (B_perp + S_cal), 0=conditional m2p */
 static uint32_t p_fish_nmode        = 64;
 static uint32_t p_fish_nthreads     = 4;
 static int32_t  p_fish_base_cpu     = -1;
@@ -230,6 +231,9 @@ static float    o_fish_og_med  = 1.0f;
       "worker pool inter-frame spin window [us] before sleep (0=immediate sleep)")               \
     X(".fish_mode", &p_fish_mode, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "Fisher matrix mode: 0=static flat-WF scaled, 1=async live coarse, 2=async live fine")     \
+    X(".fish_marginal", &p_fish_marginal, FPTYPE_ONOFF, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "Schur-complement marginal Fisher (ON=exact marginal via B_perp+S_cal, OFF=conditional)")  \
     X(".fish_nmode", &p_fish_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
       "coupled leading modes M_lo for Fisher block stream (default 64, max 256)")                \
     X(".fish_nthreads", &p_fish_nthreads, FPTYPE_UINT32, 0,                                      \
@@ -675,9 +679,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         char   fpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
         float *cal_fm  = NULL;
         float *cal_fb  = NULL;
+        float *cal_cm  = NULL;
         float *m2p_all = NULL;
-        long   fmx = 0, fmy = 0, fbx = 0, fby = 0, m2x = 0, m2y = 0;
-        int    has_fm = 0, fb_dim = 0;
+        long   fmx = 0, fmy = 0, fbx = 0, fby = 0, cmx = 0, cmy = 0, m2x = 0, m2y = 0;
+        int    has_fm = 0, fb_dim = 0, cm_dim = 0;
 
         snprintf(fpath, sizeof(fpath), "%s/mode_fish_m.fits", p_caldir);
         if (access(fpath, R_OK) == 0)
@@ -692,6 +697,16 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             cal_fb = pywfs_load_fits_f32(fpath, &fbx, &fby);
             if (cal_fb != NULL && fbx == fby && fbx > 0) fb_dim = (int) fbx;
             else { free(cal_fb); cal_fb = NULL; }
+        }
+        if (p_fish_marginal)
+        {
+            snprintf(fpath, sizeof(fpath), "%s/mode_cov_marg_blk.fits", p_caldir);
+            if (access(fpath, R_OK) == 0)
+            {
+                cal_cm = pywfs_load_fits_f32(fpath, &cmx, &cmy);
+                if (cal_cm != NULL && cmx == cmy && cmx > 0) cm_dim = (int) cmx;
+                else { free(cal_cm); cal_cm = NULL; }
+            }
         }
         if (p_fish_mode >= 1)
         {
@@ -721,14 +736,16 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                 eff_fish_cpu = -2;
             }
         }
-        if (pywfs_fisher_init(&fisher, &ctx, p_fish_mode, fish_blk_dim, (int) p_fish_nprobe,
-                              (int) p_fish_nthreads, eff_fish_cpu, cal_fm, has_fm, cal_fb, fb_dim,
-                              m2p_all, (img_fishblk.ID != -1) ? img_fishblk.im : NULL) != 0)
+        if (pywfs_fisher_init(&fisher, &ctx, p_fish_mode, (int) p_fish_marginal, fish_blk_dim,
+                              (int) p_fish_nprobe, (int) p_fish_nthreads, eff_fish_cpu, cal_fm,
+                              has_fm, cal_fb, fb_dim, cal_cm, cm_dim, m2p_all,
+                              (img_fishblk.ID != -1) ? img_fishblk.im : NULL) != 0)
         {
             fprintf(stderr, "[pyWFSfft] WARNING: Fisher engine init failed; disabling Fisher\n");
         }
         free(cal_fm);
         free(cal_fb);
+        free(cal_cm);
         free(m2p_all);
     }
 
