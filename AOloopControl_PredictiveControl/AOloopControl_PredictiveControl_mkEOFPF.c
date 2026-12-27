@@ -80,6 +80,7 @@ static float    p_diff_reg                                 = 0.05f;
 static float    p_diff_maxnorm2                            = 4.0f;
 static float    p_diff_maxdcgain                           = 0.9995f;
 static int64_t  p_oos_guard                                = 1;
+static int64_t  p_diff_basis                               = 0;
 
 static uint64_t o_n_updates     = 0;
 static uint64_t o_n_eof_updates = 0;
@@ -213,6 +214,8 @@ static uint32_t o_reghist_rows  = 0;
     X(".oos_guard", &p_oos_guard, FPTYPE_ONOFF, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "guard imgoutPF publish against NaN/degraded OOS fits & false switches")                    \
+    X(".diff_basis", &p_diff_basis, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "unified difference-basis block-EOF for all modes (replaces diff_nmode split)")             \
     X(".out.n_updates", &o_n_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
       "total published filter updates")                                                           \
     X(".out.n_eof_updates", &o_n_eof_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,            \
@@ -369,6 +372,31 @@ static inline double eval_cr_vel_target(const float *hist_fm,
            eval_cr_sample(hist_fm, n_valid, NBmode, m, t_center - 0.5);
 }
 
+static int solve_unified_diff_block(const double *G_blk,
+                                    const double *R_blk,
+                                    uint32_t      P,
+                                    uint32_t      b,
+                                    uint32_t      diag_tail,
+                                    const float  *hist_x,
+                                    const float  *hist_fm,
+                                    int           use_fx,
+                                    uint32_t      fx_t0,
+                                    uint32_t      NBmode,
+                                    uint32_t      s0,
+                                    uint32_t      n_valid,
+                                    uint32_t      max_tail_rows,
+                                    uint32_t      lat_i,
+                                    double        lat_a,
+                                    double        w_emp,
+                                    double        w_tot,
+                                    double        reg_init,
+                                    double        max_norm2,
+                                    double        max_dc,
+                                    double       *W_pos_out,
+                                    double       *W_tail_out,
+                                    double       *lam_used_out,
+                                    double       *blk_mse_out);
+
 /**
  * @brief Progressive cold-start bootstrap: fit per-mode diagonal AR(P_diag) into block-EOF layout.
  *        Taps 0..P_eof-1 are placed on the block diagonal (k*B + local_m); extra taps
@@ -389,6 +417,7 @@ static void solve_diag_bootstrap(const float *hist_x,
                                  uint32_t     stride,
                                  uint32_t     lat_i,
                                  double       lat_a,
+                                 int          use_diff_basis,
                                  float       *w_stage,
                                  float       *w_vel_stage,
                                  double      *out_var_ol,
@@ -495,62 +524,74 @@ static void solve_diag_bootstrap(const float *hist_x,
         memset(w_vel, 0, sizeof(double) * P);
         if (tr > 1.0e-26)
         {
-            double lam = reg_rel * tr;
-            int    ok  = 0;
-            for (int attempt = 0; attempt < 12; attempt++)
+            if (use_diff_basis && P >= 2u)
             {
-                memcpy(A, G, sizeof(double) * P * P);
-                memcpy(rhs_r, rhs, sizeof(double) * P);
-                for (uint32_t i = 0; i < P; i++)
-                {
-                    A[i * P + i] += lam;
-                }
-                if (p_zoh_ridge)
-                {
-                    double a_z = (double) p_zoh_decay;
-                    if (a_z > 1.0e-4 && a_z < 0.95 && P > 1u)
-                    {
-                        double w_sum = 0.0;
-                        double pw    = 1.0;
-                        for (uint32_t k = 0; k < P; k++)
-                        {
-                            w_sum += pw;
-                            pw    *= a_z;
-                        }
-                        pw = 1.0 / w_sum;
-                        for (uint32_t k = 0; k < P; k++)
-                        {
-                            rhs_r[k] += lam * pw;
-                            pw       *= a_z;
-                        }
-                    }
-                    else
-                    {
-                        rhs_r[0] += lam;
-                    }
-                }
-                if (!solve_spd_diag(P, A, rhs_r, w_sol))
-                {
-                    lam *= 4.0;
-                    continue;
-                }
-                double n2     = 0.0;
-                double dc_sum = 0.0;
-                for (uint32_t k = 0; k < P; k++)
-                {
-                    n2     += w_sol[k] * w_sol[k];
-                    dc_sum += w_sol[k];
-                }
-                ok = 1;
-                if (n2 <= max_norm2 && fabs(dc_sum) <= 1.01)
-                {
-                    break;
-                }
-                lam *= 3.0;
+                double dc_u = (p_maxdcgain > 0.1f && p_maxdcgain <= 0.99995f)
+                                  ? (double) p_maxdcgain
+                                  : 0.995;
+                (void) solve_unified_diff_block(G, rhs, P, 1u, 0u, NULL, NULL, 0, 0u, 1u, 0u, 0u,
+                                                0u, 0u, 0.0, (double) nrows, (double) nrows,
+                                                reg_rel, max_norm2, dc_u, w_sol, NULL, NULL, NULL);
             }
-            if (!ok)
+            else
             {
-                memset(w_sol, 0, sizeof(double) * P);
+                double lam = reg_rel * tr;
+                int    ok  = 0;
+                for (int attempt = 0; attempt < 12; attempt++)
+                {
+                    memcpy(A, G, sizeof(double) * P * P);
+                    memcpy(rhs_r, rhs, sizeof(double) * P);
+                    for (uint32_t i = 0; i < P; i++)
+                    {
+                        A[i * P + i] += lam;
+                    }
+                    if (p_zoh_ridge)
+                    {
+                        double a_z = (double) p_zoh_decay;
+                        if (a_z > 1.0e-4 && a_z < 0.95 && P > 1u)
+                        {
+                            double w_sum = 0.0;
+                            double pw    = 1.0;
+                            for (uint32_t k = 0; k < P; k++)
+                            {
+                                w_sum += pw;
+                                pw    *= a_z;
+                            }
+                            pw = 1.0 / w_sum;
+                            for (uint32_t k = 0; k < P; k++)
+                            {
+                                rhs_r[k] += lam * pw;
+                                pw       *= a_z;
+                            }
+                        }
+                        else
+                        {
+                            rhs_r[0] += lam;
+                        }
+                    }
+                    if (!solve_spd_diag(P, A, rhs_r, w_sol))
+                    {
+                        lam *= 4.0;
+                        continue;
+                    }
+                    double n2     = 0.0;
+                    double dc_sum = 0.0;
+                    for (uint32_t k = 0; k < P; k++)
+                    {
+                        n2     += w_sol[k] * w_sol[k];
+                        dc_sum += w_sol[k];
+                    }
+                    ok = 1;
+                    if (n2 <= max_norm2 && fabs(dc_sum) <= 1.01)
+                    {
+                        break;
+                    }
+                    lam *= 3.0;
+                }
+                if (!ok)
+                {
+                    memset(w_sol, 0, sizeof(double) * P);
+                }
             }
 
             if (do_vel)
@@ -604,17 +645,20 @@ static void solve_diag_bootstrap(const float *hist_x,
             }
         }
 
-        double dc_sum = 0.0;
-        for (uint32_t k = 0; k < P; k++)
+        if (!use_diff_basis)
         {
-            dc_sum += w_sol[k];
-        }
-        if (fabs(dc_sum) > max_dc)
-        {
-            double sc = max_dc / fabs(dc_sum);
+            double dc_sum = 0.0;
             for (uint32_t k = 0; k < P; k++)
             {
-                w_sol[k] *= sc;
+                dc_sum += w_sol[k];
+            }
+            if (fabs(dc_sum) > max_dc)
+            {
+                double sc = max_dc / fabs(dc_sum);
+                for (uint32_t k = 0; k < P; k++)
+                {
+                    w_sol[k] *= sc;
+                }
             }
         }
 
@@ -1073,6 +1117,881 @@ static void solve_diff_loworder(const float *hist_x,
     }
 }
 
+static void unfold_diff_cols_to_pos(const double *alpha_vec,
+                                    const double *V,
+                                    uint32_t      P,
+                                    uint32_t      b,
+                                    double       *W_pos)
+{
+    uint32_t pm1 = P - 1u;
+    for (uint32_t j = 0; j < b; j++)
+    {
+        for (uint32_t i = 0; i < b; i++)
+        {
+            double v0 = V[(size_t) i * b + j];
+            W_pos[(size_t) i * b + j] = (i == j) ? (alpha_vec[j] + v0) : v0;
+        }
+    }
+    for (uint32_t k = 1u; k < pm1; k++)
+    {
+        for (uint32_t i = 0; i < b; i++)
+        {
+            size_t row_k   = (size_t) (k * b + i) * b;
+            size_t row_km1 = (size_t) ((k - 1u) * b + i) * b;
+            for (uint32_t j = 0; j < b; j++)
+            {
+                W_pos[row_k + j] = V[row_k + j] - V[row_km1 + j];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < b; i++)
+    {
+        size_t row_last = (size_t) (pm1 * b + i) * b;
+        size_t row_prev = (size_t) ((pm1 - 1u) * b + i) * b;
+        for (uint32_t j = 0; j < b; j++)
+        {
+            W_pos[row_last + j] = -V[row_prev + j];
+        }
+    }
+}
+
+/**
+ * Unified Difference-Basis Block-EOF solver operating directly on any block's (G_blk, R_blk).
+ *
+ * Applies the exact bidiagonal congruence transform T = L (x) I_b (1 level + P-1 differences)
+ * to (G_blk, R_blk) so every block inherits exact self-DC gain, identically zero cross-mode DC
+ * leakage, dynamic-increment sqrt-trace ridge conditioning, SNR-adaptive EWMA prior / norm cap,
+ * and optional 2-iteration exact BCD self-diagonal tail extension (lags P..P_diag-1) for ALL
+ * modes — compatible with exponential chunk-Gram (gram_halflife), regime_kmax, and windlayers.
+ */
+static int solve_unified_diff_block(const double *G_blk,
+                                    const double *R_blk,
+                                    uint32_t      P,
+                                    uint32_t      b,
+                                    uint32_t      diag_tail,
+                                    const float  *hist_x,
+                                    const float  *hist_fm,
+                                    int           use_fx,
+                                    uint32_t      fx_t0,
+                                    uint32_t      NBmode,
+                                    uint32_t      s0,
+                                    uint32_t      n_valid,
+                                    uint32_t      max_tail_rows,
+                                    uint32_t      lat_i,
+                                    double        lat_a,
+                                    double        w_emp,
+                                    double        w_tot,
+                                    double        reg_init,
+                                    double        max_norm2,
+                                    double        max_dc,
+                                    double       *W_pos_out,
+                                    double       *W_tail_out,
+                                    double       *lam_used_out,
+                                    double       *blk_mse_out)
+{
+    uint32_t D = P * b;
+    if (blk_mse_out != NULL)
+    {
+        *blk_mse_out = -1.0;
+    }
+    if (P < 2u || b == 0u)
+    {
+        memset(W_pos_out, 0, sizeof(double) * (size_t) D * b);
+        if (W_tail_out != NULL && diag_tail > 0u)
+        {
+            memset(W_tail_out, 0, sizeof(double) * (size_t) b * diag_tail);
+        }
+        return 0;
+    }
+
+    uint32_t pm1    = P - 1u;
+    uint32_t Dd     = pm1 * b;
+    uint32_t P_diag = P + diag_tail;
+
+    double *G_tmp   = (double *) malloc(sizeof(double) * (size_t) D * D);
+    double *G_diff  = (double *) malloc(sizeof(double) * (size_t) D * D);
+    double *R_diff  = (double *) malloc(sizeof(double) * (size_t) D * b);
+    double *Gdd     = (double *) malloc(sizeof(double) * (size_t) Dd * Dd);
+    double *A_dd    = (double *) malloc(sizeof(double) * (size_t) Dd * Dd);
+    double *RHS0    = (double *) malloc(sizeof(double) * (size_t) Dd * b);
+    double *V_pri_u = (double *) calloc((size_t) Dd * b, sizeof(double));
+    double *V_pri   = (double *) calloc((size_t) Dd * b, sizeof(double));
+    double *V_sol   = (double *) calloc((size_t) Dd * b, sizeof(double));
+    double *B_mat   = (double *) malloc(sizeof(double) * (size_t) Dd * b);
+    double *U_r     = (double *) malloc(sizeof(double) * (size_t) Dd * b);
+    double *U_g     = (double *) malloc(sizeof(double) * (size_t) Dd * b);
+    double *d_sc    = (double *) malloc(sizeof(double) * (size_t) Dd);
+    if (!G_tmp || !G_diff || !R_diff || !Gdd || !A_dd || !RHS0 || !V_pri_u || !V_pri || !V_sol ||
+        !B_mat || !U_r || !U_g || !d_sc)
+    {
+        free(d_sc);
+        free(U_g);
+        free(U_r);
+        free(B_mat);
+        free(V_sol);
+        free(V_pri);
+        free(V_pri_u);
+        free(RHS0);
+        free(A_dd);
+        free(Gdd);
+        free(R_diff);
+        free(G_diff);
+        free(G_tmp);
+        return 0;
+    }
+
+    /* 1. Exact congruence transform: G_diff = T G_blk T^T, R_diff = T R_blk */
+    for (uint32_t p = 0; p < P; p++)
+    {
+        for (uint32_t i = 0; i < b; i++)
+        {
+            size_t r_dst = (size_t) (p * b + i);
+            if (p == 0u)
+            {
+                memcpy(&G_tmp[r_dst * D], &G_blk[r_dst * D], sizeof(double) * D);
+                memcpy(&R_diff[r_dst * b], &R_blk[r_dst * b], sizeof(double) * b);
+            }
+            else
+            {
+                const double *g_prev = &G_blk[(size_t) ((p - 1u) * b + i) * D];
+                const double *g_cur  = &G_blk[r_dst * D];
+                double       *g_out  = &G_tmp[r_dst * D];
+                for (uint32_t c = 0; c < D; c++)
+                {
+                    g_out[c] = g_prev[c] - g_cur[c];
+                }
+                const double *r_prev = &R_blk[(size_t) ((p - 1u) * b + i) * b];
+                const double *r_cur  = &R_blk[r_dst * b];
+                double       *r_out  = &R_diff[r_dst * b];
+                for (uint32_t j = 0; j < b; j++)
+                {
+                    r_out[j] = r_prev[j] - r_cur[j];
+                }
+            }
+        }
+    }
+    for (uint32_t r = 0; r < D; r++)
+    {
+        const double *gt = &G_tmp[(size_t) r * D];
+        double       *gd = &G_diff[(size_t) r * D];
+        memcpy(gd, gt, sizeof(double) * b);
+        for (uint32_t q = 1u; q < P; q++)
+        {
+            const double *gt_prev = &gt[(size_t) (q - 1u) * b];
+            const double *gt_cur  = &gt[(size_t) q * b];
+            double       *gd_q    = &gd[(size_t) q * b];
+            for (uint32_t j = 0; j < b; j++)
+            {
+                gd_q[j] = gt_prev[j] - gt_cur[j];
+            }
+        }
+    }
+
+    /* Extract Gdd [Dd x Dd] symmetrically */
+    for (uint32_t r = 0; r < Dd; r++)
+    {
+        memcpy(&Gdd[(size_t) r * Dd], &G_diff[(size_t) (r + b) * D + b], sizeof(double) * Dd);
+    }
+    for (uint32_t r = 0; r < Dd; r++)
+    {
+        for (uint32_t c = 0; c < r; c++)
+        {
+            double v             = 0.5 * (Gdd[(size_t) r * Dd + c] + Gdd[(size_t) c * Dd + r]);
+            Gdd[(size_t) r * Dd + c] = v;
+            Gdd[(size_t) c * Dd + r] = v;
+        }
+    }
+
+    /* 2. Data-driven smooth SNR schedule from var(x_j)/var(dx_j) (no hardcoded mode cutoff!) */
+    double alpha_lo  = (p_diff_maxdcgain >= 0.90f && p_diff_maxdcgain <= 0.99995f)
+                           ? (double) p_diff_maxdcgain
+                           : 0.9995;
+    double max_n2_lo = (p_diff_maxnorm2 > 1.05f) ? (double) p_diff_maxnorm2 : 4.0;
+    if (alpha_lo < max_dc)
+    {
+        alpha_lo = max_dc;
+    }
+    if (max_n2_lo < max_norm2)
+    {
+        max_n2_lo = max_norm2;
+    }
+    double a_z_cfg = (p_zoh_ridge && p_zoh_decay > 1.0e-4f && p_zoh_decay < 0.95f)
+                         ? (double) p_zoh_decay
+                         : 0.0;
+
+    double alpha_max[EOFPF_MAX_BLOCK];
+    double alpha_vec[EOFPF_MAX_BLOCK];
+    double cap_vec[EOFPF_MAX_BLOCK];
+    double decay_vec[EOFPF_MAX_BLOCK];
+    double sj_vec[EOFPF_MAX_BLOCK];
+    double wn_mult[EOFPF_MAX_BLOCK];
+    for (uint32_t j = 0; j < b; j++)
+    {
+        double vx    = G_diff[(size_t) j * D + j];
+        double vdx   = Gdd[(size_t) j * Dd + j];
+        double ratio = (vdx > 1.0e-30 && vx > vdx) ? (vx / vdx) : 1.0;
+        double sj    = (log10(ratio) - 2.0) / 1.5;
+        if (sj < 0.0)
+        {
+            sj = 0.0;
+        }
+        if (sj > 1.0)
+        {
+            sj = 1.0;
+        }
+        sj_vec[j]    = sj;
+        alpha_max[j] = max_dc + sj * (alpha_lo - max_dc);
+        alpha_vec[j] = 0.0;
+        cap_vec[j]   = max_norm2 + sj * (max_n2_lo - max_norm2);
+        decay_vec[j] = a_z_cfg * (1.0 - sj);
+
+        /* First-principles increment white-noise fraction from lag-1 diff autocorrelation:
+         * white noise has rho_dx1 = -0.5 -> (1 + 2*rho_dx1) = 0; smooth signal has >= 0.
+         * Scales diff-space ridge inversely with increment signal fraction (capped at 8x),
+         * avoiding both low-order ridge starvation and high-order noise overfit across stages. */
+        double wm = 1.0;
+        if (pm1 >= 2u && vdx > 1.0e-30)
+        {
+            double rho1     = Gdd[(size_t) j * Dd + (b + j)] / vdx;
+            double sig_frac = 1.0 + 2.0 * rho1;
+            if (sig_frac < 0.125)
+            {
+                sig_frac = 0.125;
+            }
+            if (sig_frac > 1.0)
+            {
+                sig_frac = 1.0;
+            }
+            wm = 1.0 / sig_frac;
+        }
+        wn_mult[j] = wm;
+
+        /* Unit-DC difference-space EWMA prior V_pri_u[k*b + j, j] = -sum_{r=k+1}^{P-1} p_r */
+        if (decay_vec[j] > 1.0e-4)
+        {
+            double pw[EOFPF_MAX_ORDER];
+            double wsum = 0.0;
+            double pk   = 1.0;
+            for (uint32_t k = 0; k < P; k++)
+            {
+                pw[k]  = pk;
+                wsum  += pk;
+                pk    *= decay_vec[j];
+            }
+            double tail_s = 0.0;
+            for (uint32_t k = pm1; k > 0u; k--)
+            {
+                tail_s += pw[k] / wsum;
+                V_pri_u[(size_t) ((k - 1u) * b + j) * b + j] = -tail_s;
+            }
+        }
+    }
+
+    /* Upper-bounded geometric-mean ridge scaling weighted by increment noise-to-signal */
+    double tr = 0.0;
+    for (uint32_t i = 0; i < Dd; i++)
+    {
+        double gi = Gdd[(size_t) i * Dd + i];
+        if (gi > 0.0)
+        {
+            tr += gi;
+        }
+    }
+    tr /= (double) Dd;
+
+    int    solved       = 0;
+    double lam_rel_used = reg_init;
+    if (tr > 1.0e-26)
+    {
+        double g_floor = 1.0e-6 * tr;
+        for (uint32_t i = 0; i < Dd; i++)
+        {
+            double gi = Gdd[(size_t) i * Dd + i];
+            if (gi < g_floor)
+            {
+                gi = g_floor;
+            }
+            double base_d = (gi >= tr) ? gi : sqrt(gi * tr);
+            d_sc[i]       = base_d * wn_mult[i % b];
+        }
+
+        double lam_rel = reg_init;
+        if (w_tot > 1.0 && w_tot < 6.0 * (double) Dd)
+        {
+            double dof_sc = (6.0 * (double) Dd) / w_tot;
+            if (dof_sc > 12.0)
+            {
+                dof_sc = 12.0;
+            }
+            lam_rel *= dof_sc;
+        }
+        double ratio_sorted[EOFPF_MAX_BLOCK];
+        for (int attempt = 0; attempt < 12; attempt++)
+        {
+            memcpy(A_dd, Gdd, sizeof(double) * (size_t) Dd * Dd);
+            for (uint32_t i = 0; i < Dd; i++)
+            {
+                A_dd[(size_t) i * Dd + i] += lam_rel * d_sc[i];
+            }
+            if (LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'L', (lapack_int) Dd, A_dd, (lapack_int) Dd) != 0)
+            {
+                lam_rel *= 4.0;
+                continue;
+            }
+
+            /* Exact 1D Schur-complement solve for each mode's optimal self-DC gain alpha_j
+             * jointly with V[:, j], keeping cross-mode DC gain identically zero! */
+            for (uint32_t r = 0; r < Dd; r++)
+            {
+                double        ls    = lam_rel * d_sc[r];
+                const double *gd0_r = &G_diff[(size_t) (r + b) * D];
+                const double *rdy_r = &R_diff[(size_t) (r + b) * b];
+                const double *vpu_r = &V_pri_u[(size_t) r * b];
+                double       *bm_r  = &B_mat[(size_t) r * b];
+                double       *ur_r  = &U_r[(size_t) r * b];
+                double       *ug_r  = &U_g[(size_t) r * b];
+                for (uint32_t j = 0; j < b; j++)
+                {
+                    double bv = gd0_r[j] - ls * vpu_r[j];
+                    bm_r[j]   = bv;
+                    ug_r[j]   = bv;
+                    ur_r[j]   = rdy_r[j];
+                }
+            }
+            if (LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'L', (lapack_int) Dd, (lapack_int) b, A_dd,
+                               (lapack_int) Dd, U_r, (lapack_int) b) != 0 ||
+                LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'L', (lapack_int) Dd, (lapack_int) b, A_dd,
+                               (lapack_int) Dd, U_g, (lapack_int) b) != 0)
+            {
+                lam_rel *= 4.0;
+                continue;
+            }
+
+            for (uint32_t j = 0; j < b; j++)
+            {
+                double g00    = G_diff[(size_t) j * D + j];
+                double r0y    = R_diff[(size_t) j * b + j];
+                double bu_r   = 0.0;
+                double bu_g   = 0.0;
+                double vpLvp  = 0.0;
+                double lam_dc = 5.0e-4 + (1.0 - sj_vec[j]) * 0.05 * reg_init;
+                for (uint32_t r = 0; r < Dd; r++)
+                {
+                    size_t idx = (size_t) r * b + j;
+                    double bv  = B_mat[idx];
+                    bu_r      += bv * U_r[idx];
+                    bu_g      += bv * U_g[idx];
+                    double vp  = V_pri_u[idx];
+                    if (vp != 0.0)
+                    {
+                        vpLvp += (lam_rel * d_sc[r]) * vp * vp;
+                    }
+                }
+                double num = r0y - bu_r;
+                double den = g00 * (1.0 + lam_dc) + vpLvp - bu_g;
+                double aj  = (den > 1.0e-30) ? (num / den) : 0.0;
+                if (aj < 0.0)
+                {
+                    aj = 0.0;
+                }
+                if (aj > alpha_max[j])
+                {
+                    aj = alpha_max[j];
+                }
+                alpha_vec[j] = aj;
+                for (uint32_t r = 0; r < Dd; r++)
+                {
+                    size_t idx = (size_t) r * b + j;
+                    V_sol[idx] = U_r[idx] - aj * U_g[idx];
+                }
+            }
+
+            unfold_diff_cols_to_pos(alpha_vec, V_sol, P, b, W_pos_out);
+            for (uint32_t j = 0; j < b; j++)
+            {
+                double n2 = 0.0;
+                for (uint32_t d = 0; d < D; d++)
+                {
+                    double wv = W_pos_out[(size_t) d * b + j];
+                    n2       += wv * wv;
+                }
+                ratio_sorted[j] = n2 / cap_vec[j];
+            }
+            solved       = 1;
+            lam_rel_used = lam_rel;
+            qsort(ratio_sorted, b, sizeof(double), cmp_double_asc);
+            uint32_t idx95   = (b > 1u) ? (uint32_t) (0.95 * (double) (b - 1u)) : 0u;
+            double   p95_lim = (diag_tail > 0u) ? 1.5 : 1.0;
+            if (ratio_sorted[idx95] <= p95_lim)
+            {
+                break;
+            }
+            lam_rel *= 2.0;
+        }
+    }
+
+    if (!solved)
+    {
+        memset(W_pos_out, 0, sizeof(double) * (size_t) D * b);
+        if (W_tail_out != NULL && diag_tail > 0u)
+        {
+            memset(W_tail_out, 0, sizeof(double) * (size_t) b * diag_tail);
+        }
+        if (lam_used_out != NULL)
+        {
+            *lam_used_out = lam_rel_used;
+        }
+        free(d_sc);
+        free(U_g);
+        free(U_r);
+        free(B_mat);
+        free(V_sol);
+        free(V_pri);
+        free(V_pri_u);
+        free(RHS0);
+        free(A_dd);
+        free(Gdd);
+        free(R_diff);
+        free(G_diff);
+        free(G_tmp);
+        return 0;
+    }
+
+    /* Populate V_pri and RHS0 at optimal alpha_vec for tail BCD & DC-preserving norm clamp */
+    for (uint32_t r = 0; r < Dd; r++)
+    {
+        const double *gd0_r = &G_diff[(size_t) (r + b) * D];
+        const double *rdy_r = &R_diff[(size_t) (r + b) * b];
+        const double *vpu_r = &V_pri_u[(size_t) r * b];
+        double       *vp_r  = &V_pri[(size_t) r * b];
+        double       *rh_r  = &RHS0[(size_t) r * b];
+        for (uint32_t j = 0; j < b; j++)
+        {
+            vp_r[j] = alpha_vec[j] * vpu_r[j];
+            rh_r[j] = rdy_r[j] - gd0_r[j] * alpha_vec[j];
+        }
+    }
+
+    /* 3. Unified all-mode self-diagonal tail extension (lags P..P_diag-1, 2-iter BCD) */
+    double  *Vt_all   = NULL;
+    double  *Xt_keep  = NULL;
+    double  *Yt_keep  = NULL;
+    double  *Res_keep = NULL;
+    uint32_t t0_keep  = 0u;
+    uint32_t nr_keep  = 0u;
+    if (diag_tail > 0u && W_tail_out != NULL)
+    {
+        memset(W_tail_out, 0, sizeof(double) * (size_t) b * diag_tail);
+        uint32_t t0_t = use_fx ? (fx_t0 + P_diag - 1u) : (P_diag - 1u);
+        uint32_t t1_t = use_fx ? n_valid : ((n_valid > lat_i + 1u) ? (n_valid - lat_i - 1u) : 0u);
+        uint32_t nr_t = (t1_t > t0_t) ? (t1_t - t0_t) : 0u;
+        uint32_t nr_cap = (max_tail_rows > 0u && max_tail_rows < 8192u) ? max_tail_rows : 8192u;
+        if (nr_t > nr_cap)
+        {
+            t0_t = t1_t - nr_cap;
+            nr_t = nr_cap;
+        }
+        if (nr_t >= 2048u)
+        {
+            double *Xt_pos = (double *) malloc(sizeof(double) * (size_t) nr_t * D);
+            double *Zd_t   = (double *) malloc(sizeof(double) * (size_t) nr_t * Dd);
+            double *Yt     = (double *) malloc(sizeof(double) * (size_t) nr_t * b);
+            double *Res_b  = (double *) malloc(sizeof(double) * (size_t) nr_t * b);
+            double *Y_tail = (double *) calloc((size_t) nr_t * b, sizeof(double));
+            double *C_adj  = (double *) malloc(sizeof(double) * (size_t) Dd * b);
+            Vt_all         = (double *) calloc((size_t) b * diag_tail, sizeof(double));
+            double *Lt_all = (double *) calloc((size_t) b * diag_tail * diag_tail, sizeof(double));
+            int    *Lt_ok  = (int *) calloc(b, sizeof(int));
+
+            if (Xt_pos && Zd_t && Yt && Res_b && Y_tail && C_adj && Vt_all && Lt_all && Lt_ok)
+            {
+                /* Assemble local position/diff history for tail BCD */
+#pragma omp parallel for schedule(static)
+                for (uint32_t r = 0; r < nr_t; r++)
+                {
+                    uint32_t tk  = t0_t + r;
+                    double  *xp  = &Xt_pos[(size_t) r * D];
+                    double  *zd  = &Zd_t[(size_t) r * Dd];
+                    double  *yr  = &Yt[(size_t) r * b];
+                    for (uint32_t k = 0; k < P; k++)
+                    {
+                        const float *hk = &hist_x[(size_t) (tk - k) * NBmode + s0];
+                        double      *xk = &xp[(size_t) k * b];
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            xk[j] = (double) hk[j];
+                        }
+                    }
+                    for (uint32_t k = 0; k < pm1; k++)
+                    {
+                        const double *x0 = &xp[(size_t) k * b];
+                        const double *x1 = &xp[(size_t) (k + 1u) * b];
+                        double       *dk = &zd[(size_t) k * b];
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            dk[j] = x0[j] - x1[j];
+                        }
+                    }
+                    if (use_fx)
+                    {
+                        const float *hy = &hist_fm[(size_t) tk * NBmode + s0];
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            yr[j] = (double) hy[j];
+                        }
+                    }
+                    else
+                    {
+                        const float *hf0 = &hist_fm[(size_t) (tk + lat_i) * NBmode + s0];
+                        const float *hf1 = &hist_fm[(size_t) (tk + lat_i + 1u) * NBmode + s0];
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            yr[j] = (1.0 - lat_a) * (double) hf0[j] + lat_a * (double) hf1[j];
+                        }
+                    }
+                }
+
+                /* Pre-factor per-mode tail Cholesky (diag_tail x diag_tail) */
+                double reg_tail = (p_diff_reg > 1.0e-6f) ? (double) p_diff_reg : reg_init;
+                if (reg_tail < 1.0e-4)
+                {
+                    reg_tail = 1.0e-4;
+                }
+#pragma omp parallel for schedule(static)
+                for (uint32_t j = 0; j < b; j++)
+                {
+                    uint32_t m  = s0 + j;
+                    double  *Xd = (double *) malloc(sizeof(double) * (size_t) nr_t * diag_tail);
+                    if (!Xd)
+                    {
+                        continue;
+                    }
+                    for (uint32_t r = 0; r < nr_t; r++)
+                    {
+                        uint32_t tk   = t0_t + r;
+                        double  *xrow = &Xd[(size_t) r * diag_tail];
+                        for (uint32_t u = 0; u < diag_tail; u++)
+                        {
+                            uint32_t lag = pm1 + u;
+                            xrow[u]      = (double) hist_x[(size_t) (tk - lag) * NBmode + m] -
+                                           (double) hist_x[(size_t) (tk - lag - 1u) * NBmode + m];
+                        }
+                    }
+                    double *Lt = &Lt_all[(size_t) j * diag_tail * diag_tail];
+                    cblas_dsyrk(CblasRowMajor, CblasLower, CblasTrans, (int) diag_tail, (int) nr_t,
+                                1.0, Xd, (int) diag_tail, 0.0, Lt, (int) diag_tail);
+                    double tr_t = 0.0;
+                    for (uint32_t u = 0; u < diag_tail; u++)
+                    {
+                        tr_t += Lt[(size_t) u * diag_tail + u];
+                    }
+                    tr_t /= (double) diag_tail;
+                    if (tr_t > 1.0e-30)
+                    {
+                        for (uint32_t u = 0; u < diag_tail; u++)
+                        {
+                            Lt[(size_t) u * diag_tail + u] += reg_tail * tr_t;
+                        }
+                        if (LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'L', (lapack_int) diag_tail, Lt,
+                                           (lapack_int) diag_tail) == 0)
+                        {
+                            Lt_ok[j] = 1;
+                        }
+                    }
+                    free(Xd);
+                }
+
+                /* 2-iteration exact Block-Coordinate Descent reusing ALREADY-FACTORED A_dd! */
+                double w_scale = (w_emp > 1.0) ? (w_emp / (double) nr_t) : 1.0;
+                if (w_scale > 2.0)
+                {
+                    w_scale = 2.0;
+                }
+                for (int it = 0; it < 2; it++)
+                {
+                    unfold_diff_cols_to_pos(alpha_vec, V_sol, P, b, W_pos_out);
+                    memcpy(Res_b, Yt, sizeof(double) * (size_t) nr_t * b);
+                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int) nr_t, (int) b,
+                                (int) D, -1.0, Xt_pos, (int) D, W_pos_out, (int) b, 1.0, Res_b,
+                                (int) b);
+
+#pragma omp parallel for schedule(static)
+                    for (uint32_t j = 0; j < b; j++)
+                    {
+                        if (!Lt_ok[j])
+                        {
+                            continue;
+                        }
+                        uint32_t m  = s0 + j;
+                        double  *vt = &Vt_all[(size_t) j * diag_tail];
+                        memset(vt, 0, sizeof(double) * diag_tail);
+                        for (uint32_t r = 0; r < nr_t; r++)
+                        {
+                            uint32_t tk = t0_t + r;
+                            double   rv = Res_b[(size_t) r * b + j];
+                            for (uint32_t u = 0; u < diag_tail; u++)
+                            {
+                                uint32_t lag = pm1 + u;
+                                double dv =
+                                    (double) hist_x[(size_t) (tk - lag) * NBmode + m] -
+                                    (double) hist_x[(size_t) (tk - lag - 1u) * NBmode + m];
+                                vt[u]       += dv * rv;
+                            }
+                        }
+                        double *Lt = &Lt_all[(size_t) j * diag_tail * diag_tail];
+                        if (LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'L', (lapack_int) diag_tail, 1, Lt,
+                                           (lapack_int) diag_tail, vt, 1) != 0)
+                        {
+                            memset(vt, 0, sizeof(double) * diag_tail);
+                            continue;
+                        }
+                        if (it == 0)
+                        {
+                            for (uint32_t r = 0; r < nr_t; r++)
+                            {
+                                uint32_t tk  = t0_t + r;
+                                double   acc = 0.0;
+                                for (uint32_t u = 0; u < diag_tail; u++)
+                                {
+                                    uint32_t lag = pm1 + u;
+                                    double   dv  =
+                                        (double) hist_x[(size_t) (tk - lag) * NBmode + m] -
+                                        (double) hist_x[(size_t) (tk - lag - 1u) * NBmode + m];
+                                    acc += dv * vt[u];
+                                }
+                                Y_tail[(size_t) r * b + j] = acc;
+                            }
+                        }
+                    }
+
+                    if (it == 0)
+                    {
+                        cblas_dgemm(CblasRowMajor, CblasTrans, CblasNoTrans, (int) Dd, (int) b,
+                                    (int) nr_t, w_scale, Zd_t, (int) Dd, Y_tail, (int) b, 0.0,
+                                    C_adj, (int) b);
+                        for (uint32_t r = 0; r < Dd; r++)
+                        {
+                            double        ls   = lam_rel_used * d_sc[r];
+                            const double *rh_r = &RHS0[(size_t) r * b];
+                            const double *vp_r = &V_pri[(size_t) r * b];
+                            const double *ca_r = &C_adj[(size_t) r * b];
+                            double       *vs_r = &V_sol[(size_t) r * b];
+                            for (uint32_t j = 0; j < b; j++)
+                            {
+                                vs_r[j] = rh_r[j] - ca_r[j] + ls * vp_r[j];
+                            }
+                        }
+                        (void) LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'L', (lapack_int) Dd,
+                                              (lapack_int) b, A_dd, (lapack_int) Dd, V_sol,
+                                              (lapack_int) b);
+                    }
+                }
+                Xt_keep  = Xt_pos;
+                Yt_keep  = Yt;
+                Res_keep = Res_b;
+                t0_keep  = t0_t;
+                nr_keep  = nr_t;
+                Xt_pos   = NULL;
+                Yt       = NULL;
+                Res_b    = NULL;
+            }
+            free(Lt_ok);
+            free(Lt_all);
+            free(C_adj);
+            free(Y_tail);
+            free(Res_b);
+            free(Yt);
+            free(Zd_t);
+            free(Xt_pos);
+        }
+    }
+
+    /* 4. Unfold final (V_sol, Vt_all) with exact DC-preserving outlier norm clamp */
+    unfold_diff_cols_to_pos(alpha_vec, V_sol, P, b, W_pos_out);
+    for (uint32_t j = 0; j < b; j++)
+    {
+        if (Vt_all != NULL && diag_tail > 0u)
+        {
+            const double *vt = &Vt_all[(size_t) j * diag_tail];
+            double       *wt = &W_tail_out[(size_t) j * diag_tail];
+            W_pos_out[(size_t) (pm1 * b + j) * b + j] += vt[0];
+            if (diag_tail == 1u)
+            {
+                wt[0] = -vt[0];
+            }
+            else
+            {
+                for (uint32_t u = 0; u + 1u < diag_tail; u++)
+                {
+                    wt[u] = vt[u + 1u] - vt[u];
+                }
+                wt[diag_tail - 1u] = -vt[diag_tail - 1u];
+            }
+        }
+
+        double hard_n2 = 1.5 * cap_vec[j];
+        double n2_j    = 0.0;
+        for (uint32_t d = 0; d < D; d++)
+        {
+            double wv = W_pos_out[(size_t) d * b + j];
+            n2_j     += wv * wv;
+        }
+        if (W_tail_out != NULL && diag_tail > 0u)
+        {
+            for (uint32_t u = 0; u < diag_tail; u++)
+            {
+                double wv = W_tail_out[(size_t) j * diag_tail + u];
+                n2_j     += wv * wv;
+            }
+        }
+        if (n2_j > hard_n2)
+        {
+            /* Binary-search blend toward (V_pri[:, j], 0): preserves exact self-DC & 0 cross-DC */
+            double lo = 0.0;
+            double hi = 1.0;
+            for (int bs = 0; bs < 18; bs++)
+            {
+                double mid = 0.5 * (lo + hi);
+                double n2m = 0.0;
+                for (uint32_t i = 0; i < b; i++)
+                {
+                    double v_prev = 0.0;
+                    for (uint32_t k = 0; k < pm1; k++)
+                    {
+                        size_t idx = (size_t) (k * b + i) * b + j;
+                        double vk  = V_pri[idx] + mid * (V_sol[idx] - V_pri[idx]);
+                        double wk  = (k == 0u) ? ((i == j) ? (alpha_vec[j] + vk) : vk)
+                                               : (vk - v_prev);
+                        n2m       += wk * wk;
+                        v_prev     = vk;
+                    }
+                    double w_last = -v_prev;
+                    if (i == j && Vt_all != NULL && diag_tail > 0u)
+                    {
+                        w_last += mid * Vt_all[(size_t) j * diag_tail];
+                    }
+                    n2m += w_last * w_last;
+                }
+                if (Vt_all != NULL && diag_tail > 0u)
+                {
+                    const double *vt = &Vt_all[(size_t) j * diag_tail];
+                    if (diag_tail == 1u)
+                    {
+                        double w0 = -mid * vt[0];
+                        n2m      += w0 * w0;
+                    }
+                    else
+                    {
+                        for (uint32_t u = 0; u + 1u < diag_tail; u++)
+                        {
+                            double wu = mid * (vt[u + 1u] - vt[u]);
+                            n2m      += wu * wu;
+                        }
+                        double wl = -mid * vt[diag_tail - 1u];
+                        n2m      += wl * wl;
+                    }
+                }
+                if (n2m <= hard_n2)
+                {
+                    lo = mid;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+            for (uint32_t r = 0; r < Dd; r++)
+            {
+                size_t idx = (size_t) r * b + j;
+                V_sol[idx] = V_pri[idx] + lo * (V_sol[idx] - V_pri[idx]);
+            }
+            /* Re-unfold column j only */
+            for (uint32_t i = 0; i < b; i++)
+            {
+                double v_prev = 0.0;
+                for (uint32_t k = 0; k < pm1; k++)
+                {
+                    size_t idx     = (size_t) (k * b + i) * b + j;
+                    double vk      = V_sol[idx];
+                    W_pos_out[idx] = (k == 0u) ? ((i == j) ? (alpha_vec[j] + vk) : vk)
+                                               : (vk - v_prev);
+                    v_prev         = vk;
+                }
+                W_pos_out[(size_t) (pm1 * b + i) * b + j] = -v_prev;
+            }
+            if (Vt_all != NULL && diag_tail > 0u)
+            {
+                const double *vt = &Vt_all[(size_t) j * diag_tail];
+                double       *wt = &W_tail_out[(size_t) j * diag_tail];
+                W_pos_out[(size_t) (pm1 * b + j) * b + j] += lo * vt[0];
+                if (diag_tail == 1u)
+                {
+                    wt[0] = -lo * vt[0];
+                }
+                else
+                {
+                    for (uint32_t u = 0; u + 1u < diag_tail; u++)
+                    {
+                        wt[u] = lo * (vt[u + 1u] - vt[u]);
+                    }
+                    wt[diag_tail - 1u] = -lo * vt[diag_tail - 1u];
+                }
+            }
+        }
+    }
+
+    /* 5. Exact full-filter (head + tail) block training MSE when tail is active */
+    if (blk_mse_out != NULL && Xt_keep != NULL && Yt_keep != NULL && Res_keep != NULL &&
+        nr_keep > 0u)
+    {
+        memcpy(Res_keep, Yt_keep, sizeof(double) * (size_t) nr_keep * b);
+        cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int) nr_keep, (int) b, (int) D,
+                    -1.0, Xt_keep, (int) D, W_pos_out, (int) b, 1.0, Res_keep, (int) b);
+        double mse_acc = 0.0;
+#pragma omp parallel for schedule(static) reduction(+ : mse_acc)
+        for (uint32_t r = 0; r < nr_keep; r++)
+        {
+            uint32_t      tk    = t0_keep + r;
+            const double *res_r = &Res_keep[(size_t) r * b];
+            for (uint32_t j = 0; j < b; j++)
+            {
+                double        e  = res_r[j];
+                uint32_t      m  = s0 + j;
+                const double *wt = &W_tail_out[(size_t) j * diag_tail];
+                for (uint32_t u = 0; u < diag_tail; u++)
+                {
+                    e -= wt[u] * (double) hist_x[(size_t) (tk - (P + u)) * NBmode + m];
+                }
+                mse_acc += e * e;
+            }
+        }
+        *blk_mse_out = mse_acc / (double) nr_keep;
+    }
+
+    if (lam_used_out != NULL)
+    {
+        *lam_used_out = lam_rel_used;
+    }
+    free(Res_keep);
+    free(Yt_keep);
+    free(Xt_keep);
+    free(Vt_all);
+    free(d_sc);
+    free(U_g);
+    free(U_r);
+    free(B_mat);
+    free(V_sol);
+    free(V_pri);
+    free(V_pri_u);
+    free(RHS0);
+    free(A_dd);
+    free(Gdd);
+    free(R_diff);
+    free(G_diff);
+    free(G_tmp);
+    return 1;
+}
+
 static void compute_chunk_descriptor(const float            *hist_fm,
                                      uint32_t                NBmode,
                                      uint32_t                eff_modes,
@@ -1397,8 +2316,19 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
         P = EOFPF_MAX_ORDER;
     }
 
+    int use_diff_basis = (p_diff_basis != 0);
+    if (!use_diff_basis)
+    {
+        const char *env_db = getenv("CACAO_PF_DIFF_BASIS");
+        if (env_db != NULL &&
+            (strcmp(env_db, "1") == 0 || strcmp(env_db, "ON") == 0 || strcmp(env_db, "on") == 0))
+        {
+            use_diff_basis = 1;
+        }
+    }
+
     uint32_t P_diff_cfg = 0;
-    if (p_diff_nmode > 0u)
+    if (p_diff_nmode > 0u || use_diff_basis)
     {
         P_diff_cfg = (p_diff_order >= 2u) ? p_diff_order : p_diagorder;
         if (P_diff_cfg < 2u)
@@ -1597,6 +2527,8 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
     uint32_t n_valid         = 0;
     uint32_t bufs_since_ef   = 0;
     uint64_t total_g_rows    = 0;
+    uint32_t frames_in_reg   = 0;
+    int32_t  prev_reg_k      = -1;
     uint64_t total_in_frames = 0;
     uint32_t reghist_cnt     = 0;
     uint64_t prev_wl_cnt     = 0;
@@ -2261,6 +3193,15 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 total_g_rows        += n_chunk;
                 o_regime_k           = gstate.k_used;
                 o_regime_cur_k       = (int32_t) gstate.cur_k;
+                if (wind_switched_now || prev_reg_k != o_regime_cur_k)
+                {
+                    frames_in_reg = n_chunk;
+                    prev_reg_k    = o_regime_cur_k;
+                }
+                else
+                {
+                    frames_in_reg += n_chunk;
+                }
             }
         }
 
@@ -2369,10 +3310,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             }
         }
 
-        uint32_t n_diff_eff    = (p_diff_nmode > 0u && P_diff_cfg >= 2u)
+        uint32_t n_diff_eff    = (!use_diff_basis && p_diff_nmode > 0u && P_diff_cfg >= 2u)
                                      ? ((p_diff_nmode < eff_modes) ? p_diff_nmode : eff_modes)
                                      : 0u;
-        uint32_t P_eof_need    = (n_diff_eff > 0u && P_diff_cfg > P) ? P_diff_cfg : P;
+        uint32_t P_eof_need    = ((n_diff_eff > 0u || use_diff_basis) && P_diff_cfg > P)
+                                     ? P_diff_cfg
+                                     : P;
         uint64_t avail_samples = use_gram ? total_g_rows : (uint64_t) n_valid;
         uint32_t phys_min_req  = P_eof_need + lat_i + fx_t0 + 64u;
         uint32_t eof_need      = o_phys_active ? phys_min_req : eof_req;
@@ -2451,8 +3394,9 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     double dv_zoh  = 0.0;
                     double dv_pred = 0.0;
                     solve_diag_bootstrap(hist_x, hist_fm, use_fx, fx_t0, NBmode, s0, s0 + b,
-                                         n_valid, P, P_diag, B, stride, lat_i, lat_a, w_stage,
-                                         mr_on ? w_vel_stage : NULL, &dv_ol, &dv_zoh, &dv_pred);
+                                         n_valid, P, P_diag, B, stride, lat_i, lat_a,
+                                         use_diff_basis, w_stage, mr_on ? w_vel_stage : NULL,
+                                         &dv_ol, &dv_zoh, &dv_pred);
                     if (!use_gram)
                     {
                         sum_var_ol  += dv_ol;
@@ -2585,9 +3529,95 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 double w_prior  = 0.0;
                 if (o_phys_active && blk < phys.nblocks)
                 {
-                    eofpf_phys_blend_block(&phys, blk, G_blk, R_blk, w_emp, (double) p_n_prior,
-                                           G_blk, R_blk, &prior_y2);
-                    w_prior = (double) p_n_prior;
+                    if (use_diff_basis && P >= 2u)
+                    {
+                        /* High-persistence / vibration-rich modes (var(x)/var(dx) >> 100)
+                         * suffer 1e-3*var(x) phantom white-noise inflation in eoflin_phys
+                         * when transformed into difference space, and carry non-frozen-flow
+                         * telescope vibrations. Smoothly taper the wind-only prior via
+                         * symmetric PSD congruence g_w[j] = sqrt(1 - sj * emp_ramp) once
+                         * empirical data is available (keeping 100% prior on cold start). */
+                        memcpy(A_blk, G_blk, sizeof(double) * (size_t) D * D);
+                        memcpy(W_blk, R_blk, sizeof(double) * (size_t) D * b);
+                        double emp_ramp = (w_emp - 512.0) / 1024.0;
+                        if (emp_ramp < 0.0)
+                        {
+                            emp_ramp = 0.0;
+                        }
+                        if (emp_ramp > 1.0)
+                        {
+                            emp_ramp = 1.0;
+                        }
+                        double g_w[EOFPF_MAX_BLOCK];
+                        double sum_gw2 = 0.0;
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            double c0  = A_blk[(size_t) j * D + j];
+                            double c1  = A_blk[(size_t) (b + j) * D + (b + j)];
+                            double c01 = A_blk[(size_t) j * D + (b + j)];
+                            double vdx = c0 + c1 - 2.0 * c01;
+                            double rat = (vdx > 1.0e-30 && c0 > vdx) ? (c0 / vdx) : 1.0;
+                            double sj  = (log10(rat) - 2.0) / 1.5;
+                            if (sj < 0.0)
+                            {
+                                sj = 0.0;
+                            }
+                            if (sj > 1.0)
+                            {
+                                sj = 1.0;
+                            }
+                            double gw2 = 1.0 - sj * emp_ramp;
+                            if (gw2 < 0.0)
+                            {
+                                gw2 = 0.0;
+                            }
+                            g_w[j]   = sqrt(gw2);
+                            sum_gw2 += gw2;
+                        }
+                        eofpf_phys_blend_block(&phys, blk, G_blk, R_blk, w_emp, (double) p_n_prior,
+                                               G_blk, R_blk, &prior_y2);
+                        for (uint32_t k1 = 0; k1 < P; k1++)
+                        {
+                            for (uint32_t i = 0; i < b; i++)
+                            {
+                                size_t r_idx = (size_t) k1 * b + i;
+                                double gwi   = g_w[i];
+                                for (uint32_t k2 = 0; k2 < P; k2++)
+                                {
+                                    for (uint32_t j = 0; j < b; j++)
+                                    {
+                                        size_t c_idx = (size_t) k2 * b + j;
+                                        size_t off   = r_idx * D + c_idx;
+                                        G_blk[off]   = A_blk[off] +
+                                                       (gwi * g_w[j]) * (G_blk[off] - A_blk[off]);
+                                    }
+                                }
+                                for (uint32_t j = 0; j < b; j++)
+                                {
+                                    size_t roff = r_idx * b + j;
+                                    R_blk[roff] = W_blk[roff] +
+                                                  (gwi * g_w[j]) * (R_blk[roff] - W_blk[roff]);
+                                }
+                            }
+                        }
+                        double mean_gw2 = sum_gw2 / (double) b;
+                        prior_y2        = 0.0;
+                        for (uint32_t j = 0; j < b; j++)
+                        {
+                            double dy2 = G_blk[(size_t) j * D + j] - A_blk[(size_t) j * D + j];
+                            if (dy2 > 0.0)
+                            {
+                                prior_y2 += dy2;
+                            }
+                        }
+                        w_prior = (double) p_n_prior * mean_gw2;
+                    }
+                    else
+                    {
+                        eofpf_phys_blend_block(&phys, blk, G_blk, R_blk, w_emp, (double) p_n_prior,
+                                               G_blk, R_blk, &prior_y2);
+                        w_prior = (double) p_n_prior;
+                    }
                     if (blk == 0u)
                     {
                         w_eff_b0 = w_emp + w_prior;
@@ -2612,8 +3642,26 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 int    solved       = 0;
                 double n2_col[EOFPF_MAX_BLOCK];
                 double n2_sorted[EOFPF_MAX_BLOCK];
+                double W_tail_blk[EOFPF_MAX_BLOCK * EOFPF_MAX_ORDER];
+                if (use_diff_basis && diag_tail > 0u)
+                {
+                    memset(W_tail_blk, 0, sizeof(double) * (size_t) b * diag_tail);
+                }
 
-                if (tr > 1.0e-26)
+                double blk_mse_diff = -1.0;
+                if (use_diff_basis)
+                {
+                    uint32_t max_trows =
+                        (use_gram && gstate.k_used > 1u) ? frames_in_reg : 8192u;
+                    uint32_t tail_eff =
+                        (diag_tail > 0u && max_trows >= 2048u) ? diag_tail : 0u;
+                    solved = solve_unified_diff_block(
+                        G_blk, R_blk, P, b, tail_eff, hist_x, hist_fm, use_fx, fx_t0, NBmode, s0,
+                        n_valid, max_trows, lat_i, lat_a, w_emp, w_emp + w_prior, reg_init,
+                        max_norm2, max_dc, W_blk, (tail_eff > 0u) ? W_tail_blk : NULL,
+                        &lam_rel_used, &blk_mse_diff);
+                }
+                else if (tr > 1.0e-26)
                 {
                     double diag_floor = 1.0e-3 * tr;
                     double lam_rel    = reg_init;
@@ -2722,35 +3770,39 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     memset(W_blk, 0, sizeof(double) * (size_t) D * b);
                 }
 
-                // Per-mode outlier norm cap + gentle self-DC cap
-                double hard_n2 = 1.75 * max_norm2;
-                for (uint32_t j = 0; j < b; j++)
+                // Per-mode outlier norm cap + gentle self-DC cap (position-space path only;
+                // unified diff-basis enforces exact DC-preserving norm cap internally).
+                if (!use_diff_basis)
                 {
-                    double n2 = 0.0;
-                    for (uint32_t d = 0; d < D; d++)
+                    double hard_n2 = 1.75 * max_norm2;
+                    for (uint32_t j = 0; j < b; j++)
                     {
-                        double wv = W_blk[(size_t) d * b + j];
-                        n2 += wv * wv;
-                    }
-                    if (n2 > hard_n2)
-                    {
-                        double sc = sqrt(hard_n2 / n2);
+                        double n2 = 0.0;
                         for (uint32_t d = 0; d < D; d++)
                         {
-                            W_blk[(size_t) d * b + j] *= sc;
+                            double wv = W_blk[(size_t) d * b + j];
+                            n2       += wv * wv;
                         }
-                    }
-                    double dc_self = 0.0;
-                    for (uint32_t k = 0; k < P; k++)
-                    {
-                        dc_self += W_blk[(size_t) (k * b + j) * b + j];
-                    }
-                    if (fabs(dc_self) > max_dc)
-                    {
-                        double sc = max_dc / fabs(dc_self);
-                        for (uint32_t d = 0; d < D; d++)
+                        if (n2 > hard_n2)
                         {
-                            W_blk[(size_t) d * b + j] *= sc;
+                            double sc = sqrt(hard_n2 / n2);
+                            for (uint32_t d = 0; d < D; d++)
+                            {
+                                W_blk[(size_t) d * b + j] *= sc;
+                            }
+                        }
+                        double dc_self = 0.0;
+                        for (uint32_t k = 0; k < P; k++)
+                        {
+                            dc_self += W_blk[(size_t) (k * b + j) * b + j];
+                        }
+                        if (fabs(dc_self) > max_dc)
+                        {
+                            double sc = max_dc / fabs(dc_self);
+                            for (uint32_t d = 0; d < D; d++)
+                            {
+                                W_blk[(size_t) d * b + j] *= sc;
+                            }
                         }
                     }
                 }
@@ -2791,7 +3843,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                         sum_var_ol  += b_vol;
                         sum_var_zoh += b_zoh2 * inv_n;
                     }
-                    sum_var_pred += b_pred2 * inv_n_post;
+                    sum_var_pred += (blk_mse_diff >= 0.0) ? blk_mse_diff : (b_pred2 * inv_n_post);
                 }
                 else if (j_start < b && !use_gram)
                 {
@@ -2883,6 +3935,16 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                             {
                                 sum_e_off += wv * wv;
                             }
+                        }
+                    }
+                    if (use_diff_basis && diag_tail > 0u)
+                    {
+                        float *tail_out = &row_out[(size_t) P * B];
+                        for (uint32_t u = 0; u < diag_tail; u++)
+                        {
+                            double wv   = W_tail_blk[(size_t) j * diag_tail + u];
+                            tail_out[u] = (float) wv;
+                            sum_e_tot  += wv * wv;
                         }
                     }
                 }
@@ -3260,9 +4322,9 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             if (n_diff_eff < eff_modes)
             {
                 solve_diag_bootstrap(hist_x, hist_fm, use_fx, fx_t0, NBmode, n_diff_eff, eff_modes,
-                                     n_valid, P, P_diag, B, stride, lat_i, lat_a, w_stage,
-                                     mr_on ? w_vel_stage : NULL, &sum_var_ol, &sum_var_zoh,
-                                     &sum_var_pred);
+                                     n_valid, P, P_diag, B, stride, lat_i, lat_a, use_diff_basis,
+                                     w_stage, mr_on ? w_vel_stage : NULL, &sum_var_ol,
+                                     &sum_var_zoh, &sum_var_pred);
             }
             if (n_diff_eff > 0u)
             {
