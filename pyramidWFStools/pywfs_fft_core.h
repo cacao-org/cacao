@@ -322,6 +322,14 @@ typedef struct
     int32_t *nbr_idx;  /* [n_pup * PYWFS_FFT_MAX_NBR] */
     float   *lap_deg;  /* [n_pup_pad] float degree */
 
+    /* Interior-outward same-island BFS unwrap table (prevents +-2pi spider-edge branch traps) */
+    int      do_unwrap;
+    int32_t *unwrap_ord;  /* [n_pup] active pixel order (deepest interior -> spider/rim) */
+    int32_t *unwrap_2d_i; /* [n_pup] matching 2D-padded offset pup_2d_i[unwrap_ord[k]] */
+    uint8_t *unwrap_ncnt; /* [n_pup] count of already-visited same-island neighbors */
+    int32_t *unwrap_nidx; /* [n_pup * PYWFS_FFT_MAX_NBR] visited neighbor compact indices */
+    int32_t *unwrap_n2d;  /* [n_pup * PYWFS_FFT_MAX_NBR] visited neighbor 2D-padded offsets */
+
     /* Contiguous 2D-padded pupil buffers for branchless AVX-512 direct load & 4-nbr stencil */
     int      wf_stride;   /* (n_wf + 15) & ~15 */
     int      wf_size;     /* n_wf * wf_stride */
@@ -611,6 +619,126 @@ static int pywfs_level_init(
     }
     free(nbr4_bits);
 
+    /* Build interior-outward (descending boundary distance) same-island BFS unwrap order.
+     * Visiting deepest interior pixels first ensures narrow spider-root wedges always unwrap
+     * smoothly from the island interior without ever crossing inter-island spider boundaries. */
+    lv->do_unwrap = 0;
+    if (n_pup > 0)
+    {
+        lv->unwrap_ord  = (int32_t *) calloc((size_t) n_pup, sizeof(int32_t));
+        lv->unwrap_2d_i = (int32_t *) calloc((size_t) n_pup, sizeof(int32_t));
+        lv->unwrap_ncnt = (uint8_t *) calloc((size_t) n_pup, sizeof(uint8_t));
+        lv->unwrap_nidx =
+            (int32_t *) calloc((size_t) n_pup * PYWFS_FFT_MAX_NBR, sizeof(int32_t));
+        lv->unwrap_n2d =
+            (int32_t *) calloc((size_t) n_pup * PYWFS_FFT_MAX_NBR, sizeof(int32_t));
+        int     *bdist = (int *) malloc((size_t) n_pup * sizeof(int));
+        int     *qbuf  = (int *) malloc((size_t) n_pup * sizeof(int));
+        uint8_t *enq   = (uint8_t *) calloc((size_t) n_pup, sizeof(uint8_t));
+        uint8_t *done  = (uint8_t *) calloc((size_t) n_pup, sizeof(uint8_t));
+        int     *bnext = (int *) malloc((size_t) n_pup * sizeof(int));
+        if (lv->unwrap_ord && lv->unwrap_2d_i && lv->unwrap_ncnt && lv->unwrap_nidx &&
+            lv->unwrap_n2d && bdist && qbuf && enq && done && bnext)
+        {
+            for (int p = 0; p < n_pup; p++) bdist[p] = -1;
+            int qh = 0, qt = 0;
+            for (int p = 0; p < n_pup; p++)
+            {
+                if (lv->nbr_cnt[p] < 4u)
+                {
+                    bdist[p]   = 0;
+                    qbuf[qt++] = p;
+                }
+            }
+            if (qt == 0)
+            {
+                bdist[0]   = 0;
+                qbuf[qt++] = 0;
+            }
+            int max_d = 0;
+            while (qh < qt)
+            {
+                int p = qbuf[qh++];
+                for (int j = 0; j < (int) lv->nbr_cnt[p]; j++)
+                {
+                    int q = lv->nbr_idx[p * PYWFS_FFT_MAX_NBR + j];
+                    if (bdist[q] < 0)
+                    {
+                        int nd   = bdist[p] + 1;
+                        bdist[q] = nd;
+                        if (nd > max_d) max_d = nd;
+                        qbuf[qt++] = q;
+                    }
+                }
+            }
+            for (int p = 0; p < n_pup; p++)
+            {
+                if (bdist[p] < 0) bdist[p] = 0;
+            }
+            int *bhead = (int *) malloc((size_t) (max_d + 1) * sizeof(int));
+            if (bhead != NULL)
+            {
+                int out_k = 0;
+                while (out_k < n_pup)
+                {
+                    int seed   = -1;
+                    int best_d = -1;
+                    for (int p = 0; p < n_pup; p++)
+                    {
+                        if (!done[p] && bdist[p] > best_d)
+                        {
+                            best_d = bdist[p];
+                            seed   = p;
+                        }
+                    }
+                    if (seed < 0) break;
+                    for (int d = 0; d <= max_d; d++) bhead[d] = -1;
+                    bnext[seed]   = -1;
+                    bhead[best_d] = seed;
+                    enq[seed]     = 1u;
+                    int top_d     = best_d;
+                    while (top_d >= 0)
+                    {
+                        while (top_d >= 0 && bhead[top_d] < 0) top_d--;
+                        if (top_d < 0) break;
+                        int p        = bhead[top_d];
+                        bhead[top_d] = bnext[p];
+                        int k        = out_k++;
+                        lv->unwrap_ord[k]  = p;
+                        lv->unwrap_2d_i[k] = lv->pup_2d_i[p];
+                        uint8_t nvis       = 0u;
+                        for (int j = 0; j < (int) lv->nbr_cnt[p]; j++)
+                        {
+                            int q = lv->nbr_idx[p * PYWFS_FFT_MAX_NBR + j];
+                            if (done[q])
+                            {
+                                lv->unwrap_nidx[k * PYWFS_FFT_MAX_NBR + nvis] = q;
+                                lv->unwrap_n2d[k * PYWFS_FFT_MAX_NBR + nvis]  = lv->pup_2d_i[q];
+                                nvis++;
+                            }
+                            else if (!enq[q])
+                            {
+                                int dq    = bdist[q];
+                                bnext[q]  = bhead[dq];
+                                bhead[dq] = q;
+                                enq[q]    = 1u;
+                                if (dq > top_d) top_d = dq;
+                            }
+                        }
+                        lv->unwrap_ncnt[k] = nvis;
+                        done[p]            = 1u;
+                    }
+                }
+                free(bhead);
+            }
+        }
+        free(bdist);
+        free(qbuf);
+        free(enq);
+        free(done);
+        free(bnext);
+    }
+
     /* Allocate 2D-padded work vectors with 1 guard row above and below (branchless U/D loads) */
     size_t gsz          = (size_t) (lv->n_wf + 2) * (size_t) lv->wf_stride + 32u;
     int    goff         = lv->wf_stride;
@@ -769,6 +897,11 @@ static void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->nbr_cnt);
     free(lv->nbr_idx);
     free(lv->lap_deg);
+    free(lv->unwrap_ord);
+    free(lv->unwrap_2d_i);
+    free(lv->unwrap_ncnt);
+    free(lv->unwrap_nidx);
+    free(lv->unwrap_n2d);
     free(lv->act_2d);
     free(lv->amp_2d);
     free(lv->amp2_2d);
@@ -2283,6 +2416,110 @@ static float pywfs_level_compute_chi2(const pywfs_fft_level_t *lv, float ron2, f
     return (n_act > 0) ? (float) (acc / (double) n_act) : 1.0f;
 }
 
+static void pywfs_level_unwrap_compact(const pywfs_fft_level_t *lv, float *phi)
+{
+    if (!lv->do_unwrap || lv->unwrap_ord == NULL || lv->n_pup <= 1)
+    {
+        return;
+    }
+    const int      n_pup = lv->n_pup;
+    const int32_t *ord   = lv->unwrap_ord;
+    const uint8_t *ncnt  = lv->unwrap_ncnt;
+    const int32_t *nidx  = lv->unwrap_nidx;
+    int            n_unw = 0;
+    for (int k = 0; k < n_pup; k++)
+    {
+        int nc = (int) ncnt[k];
+        if (nc <= 0)
+        {
+            continue;
+        }
+        int            p   = ord[k];
+        const int32_t *nb  = nidx + (size_t) k * PYWFS_FFT_MAX_NBR;
+        float          ref = 0.0f;
+        for (int j = 0; j < nc; j++)
+        {
+            ref += phi[nb[j]];
+        }
+        ref /= (float) nc;
+        float d = phi[p] - ref;
+        if (d > 3.14159265f || d < -3.14159265f)
+        {
+            float v = phi[p] - 6.283185307f * roundf(d * 0.159154943f);
+            if (v > 12.0f) v = 12.0f;
+            if (v < -12.0f) v = -12.0f;
+            phi[p] = v;
+            n_unw++;
+        }
+    }
+    if (n_unw > 0)
+    {
+        double msum = 0.0;
+        for (int p = 0; p < n_pup; p++)
+        {
+            msum += (double) phi[p];
+        }
+        float mp = (float) (msum / (double) n_pup);
+        for (int p = 0; p < n_pup; p++)
+        {
+            phi[p] -= mp;
+        }
+    }
+}
+
+#if defined(__AVX512F__)
+static void pywfs_level_unwrap_2d(const pywfs_fft_level_t *lv, float *phi_2d)
+{
+    if (!lv->do_unwrap || lv->unwrap_2d_i == NULL || lv->n_pup <= 1)
+    {
+        return;
+    }
+    const int      n_pup = lv->n_pup;
+    const int32_t *ord2d = lv->unwrap_2d_i;
+    const uint8_t *ncnt  = lv->unwrap_ncnt;
+    const int32_t *n2d   = lv->unwrap_n2d;
+    int            n_unw = 0;
+    for (int k = 0; k < n_pup; k++)
+    {
+        int nc = (int) ncnt[k];
+        if (nc <= 0)
+        {
+            continue;
+        }
+        int            i2d = ord2d[k];
+        const int32_t *nb  = n2d + (size_t) k * PYWFS_FFT_MAX_NBR;
+        float          ref = 0.0f;
+        for (int j = 0; j < nc; j++)
+        {
+            ref += phi_2d[nb[j]];
+        }
+        ref /= (float) nc;
+        float d = phi_2d[i2d] - ref;
+        if (d > 3.14159265f || d < -3.14159265f)
+        {
+            float v = phi_2d[i2d] - 6.283185307f * roundf(d * 0.159154943f);
+            if (v > 12.0f) v = 12.0f;
+            if (v < -12.0f) v = -12.0f;
+            phi_2d[i2d] = v;
+            n_unw++;
+        }
+    }
+    if (n_unw > 0)
+    {
+        double msum = 0.0;
+        for (int p = 0; p < n_pup; p++)
+        {
+            msum += (double) phi_2d[lv->pup_2d_i[p]];
+        }
+        float mp = (float) (msum / (double) n_pup);
+        for (int p = 0; p < n_pup; p++)
+        {
+            phi_2d[lv->pup_2d_i[p]] -= mp;
+        }
+    }
+}
+#endif /* __AVX512F__ */
+
 static inline void pywfs_level_add_reg(
     const pywfs_fft_level_t *lv,
     const float *__restrict x,
@@ -2739,18 +2976,21 @@ static void pywfs_level_solve_avx512_2d(
                 vnc2 = _mm512_fmadd_ps(dvc, dvc, vnc2);
             }
         }
-        float  step_rms = (float) sqrt((double) _mm512_reduce_add_ps(vn2) /
-                                       (double) (n_pup > 0 ? n_pup : 1));
-        float  damp     = (step_rms > 1.5f) ? (1.5f / step_rms) : 1.0f;
-        __m512 vdamp    = _mm512_set1_ps(damp);
-        __m512 vsum     = z0;
+        float        step_rms = (float) sqrt((double) _mm512_reduce_add_ps(vn2) /
+                                             (double) (n_pup > 0 ? n_pup : 1));
+        float        damp     = (step_rms > 1.5f) ? (1.5f / step_rms) : 1.0f;
+        __m512       vdamp    = _mm512_set1_ps(damp);
+        const __m512 vdhi     = _mm512_set1_ps(2.2f);
+        const __m512 vdlo     = _mm512_set1_ps(-2.2f);
+        __m512       vsum     = z0;
         for (int ch = 0; ch < nc; ch++)
         {
             __mmask16 ma = (__mmask16) lv->m_act[ch];
             if (!ma) continue;
             int    off = ch * 16;
-            __m512 nv  = _mm512_fmadd_ps(vdamp, _mm512_load_ps(lv->d_2d + off),
-                                         _mm512_load_ps(lv->phi_2d + off));
+            __m512 sd  = _mm512_mul_ps(vdamp, _mm512_load_ps(lv->d_2d + off));
+            sd         = _mm512_min_ps(vdhi, _mm512_max_ps(vdlo, sd));
+            __m512 nv  = _mm512_add_ps(sd, _mm512_load_ps(lv->phi_2d + off));
             nv         = _mm512_min_ps(vhi12, _mm512_max_ps(vlo12, nv));
             nv         = _mm512_maskz_mov_ps(ma, nv);
             _mm512_store_ps(lv->phi_2d + off, nv);
@@ -2765,6 +3005,7 @@ static void pywfs_level_solve_avx512_2d(
             _mm512_store_ps(lv->phi_2d + off,
                             _mm512_maskz_sub_ps(ma, _mm512_load_ps(lv->phi_2d + off), vmp));
         }
+        pywfs_level_unwrap_2d(lv, lv->phi_2d);
 
         if (do_amp)
         {
@@ -3035,7 +3276,10 @@ static void pywfs_level_solve_ex(
         double mean_ph  = 0.0;
         for (int p = 0; p < n_pup; p++)
         {
-            float v = lv->phi[p] + damp * lv->d_vec[p];
+            float sd = damp * lv->d_vec[p];
+            if (sd > 2.2f) sd = 2.2f;
+            if (sd < -2.2f) sd = -2.2f;
+            float v = lv->phi[p] + sd;
             if (v > 12.0f) v = 12.0f;
             if (v < -12.0f) v = -12.0f;
             lv->phi[p] = v;
@@ -3046,6 +3290,7 @@ static void pywfs_level_solve_ex(
         {
             lv->phi[p] -= mp;
         }
+        pywfs_level_unwrap_compact(lv, lv->phi);
         for (int p = n_pup; p < n_pad; p++)
         {
             lv->phi[p] = 0.0f;
@@ -4300,21 +4545,28 @@ static void pywfs_branch_safe_warmstart(
     const int n_pup = lv->n_pup;
     if (n_pup <= 0) return;
 
-    /* 2 passes of local same-island +-2*pi unwrap */
-    for (int up = 0; up < 2; up++)
+    /* Same-island interior-outward BFS +-2*pi unwrap (fallback to local if no order) */
+    if (lv->unwrap_ord != NULL)
     {
-        for (int p = 0; p < n_pup; p++)
+        pywfs_level_unwrap_compact(lv, phi);
+    }
+    else
+    {
+        for (int up = 0; up < 2; up++)
         {
-            int ncn = lv->nbr_cnt[p];
-            if (ncn <= 0) continue;
-            const int32_t *nb  = lv->nbr_idx + (size_t) p * PYWFS_FFT_MAX_NBR;
-            float          avg = 0.0f;
-            for (int k = 0; k < ncn; k++) avg += phi[nb[k]];
-            avg /= (float) ncn;
-            float d = phi[p] - avg;
-            if (d > 3.14159265f || d < -3.14159265f)
+            for (int p = 0; p < n_pup; p++)
             {
-                phi[p] -= 6.2831853f * roundf(d * 0.15915494f);
+                int ncn = lv->nbr_cnt[p];
+                if (ncn <= 0) continue;
+                const int32_t *nb  = lv->nbr_idx + (size_t) p * PYWFS_FFT_MAX_NBR;
+                float          avg = 0.0f;
+                for (int k = 0; k < ncn; k++) avg += phi[nb[k]];
+                avg /= (float) ncn;
+                float d = phi[p] - avg;
+                if (d > 3.14159265f || d < -3.14159265f)
+                {
+                    phi[p] -= 6.2831853f * roundf(d * 0.15915494f);
+                }
             }
         }
     }
@@ -4565,8 +4817,8 @@ static void pywfs_rnull_solve_avx512_2d(
             double pAp = 0.0;
             for (int p = 0; p < n_pup; p++)
             {
-                int   i2d = lv->pup_2d_i[p];
-                float ap  = lv->Ap_2d[i2d] + rn->w_comp[p];
+                int   i2d      = lv->pup_2d_i[p];
+                float ap       = lv->Ap_2d[i2d] + rn->w_comp[p];
                 lv->Ap_2d[i2d] = ap;
                 pAp += (double) rn->v_comp[p] * (double) ap;
             }
@@ -4652,18 +4904,21 @@ static void pywfs_rnull_solve_avx512_2d(
                 vnc2 = _mm512_fmadd_ps(dvc, dvc, vnc2);
             }
         }
-        float  step_rms = (float) sqrt((double) _mm512_reduce_add_ps(vn2) /
-                                       (double) (n_pup > 0 ? n_pup : 1));
-        float  damp     = (step_rms > 1.5f) ? (1.5f / step_rms) : 1.0f;
-        __m512 vdamp    = _mm512_set1_ps(damp);
-        __m512 vsum     = z0;
+        float        step_rms = (float) sqrt((double) _mm512_reduce_add_ps(vn2) /
+                                             (double) (n_pup > 0 ? n_pup : 1));
+        float        damp     = (step_rms > 1.5f) ? (1.5f / step_rms) : 1.0f;
+        __m512       vdamp    = _mm512_set1_ps(damp);
+        const __m512 vdhi     = _mm512_set1_ps(2.2f);
+        const __m512 vdlo     = _mm512_set1_ps(-2.2f);
+        __m512       vsum     = z0;
         for (int ch = 0; ch < nc; ch++)
         {
             __mmask16 ma = (__mmask16) lv->m_act[ch];
             if (!ma) continue;
             int    off = ch * 16;
-            __m512 nv  = _mm512_fmadd_ps(vdamp, _mm512_load_ps(lv->d_2d + off),
-                                         _mm512_load_ps(lv->phi_2d + off));
+            __m512 sd  = _mm512_mul_ps(vdamp, _mm512_load_ps(lv->d_2d + off));
+            sd         = _mm512_min_ps(vdhi, _mm512_max_ps(vdlo, sd));
+            __m512 nv  = _mm512_add_ps(sd, _mm512_load_ps(lv->phi_2d + off));
             nv         = _mm512_min_ps(vhi12, _mm512_max_ps(vlo12, nv));
             nv         = _mm512_maskz_mov_ps(ma, nv);
             _mm512_store_ps(lv->phi_2d + off, nv);
@@ -4678,6 +4933,7 @@ static void pywfs_rnull_solve_avx512_2d(
             _mm512_store_ps(lv->phi_2d + off,
                             _mm512_maskz_sub_ps(ma, _mm512_load_ps(lv->phi_2d + off), vmp));
         }
+        pywfs_level_unwrap_2d(lv, lv->phi_2d);
 
         if (do_amp)
         {
@@ -4923,7 +5179,10 @@ static void pywfs_rnull_solve_ex(
         double mean_ph  = 0.0;
         for (int p = 0; p < n_pup; p++)
         {
-            float v = lv->phi[p] + damp * lv->d_vec[p];
+            float sd = damp * lv->d_vec[p];
+            if (sd > 2.2f) sd = 2.2f;
+            if (sd < -2.2f) sd = -2.2f;
+            float v = lv->phi[p] + sd;
             if (v > 12.0f) v = 12.0f;
             if (v < -12.0f) v = -12.0f;
             lv->phi[p] = v;
@@ -4931,6 +5190,7 @@ static void pywfs_rnull_solve_ex(
         }
         float mp = (float) (mean_ph / (double) (n_pup > 0 ? n_pup : 1));
         for (int p = 0; p < n_pup; p++) lv->phi[p] -= mp;
+        pywfs_level_unwrap_compact(lv, lv->phi);
         for (int p = n_pup; p < n_pad; p++) lv->phi[p] = 0.0f;
 
         if (do_amp)
@@ -5073,15 +5333,27 @@ static void pywfs_fft_solve_frame_ex(
     const float *pf_del = ctx->pf_del_cur;
 
     pywfs_pool_begin_frame(&ctx->pool);
+    ctx->fine.do_unwrap = 1;
+    if (ctx->has_coarse)
+    {
+        ctx->coarse.do_unwrap = 0;
+    }
 
-    int   do_cold         = (cfg->hotstart_mode == 0 || !ctx->has_prev);
+    float n_lit_w         = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                                ? ctx->rnull.n_det_lit
+                                : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+    float i_bar_w         = flux_f / n_lit_w;
+    int   do_cold         = (cfg->hotstart_mode == 0 || !ctx->has_prev || i_bar_w < 0.5f);
     int   instant_alpha   = (!ctx->has_prev || cfg->alpha_ema_rate >= 0.999f);
     int   solve_amp       = (cfg->solve_amp != 0) ? 1 : 0;
     float lam_lap_amp     = (cfg->lam_lap_amp > 0.0f) ? cfg->lam_lap_amp : 30.0f;
     float lam_l2_amp      = (cfg->lam_l2_amp > 0.0f) ? cfg->lam_l2_amp : 8.0f;
     float gamma_amp       = (cfg->gamma_amp > 0.0f) ? cfg->gamma_amp : 0.95f;
-    float lam_null        = (cfg->lam_null >= 0.0f) ? cfg->lam_null : 0.35f;
-    float lam_l2_rnull    = (cfg->lam_l2 > 0.0f && cfg->lam_l2 < 0.005f) ? cfg->lam_l2 : 0.002f;
+    float ph_per_pup_f    = flux_eff / (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1);
+    float fscale_f        = (ph_per_pup_f > 6.0f) ? sqrtf(ph_per_pup_f / 6.0f) : 1.0f;
+    float lam_null        = ((cfg->lam_null >= 0.0f) ? cfg->lam_null : 0.35f) * fscale_f;
+    float lam_l2_base     = (cfg->lam_l2 > 0.0f && cfg->lam_l2 < 0.005f) ? cfg->lam_l2 : 0.002f;
+    float lam_l2_rnull    = lam_l2_base * fscale_f;
     float chi2_pred       = 0.0f;
     float chi2_final      = 0.0f;
     float alpha_cur       = (cfg->use_alpha && ctx->has_prev) ? ctx->alpha_ema : 0.0f;
@@ -5293,13 +5565,21 @@ static void pywfs_fft_solve_frame_ex(
         }
         chi2_pred = pywfs_level_compute_chi2(&ctx->fine, cfg->ron_e * cfg->ron_e, 0.25f);
 
-        if (cfg->chi2_cold_thr > 0.0f && chi2_pred > cfg->chi2_cold_thr)
+        float n_lit_c = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                            ? ctx->rnull.n_det_lit
+                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+        float i_bar_c     = flux_f / n_lit_c;
+        float c2_cold_eff = (cfg->chi2_cold_thr > 1.0f)
+                                ? (1.0f + (cfg->chi2_cold_thr - 1.0f) * (1.0f + 0.55f * i_bar_c))
+                                : cfg->chi2_cold_thr;
+
+        if (cfg->chi2_cold_thr > 0.0f && chi2_pred > c2_cold_eff)
         {
             do_cold = 1;
         }
         else
         {
-            int check_post = (cfg->chi2_cold_thr > 0.0f && chi2_pred > 0.7f * cfg->chi2_cold_thr);
+            int check_post = (cfg->chi2_cold_thr > 0.0f && chi2_pred > 0.7f * c2_cold_eff);
             if (use_rnull)
             {
                 pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine,
@@ -5321,9 +5601,9 @@ static void pywfs_fft_solve_frame_ex(
             {
                 chi2_final = chi2_pred;
             }
-            alpha_est_valid = (chi2_final < 2.0f);
-            float post_rescue_thr = 0.85f * cfg->chi2_cold_thr;
-            if (post_rescue_thr < 1.8f) post_rescue_thr = 1.8f;
+            alpha_est_valid       = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_c));
+            float post_rescue_thr = 0.85f * c2_cold_eff;
+            if (post_rescue_thr < 2.2f) post_rescue_thr = 2.2f;
             if (check_post && chi2_final > post_rescue_thr)
             {
                 do_cold = 1;
@@ -5348,15 +5628,19 @@ static void pywfs_fft_solve_frame_ex(
 
             float flux_c;
             float alpha_c = (cfg->use_alpha && ctx->coarse.has_i_inc) ? alpha_cur : 0.0f;
-            float lam_c   = use_rnull ? 1.5f : (cfg->lam_lap * 1.5f);
             pywfs_level_pack_y_bin2_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d, ctx->fine.N,
                                        &flux_c);
+            float ph_per_pup_c =
+                flux_c / (float) (ctx->coarse.n_pup > 0 ? ctx->coarse.n_pup : 1);
+            float fscale_c = (ph_per_pup_c > 22.0f) ? (ph_per_pup_c / 22.0f) : 1.0f;
+            float lam_c    = (use_rnull ? 1.5f : (cfg->lam_lap * 1.5f)) * fscale_c;
             memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
             pywfs_level_solve_ex(&ctx->pool, nth_c, &ctx->coarse, flux_c, 2.0f * cfg->ron_e,
-                                 lam_c, cfg->lam_l2 * 1.0f, cfg->n_gn_c, cfg->n_cg_c, 0,
+                                 lam_c, cfg->lam_l2 * fscale_c, cfg->n_gn_c, cfg->n_cg_c, 0,
                                  cfg->use_alpha, instant_alpha, &alpha_c, NULL, 0, 0, lam_lap_amp,
                                  lam_l2_amp);
             pywfs_prolong_c2f(ctx, &ctx->fine);
+            pywfs_level_unwrap_compact(&ctx->fine, ctx->fine.phi);
         }
         else
         {
@@ -5379,7 +5663,7 @@ static void pywfs_fft_solve_frame_ex(
                                  cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final, solve_amp,
                                  skip_amp0, lam_lap_amp, lam_l2_amp);
         }
-        alpha_est_valid = (chi2_final < 2.0f);
+        alpha_est_valid = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_w));
     }
 
     /* Update causal detector-flux transmission EMA (zero extra FFTs!) */
@@ -5403,7 +5687,8 @@ static void pywfs_fft_solve_frame_ex(
     {
         if (instant_alpha)
         {
-            ctx->alpha_ema = (chi2_final < 2.5f) ? alpha_cur : 0.0f;
+            float c2_inst_max = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_w);
+            ctx->alpha_ema    = (chi2_final < c2_inst_max) ? alpha_cur : 0.0f;
         }
         else if (alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
         {
@@ -5477,19 +5762,36 @@ static void pywfs_fft_solve_frame_ex(
         }
     }
 
-    /* Open-loop / severe-shock acquisition guard */
-    if (do_cold && chi2_final > 4.0f)
+    /* Open-loop / severe-shock acquisition guard (flux- and RMS-gated so bright stars
+     * never silently blind high-order PSOL/EOF feedback during closed-loop gusts). */
+    if (do_cold && chi2_final > 6.0f)
     {
-        float severity = (chi2_final - 4.0f) * 0.25f;
-        if (severity > 1.0f)
+        double s2_g = 0.0;
+        for (int p = 0; p < ctx->fine.n_pup; p++)
         {
-            severity = 1.0f;
+            double v = (double) ctx->fine.phi[p];
+            s2_g += v * v;
         }
-        for (int m = 0; m < nm; m++)
+        float phi_rms_g =
+            (ctx->fine.n_pup > 0) ? (float) sqrt(s2_g / (double) ctx->fine.n_pup) : 0.0f;
+        float n_lit_g = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                            ? ctx->rnull.n_det_lit
+                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+        float i_bar_g = flux_f / n_lit_g;
+        float c2_thr  = 1.0f + 5.0f * (1.0f + 0.35f * i_bar_g);
+        if (chi2_final > c2_thr && phi_rms_g > 1.5f)
         {
-            float rm = (float) m * (1.0f / 32.0f);
-            float lp = 1.0f / (1.0f + rm * rm);
-            out_mval_wfs[m] *= (1.0f - severity) + severity * lp;
+            float severity = (chi2_final - c2_thr) * 0.20f;
+            if (severity > 0.70f)
+            {
+                severity = 0.70f;
+            }
+            for (int m = 0; m < nm; m++)
+            {
+                float rm = (float) m * (1.0f / 64.0f);
+                float lp = 1.0f / (1.0f + rm * rm);
+                out_mval_wfs[m] *= (1.0f - severity) + severity * lp;
+            }
         }
     }
 

@@ -74,8 +74,9 @@ static double   p_dm_sign       = -1.0; /* -1 reflective (-4pi/lam), +1 inverted
 static double   p_proj_ridge    = 1e-4;
 static int64_t  p_seg_islands   = 1;
 static int64_t  p_gain_cal      = 1;
-static int64_t  p_null_islands  = 0;
-static uint32_t p_n_inc_samples = 64;
+static int64_t  p_null_islands   = 0;
+static uint32_t p_n_inc_samples  = 64;
+static uint32_t p_fish_blk_nmode = 128;
 
 /* Live FPS calibration telemetry outputs */
 static uint32_t o_n_fft_f     = 0;
@@ -138,6 +139,9 @@ static float    o_cal_sec     = 0.0f;
     X(".n_inc_samples", &p_n_inc_samples, FPTYPE_UINT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "Monte Carlo random-phase samples for incoherent halo template i_inc")                     \
+    X(".fish_blk_nmode", &p_fish_blk_nmode, FPTYPE_UINT32, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "leading DM modes saved in flat-WF output Fisher block mode_fish_blk.fits (0=off)")        \
     X(".out.n_fft_f", &o_n_fft_f, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
       "calibrated fine FFT grid size N")                                                         \
     X(".out.n_pup_f", &o_n_pup_f, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
@@ -1536,30 +1540,65 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     }
     for (int i = 0; i < n_pup_f; i++) w_p[i] /= (w_sum > 1e-18 ? w_sum : 1e-18);
 
-    /* Precompute 4x4 Gaussian DM-to-pupil stencil for each active pupil pixel */
-    int    *st_idx = (int *) calloc((size_t) n_pup_f * 16u, sizeof(int));
-    double *st_w   = (double *) calloc((size_t) n_pup_f * 16u, sizeof(double));
-    int    *st_cnt = (int *) calloc((size_t) n_pup_f, sizeof(int));
-    double  span_x = p_dm_diam * (double) n_wf_f;
-    double  span_y = p_dm_diam * (double) n_wf_f;
-    double  ctr    = 0.5 * (double) (n_wf_f - 1);
-    double  px_x   = span_x / (double) (dmx - 1);
-    double  px_y   = span_y / (double) (dmy - 1);
-    double  x0     = ctr - 0.5 * span_x;
-    double  y0     = ctr - 0.5 * span_y;
-    double  ifc    = p_if_coupling;
+    /* Precompute 4x4 DM-to-pupil stencil (Catmull-Rom if p_if_coupling <= 0, else Gaussian) */
+    int    *st_idx  = (int *) calloc((size_t) n_pup_f * 16u, sizeof(int));
+    double *st_w    = (double *) calloc((size_t) n_pup_f * 16u, sizeof(double));
+    int    *st_cnt  = (int *) calloc((size_t) n_pup_f, sizeof(int));
+    double  span_x  = p_dm_diam * (double) n_wf_f;
+    double  span_y  = p_dm_diam * (double) n_wf_f;
+    double  ctr     = 0.5 * (double) (n_wf_f - 1);
+    double  px_x    = span_x / (double) (dmx - 1);
+    double  px_y    = span_y / (double) (dmy - 1);
+    double  x0      = ctr - 0.5 * span_x;
+    double  y0      = ctr - 0.5 * span_y;
+    int     bicubic = (p_if_coupling <= 0.0) ? 1 : 0;
+    double  ifc     = p_if_coupling;
     if (ifc < 0.005) ifc = 0.005;
     if (ifc > 0.45) ifc = 0.45;
     double g_alpha = -log(ifc);
 
     for (int p = 0; p < n_pup_f; p++)
     {
-        int    jy   = act_yx[p] / n_wf_f;
-        int    ix   = act_yx[p] % n_wf_f;
-        double fy   = ((double) jy - y0) / px_y;
-        double fx   = ((double) ix - x0) / px_x;
-        int    ay0  = (int) floor(fy) - 1;
-        int    ax0  = (int) floor(fx) - 1;
+        int    jy  = act_yx[p] / n_wf_f;
+        int    ix  = act_yx[p] % n_wf_f;
+        double fy  = ((double) jy - y0) / px_y;
+        double fx  = ((double) ix - x0) / px_x;
+        int    ay0 = (int) floor(fy) - 1;
+        int    ax0 = (int) floor(fx) - 1;
+        if (bicubic)
+        {
+            double wy[4];
+            double wx[4];
+            for (int d = 0; d < 4; d++)
+            {
+                double ty = fabs(fy - (double) (ay0 + d));
+                double tx = fabs(fx - (double) (ax0 + d));
+                wy[d]     = (ty < 1.0)
+                                ? (((1.5 * ty - 2.5) * ty) * ty + 1.0)
+                                : ((ty < 2.0) ? ((((-0.5 * ty + 2.5) * ty) - 4.0) * ty + 2.0)
+                                              : 0.0);
+                wx[d]     = (tx < 1.0)
+                                ? (((1.5 * tx - 2.5) * tx) * tx + 1.0)
+                                : ((tx < 2.0) ? ((((-0.5 * tx + 2.5) * tx) - 4.0) * tx + 2.0)
+                                              : 0.0);
+            }
+            int cnt = 0;
+            for (int dy = 0; dy < 4; dy++)
+            {
+                int ay = ay0 + dy;
+                if (ay < 0 || ay >= dmy) continue;
+                for (int dx = 0; dx < 4; dx++)
+                {
+                    int ax = ax0 + dx;
+                    if (ax < 0 || ax >= dmx) continue;
+                    st_idx[p * 16 + cnt] = ay * dmx + ax;
+                    st_w[p * 16 + cnt]   = wy[dy] * wx[dx];
+                    cnt++;
+                }
+            }
+            st_cnt[p] = cnt;
+            continue;
+        }
         double lsum = 0.0;
         for (int dy = 0; dy < 4; dy++)
         {
@@ -1884,6 +1923,9 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     double *rnull_diag    = NULL; /* [n_pup_f] exact diag(R_null) */
     double *mode_fish_tbl = NULL; /* [2 x n_mode]: row0=diag(H_Q), row1=diag(H_Q^-1) */
     double *mode_nvar_m   = NULL; /* [n_mode]: exact unit-flux noise var of output DM modes */
+    double *mode_fish_m   = NULL; /* [n_mode]: exact unit-flux Fisher diag in output DM basis */
+    double *mode_fish_blk = NULL; /* [n_fish_blk x n_fish_blk]: leading output-DM Fisher block */
+    int     n_fish_blk    = 0;
 
     if (n_mode > 0 && n_mode < n_pup_f)
     {
@@ -2170,6 +2212,54 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                                     }
                                     free(A_pq);
                                 }
+                                /* Exact output-DM-mode Fisher F_c = L H_q L^T = (L U^T)(L U^T)^T
+                                 * where L = B_row @ Q_dm^T [n_mode x n_mode] and H_q = U^T U. */
+                                double *L_bq = (double *) calloc((size_t) n_mode * (size_t) n_mode,
+                                                                 sizeof(double));
+                                mode_fish_m  = (double *) calloc((size_t) n_mode, sizeof(double));
+                                if (L_bq != NULL && mode_fish_m != NULL)
+                                {
+                                    cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_mode,
+                                                n_mode, n_pup_f, 1.0, B_row, n_pup_f, Q_dm,
+                                                n_pup_f, 0.0, L_bq, n_mode);
+                                    cblas_dtrmm(CblasRowMajor, CblasRight, CblasUpper, CblasTrans,
+                                                CblasNonUnit, n_mode, n_mode, 1.0, H_q, n_mode,
+                                                L_bq, n_mode);
+                                    for (int m = 0; m < n_mode; m++)
+                                    {
+                                        const double *zr = L_bq + (size_t) m * (size_t) n_mode;
+                                        double        s2 = 0.0;
+                                        for (int k = 0; k < n_mode; k++) s2 += zr[k] * zr[k];
+                                        mode_fish_m[m] = s2;
+                                    }
+                                    if (p_fish_blk_nmode > 0u)
+                                    {
+                                        int nb = ((int) p_fish_blk_nmode < n_mode)
+                                                     ? (int) p_fish_blk_nmode
+                                                     : n_mode;
+                                        mode_fish_blk = (double *) calloc((size_t) nb * (size_t) nb,
+                                                                          sizeof(double));
+                                        if (mode_fish_blk != NULL)
+                                        {
+                                            cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, nb,
+                                                        n_mode, 1.0, L_bq, n_mode, 0.0,
+                                                        mode_fish_blk, nb);
+                                            for (int r = 0; r < nb; r++)
+                                            {
+                                                for (int c = r + 1; c < nb; c++)
+                                                {
+                                                    size_t i_rc = (size_t) r * (size_t) nb +
+                                                                  (size_t) c;
+                                                    size_t i_cr = (size_t) c * (size_t) nb +
+                                                                  (size_t) r;
+                                                    mode_fish_blk[i_cr] = mode_fish_blk[i_rc];
+                                                }
+                                            }
+                                            n_fish_blk = nb;
+                                        }
+                                    }
+                                }
+                                free(L_bq);
                                 /* Invert H_q in-place for exact diag(H_q^-1) -> mode_fish_tbl[n_mode..] */
                                 if (LAPACKE_dpotri(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_mode,
                                                    H_q, (lapack_int) n_mode) == 0)
@@ -2287,12 +2377,24 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
             snprintf(path, sizeof(path), "%s/mode_nvar.fits", p_outcaldir);
             err |= save_fits_f32(path, mode_nvar_m, n_mode, 1);
         }
+        if (mode_fish_m != NULL)
+        {
+            snprintf(path, sizeof(path), "%s/mode_fish_m.fits", p_outcaldir);
+            err |= save_fits_f32(path, mode_fish_m, n_mode, 1);
+        }
+        if (mode_fish_blk != NULL && n_fish_blk > 0)
+        {
+            snprintf(path, sizeof(path), "%s/mode_fish_blk.fits", p_outcaldir);
+            err |= save_fits_f32(path, mode_fish_blk, n_fish_blk, n_fish_blk);
+        }
     }
     free(Q_dm);
     free(B_null);
     free(rnull_diag);
     free(mode_fish_tbl);
     free(mode_nvar_m);
+    free(mode_fish_m);
+    free(mode_fish_blk);
 
     /* Direct DM-to-mode ZPO projection cube dm2m [dmx x dmy x n_mode]:
      * dm2m[m, a] = sum_p P_row[m, p] * (dm_scale * st_w[p, a]), matching pyWFSfft exact response
@@ -2362,12 +2464,13 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                 "  \"rnull_nullity\": %.3e,\n"
                 "  \"cond_h_dm\": %.3e,\n"
                 "  \"min_h_dm\": %.3e,\n"
+                "  \"n_fish_blk\": %d,\n"
                 "  \"calib_sec\": %.3f\n"
                 "}\n",
                 n_f, n_wf_f, n_pup_f, n_c, n_wf_c, n_pup_c, n_mode, n_isl_f, p_lambda_um, dmx, dmy,
                 p_dm_diam, p_if_coupling, p_plate_k2, p_plate_k4, sep_x, sep_y, p_fstop_frac,
                 corr_flat_f, corr_flat_c, g_min, g_med, g_max, p_null_islands ? n_isl_f : 0,
-                has_rnull, n_null, rnull_err, rnull_nullity, cond_h_dm, min_h_dm, dt_s);
+                has_rnull, n_null, rnull_err, rnull_nullity, cond_h_dm, min_h_dm, n_fish_blk, dt_s);
         fclose(fp);
     }
 

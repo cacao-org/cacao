@@ -13,7 +13,8 @@ set(INCLUDEFILES
     pyramidWFStools.h
     pyrwfs_tlm_core.h
     pywfs_fft_avx512.h
-    pywfs_fft_core.h)
+    pywfs_fft_core.h
+    pywfs_fft_fisher.h)
 
 file(GLOB_RECURSE SCRIPTS LIST_DIRECTORIES false "scripts/*")
 list(FILTER SCRIPTS EXCLUDE REGEX "/\\..+")

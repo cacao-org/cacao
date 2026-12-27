@@ -9,7 +9,7 @@ live/offline telemetry tools for `cacao`.
 | Layer | File(s) | Purpose |
 | :--- | :--- | :--- |
 | Pure-C telemetry core | `pyrwfs_tlm_core.h` | Zero-milk-dependency single-pass packed-zone flux budget, single-frame & temporal-variance 4-pupil geometry detector (`pyrwfs_detect_pupils_cube`), soft-Sobel 6-DOF pupil registration, bilinear 4-pupil gather (`Isum`, `Sx`, `Sy`), scintillation, curl/div, LWE |
-| Pure-C FFT-GN solver core | `pywfs_fft_core.h`, `pywfs_fft_avx512.h` | Allocation-free multi-threaded C11 Cal-FFT-GN solver: 16-lane AVX-512 3-stage Stockham 2D FFTs (`N in {48, 60, 64, 80, 96, 120, 128, 160}`) with automatic portable `FFTW3F` fallback for any other even `N` or non-AVX-512 CPUs; spider-aware Laplacian; exact Poisson-RON Fisher weighting; joint incoherent halo tracking; Cold TURBO + PSOL/EOF Hot-Start RTI + `chi2` rescue |
+| Pure-C FFT-GN solver core | `pywfs_fft_core.h`, `pywfs_fft_avx512.h`, `pywfs_fft_fisher.h` | Allocation-free multi-threaded C11 Cal-FFT-GN solver: 16-lane AVX-512 3-stage Stockham 2D FFTs (`N in {48, 60, 64, 80, 96, 120, 128, 160}`) with automatic portable `FFTW3F` fallback for any other even `N` or non-AVX-512 CPUs; spider-aware Laplacian; exact Poisson-RON Fisher weighting; joint incoherent halo tracking; Cold TURBO + PSOL/EOF Hot-Start RTI + `chi2` rescue; unregularized modal Fisher diagonal + async live nonlinear Fisher block engine (`wfsFishDiag`, `wfsFishBlk`) |
 | C FPS unit (calibration) | `pyWFSfftcal.c` (`cacao-fpsexec-pywfsfftcal`) | Instrument-independent C11/LAPACKE/FFTW3 calibration compute unit that processes standard CACAO calibration artifacts (`wfsref`, `CMmodesDM`, optional `pup`/`nomgeom`/`wfsmask`/`CMmodesWFS`) into the external FITS calibration directory (`outcaldir`) |
 | C FPS unit (real-time recon) | `pyWFSfft.c` (`cacao-fpsexec-pywfsfft`) | Drop-in real-time nonlinear Fourier-optics replacement for `wfs2cmodeval-<N>`: reads dark-sub `aol<N>_imWFS0` and external `caldir`, publishes `aol<N>_modevalWFS` (+ optional 2D `outphi`) |
 | C FPS unit (telemetry) | `pyWFStlm.c` (`cacao-fpsexec-pyrwfstlm`) | Live 2D stream & offline 3D cube telemetry engine publishing `<p>_tlm`, `<p>_pupgeom`, `<p>_pupdof`, and registered 2D maps |
@@ -49,8 +49,10 @@ the same 4-stage CACAO pipeline:
    - Optional coarse 2x2 level (`N/2 x N/2`, generated whenever `N % 4 == 0`):
      `pup_amp_c.fits`, `pup_mask_c.fits`, `mfoc_re_c.fits`, `mfoc_im_c.fits`, `pg_c.fits`,
      `i_inc_c.fits`.
-   - Modal operators: `p2m.fits` (`[n_mode, n_pup_f]` phase-to-DM-mode projector) and
-     `m2p.fits` (`[n_mode, n_pup_f]` DM-mode-to-phase synthesis basis), plus `cal_meta.json`.
+   - Modal operators: `p2m.fits` (`[n_mode, n_pup_f]` phase-to-DM-mode projector),
+     `m2p.fits` (`[n_mode, n_pup_f]` DM-mode-to-phase synthesis basis), `mode_fish_m.fits`
+     (`[n_mode]` unit-flux output-DM Fisher diagonal), `mode_fish_blk.fits`
+     (`[n_fish_blk, n_fish_blk]` unit-flux leading output-DM Fisher block), plus `cal_meta.json`.
 4. **Run real-time reconstruction** (`cacao-fpsexec-pywfsfft` / `pyrwfs.fft_start`):
    ```bash
    cacao-pyrwfs-fft .loop=1 .caldir=../conf/pywfsfft .nthreads=4 .hotstart_mode=2

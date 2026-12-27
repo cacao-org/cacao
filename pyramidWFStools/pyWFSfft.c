@@ -33,6 +33,7 @@
 
 #include "pyramidWFStools.h"
 #include "pywfs_fft_core.h"
+#include "pywfs_fft_fisher.h"
 
 /* ================================================================
  * 1.  LOCAL PARAMETER VARIABLES
@@ -43,6 +44,8 @@ static char     p_inwfs[FUNCTION_PARAMETER_STRMAXLEN]      = "aol1_imWFS0";
 static char     p_outcoeff[FUNCTION_PARAMETER_STRMAXLEN]   = "aol1_modevalWFS";
 static char     p_outrecgain[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_outrecvar[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char     p_outfishdiag[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     p_outfishblk[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char     p_outphi[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_outamp[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_indm[FUNCTION_PARAMETER_STRMAXLEN]       = "";
@@ -85,19 +88,28 @@ static int64_t  p_flux_conserve     = 1;
 static float    p_alpha_ema         = 0.04f;
 static uint32_t p_gemv_prec         = 1;
 static uint32_t p_spin_us           = 2000;
+static int32_t  p_fish_mode         = 0; /* 0=static, 1=async live coarse, 2=async live fine */
+static uint32_t p_fish_nmode        = 64;
+static uint32_t p_fish_nthreads     = 4;
+static int32_t  p_fish_base_cpu     = -1;
+static uint32_t p_fish_nprobe       = 16;
+static uint32_t p_fish_stride       = 1;
 static int64_t  p_reset             = 0;
 
 /* Live FPS output telemetry */
-static uint64_t o_nframes     = 0;
-static uint64_t o_n_cold      = 0;
-static float    o_chi2_pred   = 0.0f;
-static float    o_chi2        = 0.0f;
-static float    o_rms_rad     = 0.0f;
-static float    o_scint_rms   = 0.0f;
-static float    o_flux_ph     = 0.0f;
-static float    o_coh_sr      = 1.0f;
-static float    o_recgain_med = 1.0f;
-static float    o_dt_us       = 0.0f;
+static uint64_t o_nframes      = 0;
+static uint64_t o_n_cold       = 0;
+static float    o_chi2_pred    = 0.0f;
+static float    o_chi2         = 0.0f;
+static float    o_rms_rad      = 0.0f;
+static float    o_scint_rms    = 0.0f;
+static float    o_flux_ph      = 0.0f;
+static float    o_coh_sr       = 1.0f;
+static float    o_recgain_med  = 1.0f;
+static float    o_dt_us        = 0.0f;
+static uint64_t o_fish_updates = 0;
+static float    o_fish_dt_us   = 0.0f;
+static float    o_fish_og_med  = 1.0f;
 
 #define FPS_PARAMS_PYWFSFFT(X)                                                                   \
     X(".AOloopindex", &p_loopindex, FPTYPE_UINT32, 0,                                            \
@@ -110,6 +122,12 @@ static float    o_dt_us       = 0.0f;
       "optional live reconstructor modal transfer stream (e.g. aolN_wfsRecGain)")                \
     X(".outrecvar", p_outrecvar, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
       "optional live single-frame Fisher noise variance stream (e.g. aolN_wfsRecVar)")           \
+    X(".outfishdiag", p_outfishdiag, FPTYPE_STREAMNAME, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "optional unregularized live modal Fisher diagonal stream (e.g. aolN_wfsFishDiag)")        \
+    X(".outfishblk", p_outfishblk, FPTYPE_STREAMNAME, 0,                                         \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "optional unregularized modal Fisher block stream [fish_nmode^2] (e.g. aolN_wfsFishBlk)")  \
     X(".outphi", p_outphi, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "optional 2D reconstructed pupil phase stream [rad]")                                      \
     X(".outamp", p_outamp, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
@@ -210,6 +228,22 @@ static float    o_dt_us       = 0.0f;
     X(".spin_us", &p_spin_us, FPTYPE_UINT32, 0,                                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "worker pool inter-frame spin window [us] before sleep (0=immediate sleep)")               \
+    X(".fish_mode", &p_fish_mode, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
+      "Fisher matrix mode: 0=static flat-WF scaled, 1=async live coarse, 2=async live fine")     \
+    X(".fish_nmode", &p_fish_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
+      "coupled leading modes M_lo for Fisher block stream (default 64, max 256)")                \
+    X(".fish_nthreads", &p_fish_nthreads, FPTYPE_UINT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "background worker threads for async live Fisher (fish_mode=1 or 2)")                      \
+    X(".fish_base_cpu", &p_fish_base_cpu, FPTYPE_INT32, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "base CPU for Fisher worker pinning (-1=auto offset from RTI, -2=none)")                   \
+    X(".fish_nprobe", &p_fish_nprobe, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "fine-grid radial optical-gain probe modes for m >= fish_nmode (0=off)")                   \
+    X(".fish_stride", &p_fish_stride, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "min frame stride between async Fisher snapshot submissions")                              \
     X(".reset", &p_reset, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,               \
       "reset hot-start phase memory")                                                            \
     X(".out.nframes", &o_nframes, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,     \
@@ -232,7 +266,13 @@ static float    o_dt_us       = 0.0f;
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
       "median live reconstructor modal transfer H_reg (1.0 when R_mod=0)")                       \
     X(".out.dt_us", &o_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,        \
-      "EMA per-frame solve wall time [us]")
+      "EMA per-frame solve wall time [us]")                                                      \
+    X(".out.fish_updates", &o_fish_updates, FPTYPE_UINT64, 0,                                    \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "completed async live Fisher matrix updates")     \
+    X(".out.fish_dt_us", &o_fish_dt_us, FPTYPE_FLOAT32, 0,                                       \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "EMA async live Fisher wall compute time [us]")   \
+    X(".out.fish_og_med", &o_fish_og_med, FPTYPE_FLOAT32, 0,                                     \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "median live Fisher optical gain vs flat-WF")
 
 MILK_PARAMS_DEFINE(pyWFSfft, FPS_PARAMS_PYWFSFFT);
 
@@ -598,8 +638,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     IMGID img_out = stream_connect_create_2Df32(p_outcoeff, (uint32_t) ctx.n_mode, 1u);
 
     /* Optional live reconstructor modal gain & Fisher noise variance streams */
-    IMGID img_recgain = { .ID = -1 };
-    IMGID img_recvar  = { .ID = -1 };
+    IMGID img_recgain  = { .ID = -1 };
+    IMGID img_recvar   = { .ID = -1 };
+    IMGID img_fishdiag = { .ID = -1 };
+    IMGID img_fishblk  = { .ID = -1 };
     if (p_outrecgain[0] != '\0')
     {
         img_recgain = stream_connect_create_2Df32(p_outrecgain, (uint32_t) ctx.n_mode, 1u);
@@ -609,6 +651,85 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     if (p_outrecvar[0] != '\0')
     {
         img_recvar = stream_connect_create_2Df32(p_outrecvar, (uint32_t) ctx.n_mode, 1u);
+    }
+
+    const int want_fisher = (p_outfishdiag[0] != '\0' || p_outfishblk[0] != '\0');
+    int       fish_blk_dim = (p_fish_nmode > 0u) ? (int) p_fish_nmode : 64;
+    if (fish_blk_dim > ctx.n_mode) fish_blk_dim = ctx.n_mode;
+    if (fish_blk_dim > PYWFS_FISH_MAX_BLK) fish_blk_dim = PYWFS_FISH_MAX_BLK;
+
+    if (p_outfishdiag[0] != '\0')
+    {
+        img_fishdiag = stream_connect_create_2Df32(p_outfishdiag, (uint32_t) ctx.n_mode, 1u);
+    }
+    if (p_outfishblk[0] != '\0')
+    {
+        img_fishblk = stream_connect_create_2Df32(p_outfishblk, (uint32_t) fish_blk_dim,
+                                                  (uint32_t) fish_blk_dim);
+    }
+
+    pywfs_fisher_t fisher;
+    memset(&fisher, 0, sizeof(fisher));
+    if (want_fisher)
+    {
+        char   fpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
+        float *cal_fm  = NULL;
+        float *cal_fb  = NULL;
+        float *m2p_all = NULL;
+        long   fmx = 0, fmy = 0, fbx = 0, fby = 0, m2x = 0, m2y = 0;
+        int    has_fm = 0, fb_dim = 0;
+
+        snprintf(fpath, sizeof(fpath), "%s/mode_fish_m.fits", p_caldir);
+        if (access(fpath, R_OK) == 0)
+        {
+            cal_fm = pywfs_load_fits_f32(fpath, &fmx, &fmy);
+            if (cal_fm != NULL && fmx * fmy >= ctx.n_mode) has_fm = 1;
+            else { free(cal_fm); cal_fm = NULL; }
+        }
+        snprintf(fpath, sizeof(fpath), "%s/mode_fish_blk.fits", p_caldir);
+        if (access(fpath, R_OK) == 0)
+        {
+            cal_fb = pywfs_load_fits_f32(fpath, &fbx, &fby);
+            if (cal_fb != NULL && fbx == fby && fbx > 0) fb_dim = (int) fbx;
+            else { free(cal_fb); cal_fb = NULL; }
+        }
+        if (p_fish_mode >= 1)
+        {
+            snprintf(fpath, sizeof(fpath), "%s/m2p.fits", p_caldir);
+            if (access(fpath, R_OK) == 0)
+            {
+                m2p_all = pywfs_load_fits_f32(fpath, &m2x, &m2y);
+                if (m2p_all != NULL && (m2x != ctx.fine.n_pup || m2y != ctx.n_mode))
+                {
+                    free(m2p_all);
+                    m2p_all = NULL;
+                }
+            }
+        }
+
+        int eff_fish_cpu = p_fish_base_cpu;
+        if (eff_fish_cpu == -1 && p_fish_nthreads > 1u)
+        {
+            long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+            int  cand  = 64 + (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * 16u);
+            if (ncpus >= 96L && cand + (int) p_fish_nthreads <= (int) ncpus)
+            {
+                eff_fish_cpu = cand;
+            }
+            else
+            {
+                eff_fish_cpu = -2;
+            }
+        }
+        if (pywfs_fisher_init(&fisher, &ctx, p_fish_mode, fish_blk_dim, (int) p_fish_nprobe,
+                              (int) p_fish_nthreads, eff_fish_cpu, cal_fm, has_fm, cal_fb, fb_dim,
+                              m2p_all, (img_fishblk.ID != -1) ? img_fishblk.im : NULL) != 0)
+        {
+            fprintf(stderr, "[pyWFSfft] WARNING: Fisher engine init failed; disabling Fisher\n");
+        }
+        free(cal_fm);
+        free(cal_fb);
+        free(m2p_all);
     }
 
     /* Optional 2D phase and beam amplitude streams */
@@ -638,8 +759,15 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     float *wfs_copy = (float *) pywfs_aligned_calloc((size_t) ctx.fine.N * (size_t) ctx.fine.N,
                                                      sizeof(float));
     float *out_buf     = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
-    float *recgain_buf = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
-    float *recvar_buf  = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
+    float *recgain_buf  = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
+    float *recvar_buf   = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
+    float *fishdiag_buf = (img_fishdiag.ID != -1)
+                              ? (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float))
+                              : NULL;
+    float *fishblk_buf  = (img_fishblk.ID != -1 && fisher.active && fisher.mode == 0)
+                              ? (float *) pywfs_aligned_calloc(
+                                    (size_t) fisher.n_blk * (size_t) fisher.n_blk, sizeof(float))
+                              : NULL;
     float *phi_2d      = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
                                                         sizeof(float));
     float *amp_2d   = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
@@ -651,9 +779,12 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     o_chi2      = 0.0f;
     o_rms_rad   = 0.0f;
     o_scint_rms = 0.0f;
-    o_flux_ph     = 0.0f;
-    o_recgain_med = 1.0f;
-    o_dt_us       = 0.0f;
+    o_flux_ph      = 0.0f;
+    o_recgain_med  = 1.0f;
+    o_dt_us        = 0.0f;
+    o_fish_updates = 0u;
+    o_fish_dt_us   = 0.0f;
+    o_fish_og_med  = 1.0f;
 
     MILK_PROCINFO_INIT(self)
     MILK_PROCINFO_LOOPSTART(self)
@@ -794,6 +925,25 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             memcpy(img_recvar.im->array.F, recvar_buf, (size_t) ctx.n_mode * sizeof(float));
             processinfo_update_output_stream(processinfo, img_recvar.im, img_wfs.im);
         }
+        if (fisher.active && (fishdiag_buf != NULL || fishblk_buf != NULL))
+        {
+            pywfs_fisher_eval_rt(&fisher, stats.flux_ph, stats.coh_sr, p_ron_e, fishdiag_buf,
+                                 fishblk_buf);
+            if (fishdiag_buf != NULL)
+            {
+                img_fishdiag.md->write = 1;
+                memcpy(img_fishdiag.im->array.F, fishdiag_buf,
+                       (size_t) ctx.n_mode * sizeof(float));
+                processinfo_update_output_stream(processinfo, img_fishdiag.im, img_wfs.im);
+            }
+            if (fishblk_buf != NULL)
+            {
+                img_fishblk.md->write = 1;
+                memcpy(img_fishblk.im->array.F, fishblk_buf,
+                       (size_t) fisher.n_blk * (size_t) fisher.n_blk * sizeof(float));
+                processinfo_update_output_stream(processinfo, img_fishblk.im, img_wfs.im);
+            }
+        }
 
         /* Apply optional modal zero-point offset (exact analogue of acquWFS.WFSzpogain * wfszpo) */
         if (img_mzpo.ID != -1 && img_mzpo.md->datatype == _DATATYPE_FLOAT &&
@@ -814,6 +964,22 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         img_out.md->write = 1;
         memcpy(img_out.im->array.F, out_buf, (size_t) ctx.n_mode * sizeof(float));
         processinfo_update_output_stream(processinfo, img_out.im, img_wfs.im);
+
+        /* Non-blocking snapshot handoff for async live Fisher worker (AFTER modevalWFS!) */
+        if (fisher.active && fisher.mode >= 1)
+        {
+            uint32_t fstr = (p_fish_stride > 0u) ? p_fish_stride : 1u;
+            if ((o_nframes % (uint64_t) fstr) == 0u)
+            {
+                float alpha_snap = (1.0f - stats.coh_sr > 0.0f) ? (1.0f - stats.coh_sr) : 0.0f;
+                pywfs_fisher_submit_snapshot(&fisher, ctx.fine.phi, ctx.fine.chi,
+                                             (int) p_solve_amp, stats.flux_ph, alpha_snap, p_ron_e,
+                                             o_nframes);
+            }
+            o_fish_updates = __atomic_load_n(&fisher.n_updates, __ATOMIC_RELAXED);
+            o_fish_dt_us   = pywfs_fish_load_f32(&fisher.dt_us_ema_bits);
+            o_fish_og_med  = pywfs_fish_load_f32(&fisher.og_med_bits);
+        }
 
         /* Optional 2D phase output */
         if (p_pub_phi && img_phi.ID != -1)
@@ -880,6 +1046,13 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     }
     MILK_PROCINFO_END(self)
 
+    /* Drain in-flight async Fisher snapshot before syncing final FPS outputs */
+    if (fisher.active)
+    {
+        pywfs_fisher_drain(&fisher, &o_fish_updates, &o_fish_dt_us, &o_fish_og_med);
+        pywfs_fisher_free(&fisher);
+    }
+
     if (dcfpsptr != NULL)
     {
         fpsresync_modvar_to_fps(dcfpsptr, dcfpsbindings, dcfpsnbindings);
@@ -889,6 +1062,8 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     free(out_buf);
     free(recgain_buf);
     free(recvar_buf);
+    free(fishdiag_buf);
+    free(fishblk_buf);
     free(phi_2d);
     free(amp_2d);
     pywfs_ctx_free(&ctx);

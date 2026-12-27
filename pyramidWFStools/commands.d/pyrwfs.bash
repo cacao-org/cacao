@@ -517,6 +517,7 @@ pyrwfs.fftcal() {
           'gain_cal:bool=1:empirical small-signal Jacobian gain calibration against cmwfs' \
           'null_islands:bool=0:oblique island-piston nulling in p2m' \
           'n_inc_samples:int=64:Monte Carlo samples for super-Nyquist halo template i_inc' \
+          'fish_blk_nmode:int=128:leading modes in flat-WF Fisher block (0=off)' \
           'fpsname:str=:optional FPS unit name (default pywfsfftcal-<seq>)' -- "$@"
 
     local _seq=$((++__PYRWFS_SEQ))
@@ -550,6 +551,7 @@ pyrwfs.fftcal() {
         ".gain_cal=${_gc_s}"
         ".null_islands=${_ni_s}"
         ".n_inc_samples=${n_inc_samples}"
+        ".fish_blk_nmode=${fish_blk_nmode}"
     )
     if [[ -n "${pup}" ]]; then
         __pyrwfs_short_path _sp "${pup}" _links || { __pyrwfs_cleanup_links _links; return 1; }
@@ -583,6 +585,13 @@ pyrwfs.fft_start() {
           'outcoeff:str=:output modal WFS stream (default aol<loop>_modevalWFS)' \
           'outrecgain:str=:optional live reconstructor modal transfer stream (default aol<loop>_wfsRecGain)' \
           'outrecvar:str=:optional live Fisher noise variance stream (default aol<loop>_wfsRecVar)' \
+          'outfishdiag:str=:optional unregularized live Fisher diagonal stream (empty=off)' \
+          'outfishblk:str=:optional unregularized Fisher block stream (empty=off)' \
+          'fish_mode:int=0:Fisher mode (0=static flat-WF, 1=async live coarse, 2=async live fine)' \
+          'fish_nmode:int=64:coupled leading modes M_lo for Fisher block stream' \
+          'fish_nthreads:int=4:background threads for async live Fisher (fish_mode=1 or 2)' \
+          'fish_nprobe:int=16:fine-grid radial OG probe modes for m >= fish_nmode (0=off)' \
+          'fish_stride:int=1:min frame stride between async Fisher snapshot submissions' \
           'trigger:str=:optional trigger stream (default aol<loop>_imWFS2 if present)' \
           'outphi:str=:optional 2D reconstructed phase stream (default aol<loop>_fft_phi)' \
           'outamp:str=:optional 2D reconstructed beam amplitude stream (default aol<loop>_fft_amp)' \
@@ -645,6 +654,13 @@ pyrwfs.fft_start() {
         ".outcoeff=${_out}"
         ".outrecgain=${_rg}"
         ".outrecvar=${_rv}"
+        ".outfishdiag=${outfishdiag}"
+        ".outfishblk=${outfishblk}"
+        ".fish_mode=${fish_mode}"
+        ".fish_nmode=${fish_nmode}"
+        ".fish_nthreads=${fish_nthreads}"
+        ".fish_nprobe=${fish_nprobe}"
+        ".fish_stride=${fish_stride}"
         ".outphi=${_phi}"
         ".outamp=${_amp}"
         ".indm=${_dm}"
