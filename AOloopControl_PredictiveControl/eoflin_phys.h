@@ -84,6 +84,8 @@ extern "C"
         uint64_t cum_frames[EOFPF_REG_MAX_K];
         uint32_t n_assigns[EOFPF_REG_MAX_K];
         uint64_t first_frame[EOFPF_REG_MAX_K];
+        uint32_t last_visit[EOFPF_REG_MAX_K];
+        uint32_t visit_seq;
         double  *G[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*D_blk] per anchor */
         double  *R[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*b_blk] per anchor */
         size_t         *g_off; /* [nblocks] offset into G[k] */
@@ -176,6 +178,10 @@ extern "C"
                                     double                 *w_tot_out);
     void eofpf_gram_set_scales(EOFPF_GRAM_STATE *gs, const double scales[EOFPF_REG_DIM]);
     void eofpf_gram_set_anchor_mode(EOFPF_GRAM_STATE *gs, uint32_t anchor, uint8_t mode);
+    uint32_t eofpf_gram_select_anchor_mode(EOFPF_GRAM_STATE *gs,
+                                           const double      desc_now[EOFPF_REG_DIM],
+                                           double            rlim,
+                                           uint8_t           cur_mode);
     void eofpf_gram_compute_xfer(EOFPF_GRAM_STATE *gs,
                                  double            reg_rel,
                                  double            min_w_eff,

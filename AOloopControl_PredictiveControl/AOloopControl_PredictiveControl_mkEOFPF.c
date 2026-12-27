@@ -2124,11 +2124,12 @@ static void compute_chunk_descriptor(const float            *hist_fm,
     {
         if (act_shift_fac > 0.0)
         {
-            /* Dimensionless actuator-crossing shift: v * tau_lat / d_act [actuators] + ln(RMS_mid) */
+            /* Dimensionless actuator-crossing shift: v * tau_lat / d_act [actuators] + 0.1*ln(RMS_mid)
+             * (0.10 factor keeps wind shift primary and prevents gust/petal spikes from collapsing memory) */
             desc_out[0] = phys->vbar_x * act_shift_fac;
             desc_out[1] = phys->vbar_y * act_shift_fac;
             desc_out[2] = phys->v_std * act_shift_fac;
-            desc_out[3] = l_mid;
+            desc_out[3] = 0.10 * l_mid;
         }
         else
         {
@@ -3195,8 +3196,8 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             uint32_t n_chunk = (c_t1 > inc_t0) ? (c_t1 - inc_t0) : 0u;
             if (n_chunk >= 4u)
             {
-                uint32_t anc = eofpf_gram_select_anchor(&gstate, desc_now, (double) p_regime_rlim);
-                eofpf_gram_set_anchor_mode(&gstate, anc, cur_desc_mode);
+                uint32_t anc = eofpf_gram_select_anchor_mode(&gstate, desc_now,
+                                                             (double) p_regime_rlim, cur_desc_mode);
                 double   dec = (p_gram_halflife > 1.0f)
                                    ? pow(0.5, (double) n_chunk / (double) p_gram_halflife)
                                    : 1.0;
@@ -3323,7 +3324,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 int32_t pre_merge_k = (int32_t) gstate.cur_k;
                 if (gstate.k_used >= 2u)
                 {
-                    double min_w_xf = 512.0;
+                    double min_w_xf = 1024.0;
                     eofpf_gram_compute_xfer(&gstate, (double) p_reglambda, min_w_xf,
                                             (double) p_regime_merge_tau);
                     if (p_regime_metric_adapt != 0 && gstate.k_used >= 4u)

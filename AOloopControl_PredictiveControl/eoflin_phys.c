@@ -1306,41 +1306,112 @@ uint32_t eofpf_gram_select_anchor(EOFPF_GRAM_STATE *gs,
             gs->k_used = 1u;
             memcpy(gs->desc[0], desc_now, sizeof(double) * EOFPF_REG_DIM);
         }
-        gs->cur_k = 0u;
+        gs->cur_k         = 0u;
+        gs->last_visit[0] = ++gs->visit_seq;
         return 0u;
     }
     if (gs->k_used == 0u)
     {
         gs->k_used = 1u;
         memcpy(gs->desc[0], desc_now, sizeof(double) * EOFPF_REG_DIM);
-        gs->cur_k = 0u;
+        gs->cur_k         = 0u;
+        gs->last_visit[0] = ++gs->visit_seq;
         return 0u;
     }
-    uint32_t best_k  = 0u;
-    double   best_d2 = desc_dist2_scaled(gs, desc_now, gs->desc[0]);
-    for (uint32_t k = 1u; k < gs->k_used; k++)
+    return eofpf_gram_select_anchor_mode(gs, desc_now, rlim, gs->desc_mode[0]);
+}
+
+static void eofpf_gram_compact_drop(EOFPF_GRAM_STATE *gs, uint32_t drop_k);
+
+uint32_t eofpf_gram_select_anchor_mode(EOFPF_GRAM_STATE *gs,
+                                       const double      desc_now[EOFPF_REG_DIM],
+                                       double            rlim,
+                                       uint8_t           cur_mode)
+{
+    if (gs->k_max <= 1u)
     {
+        if (gs->k_used == 0u || gs->desc_mode[0] != cur_mode)
+        {
+            gs->k_used       = 1u;
+            gs->desc_mode[0] = cur_mode;
+            memcpy(gs->desc[0], desc_now, sizeof(double) * EOFPF_REG_DIM);
+        }
+        gs->cur_k         = 0u;
+        gs->last_visit[0] = ++gs->visit_seq;
+        return 0u;
+    }
+    if (gs->k_used == 0u)
+    {
+        gs->k_used       = 1u;
+        gs->desc_mode[0] = cur_mode;
+        memcpy(gs->desc[0], desc_now, sizeof(double) * EOFPF_REG_DIM);
+        gs->cur_k         = 0u;
+        gs->last_visit[0] = ++gs->visit_seq;
+        return 0u;
+    }
+
+    /* Search ONLY anchors sharing cur_mode so modal-bootstrap (mode 0) and wind/external
+     * descriptors (mode >= 1) never mix in incompatible coordinate spaces. */
+    int32_t best_k  = -1;
+    double  best_d2 = 1.0e30;
+    for (uint32_t k = 0u; k < gs->k_used; k++)
+    {
+        if (gs->desc_mode[k] != cur_mode)
+        {
+            continue;
+        }
         double d2 = desc_dist2_scaled(gs, desc_now, gs->desc[k]);
         if (d2 < best_d2)
         {
             best_d2 = d2;
-            best_k  = k;
+            best_k  = (int32_t) k;
         }
     }
-    if (best_d2 > rlim * rlim && gs->k_used < gs->k_max)
+
+    if (best_k < 0 || best_d2 > rlim * rlim)
     {
-        uint32_t nk = gs->k_used++;
-        memcpy(gs->desc[nk], desc_now, sizeof(double) * EOFPF_REG_DIM);
-        gs->cur_k = nk;
-        return nk;
+        /* If library is full and a stale mode-0 bootstrap orphan exists, evict it to make room. */
+        if (gs->k_used >= gs->k_max && cur_mode >= 1u)
+        {
+            for (uint32_t k = 0u; k < gs->k_used; k++)
+            {
+                if (gs->desc_mode[k] == 0u)
+                {
+                    eofpf_gram_compact_drop(gs, k);
+                    gs->n_merges++;
+                    break;
+                }
+            }
+        }
+        if (gs->k_used < gs->k_max)
+        {
+            uint32_t nk        = gs->k_used++;
+            gs->desc_mode[nk]  = cur_mode;
+            memcpy(gs->desc[nk], desc_now, sizeof(double) * EOFPF_REG_DIM);
+            gs->cur_k          = nk;
+            gs->last_visit[nk] = ++gs->visit_seq;
+            return nk;
+        }
+        if (best_k < 0)
+        {
+            /* Fallback: overwrite slot 0 cleanly if no matching-mode anchor existed */
+            best_k            = 0;
+            gs->desc_mode[0]  = cur_mode;
+            memcpy(gs->desc[0], desc_now, sizeof(double) * EOFPF_REG_DIM);
+            gs->cur_k         = 0u;
+            gs->last_visit[0] = ++gs->visit_seq;
+            return 0u;
+        }
     }
-    /* Gentle centroid tracking toward assigned chunk descriptor. */
+
+    uint32_t bk = (uint32_t) best_k;
     for (int i = 0; i < EOFPF_REG_DIM; i++)
     {
-        gs->desc[best_k][i] = 0.90 * gs->desc[best_k][i] + 0.10 * desc_now[i];
+        gs->desc[bk][i] = 0.90 * gs->desc[bk][i] + 0.10 * desc_now[i];
     }
-    gs->cur_k = best_k;
-    return best_k;
+    gs->cur_k          = bk;
+    gs->last_visit[bk] = ++gs->visit_seq;
+    return bk;
 }
 
 void eofpf_gram_accum_block(EOFPF_GRAM_STATE *gs,
@@ -1412,6 +1483,38 @@ void eofpf_gram_blend_block(const EOFPF_GRAM_STATE *gs,
         kappa = 1.0;
     }
     double inv_2bw2 = (bw > 1.0e-6) ? (0.5 / (bw * bw)) : 0.0;
+    double wk_arr[EOFPF_REG_MAX_K];
+    double w_raw     = 0.0;
+    double w_sum_all = 0.0;
+    for (uint32_t k = 0; k < gs->k_used; k++)
+    {
+        double we = (gs->w_eff[k] > 0.0) ? gs->w_eff[k] : 0.0;
+        double wk = 1.0;
+        if (gs->k_used > 1u && inv_2bw2 > 0.0)
+        {
+            double d2 = desc_dist2_scaled(gs, desc_now, gs->desc[k]);
+            wk        = kappa + (1.0 - kappa) * exp(-d2 * inv_2bw2);
+        }
+        wk_arr[k]  = wk;
+        w_raw     += wk * we;
+        w_sum_all += we;
+    }
+
+    /* Sample-sufficiency floor: prevent transient gusts or newly spawned anchors from starving
+     * a D-parameter block-EOF solve below min(0.25 * w_sum_all, 4 * D) effective frames. */
+    double w_floor = fmin(0.25 * w_sum_all, 4.0 * (double) D);
+    if (gs->k_used > 1u && w_raw < w_floor && w_sum_all > w_raw + 1.0e-9)
+    {
+        double alpha = (w_floor - w_raw) / (w_sum_all - w_raw);
+        if (alpha > 1.0) alpha = 1.0;
+        if (alpha > 0.0)
+        {
+            for (uint32_t k = 0; k < gs->k_used; k++)
+            {
+                wk_arr[k] = (1.0 - alpha) * wk_arr[k] + alpha;
+            }
+        }
+    }
 
     for (uint32_t k = 0; k < gs->k_used; k++)
     {
@@ -1419,12 +1522,7 @@ void eofpf_gram_blend_block(const EOFPF_GRAM_STATE *gs,
         {
             continue;
         }
-        double wk = 1.0;
-        if (gs->k_used > 1u && inv_2bw2 > 0.0)
-        {
-            double d2 = desc_dist2_scaled(gs, desc_now, gs->desc[k]);
-            wk        = kappa + (1.0 - kappa) * exp(-d2 * inv_2bw2);
-        }
+        double        wk = wk_arr[k];
         const double *gk = gs->G[k] + gs->g_off[blk];
         const double *rk = gs->R[k] + gs->r_off[blk];
 #pragma omp parallel for schedule(static) if (ng > 65536)
@@ -1593,6 +1691,43 @@ static void extract_sub_gram(const EOFPF_GRAM_STATE *gs,
     }
 }
 
+/* ZOH-centered ridge solve: solve (G + lam I) dW = (R - G * W_ZOH), then W = W_ZOH + dW.
+ * Prevents DC-shrinkage bias on high-persistence Stage-1 modes when reg_rel ~ 0.04. */
+static int solve_sub_zoh_ridge(uint32_t      D_sub,
+                               uint32_t      b_sub,
+                               const double *G_sub,
+                               const double *R_sub,
+                               double        lam,
+                               double       *W_out,
+                               double       *df_out)
+{
+    size_t  db    = (size_t) D_sub * b_sub;
+    double *R_inc = (double *) malloc(sizeof(double) * db);
+    if (R_inc == NULL)
+    {
+        return -1;
+    }
+    for (uint32_t d = 0; d < D_sub; d++)
+    {
+        for (uint32_t j = 0; j < b_sub; j++)
+        {
+            /* Column j of W_ZOH is e_j (lag-0 self mode j), so (G * W_ZOH)[d, j] = G[d, j] */
+            R_inc[(size_t) d * b_sub + j] =
+                R_sub[(size_t) d * b_sub + j] - G_sub[(size_t) d * D_sub + j];
+        }
+    }
+    int rc = rv_cholesky_solve_ridge(D_sub, b_sub, G_sub, R_inc, lam, W_out, df_out);
+    free(R_inc);
+    if (rc == 0)
+    {
+        for (uint32_t j = 0; j < b_sub; j++)
+        {
+            W_out[(size_t) j * b_sub + j] += 1.0;
+        }
+    }
+    return rc;
+}
+
 /* Exact sub-block ZOH squared error and residual SSE using exact tracked sub_y2/sub_zoh2 */
 static void sub_gram_energies(uint32_t      D_sub,
                               uint32_t      b_sub,
@@ -1721,7 +1856,7 @@ void eofpf_gram_compute_xfer(EOFPF_GRAM_STATE *gs,
         }
         double lam = fmax(reg_rel, 1.0e-4) * fmax(tr / (double) D_sub, 1.0e-12);
         double df  = 0.0;
-        if (rv_cholesky_solve_ridge(D_sub, b_sub, Gk, Rk, lam, Wk, &df) == 0)
+        if (solve_sub_zoh_ridge(D_sub, b_sub, Gk, Rk, lam, Wk, &df) == 0)
         {
             double z2_sub = 0.0, res_ss = 0.0;
             sub_gram_energies(D_sub, b_sub, Gk, Rk, Wk, gs->sub_y2_sum[k], gs->sub_zoh2_sum[k],
@@ -1761,6 +1896,7 @@ static void eofpf_gram_compact_drop(EOFPF_GRAM_STATE *gs, uint32_t drop_k)
         gs->cum_frames[k]  = gs->cum_frames[k + 1u];
         gs->n_assigns[k]   = gs->n_assigns[k + 1u];
         gs->first_frame[k] = gs->first_frame[k + 1u];
+        gs->last_visit[k]  = gs->last_visit[k + 1u];
         gs->desc_mode[k]   = gs->desc_mode[k + 1u];
         gs->G[k]           = gs->G[k + 1u];
         gs->R[k]           = gs->R[k + 1u];
@@ -1779,6 +1915,7 @@ static void eofpf_gram_compact_drop(EOFPF_GRAM_STATE *gs, uint32_t drop_k)
     gs->cum_frames[last]  = 0;
     gs->n_assigns[last]   = 0;
     gs->first_frame[last] = 0;
+    gs->last_visit[last]  = 0;
     gs->desc_mode[last]   = 0;
     gs->k_used--;
     if (gs->cur_k == drop_k)
@@ -1789,6 +1926,47 @@ static void eofpf_gram_compact_drop(EOFPF_GRAM_STATE *gs, uint32_t drop_k)
     {
         gs->cur_k--;
     }
+}
+
+static void eofpf_gram_merge_into(EOFPF_GRAM_STATE *gs, uint32_t ui, uint32_t uj)
+{
+    double ni   = fmax(gs->w_eff[ui], 1.0);
+    double nj   = fmax(gs->w_eff[uj], 1.0);
+    double nsum = ni + nj;
+    for (int d = 0; d < EOFPF_REG_DIM; d++)
+    {
+        gs->desc[ui][d] = (ni * gs->desc[ui][d] + nj * gs->desc[uj][d]) / nsum;
+    }
+    gs->w_eff[ui]        += gs->w_eff[uj];
+    gs->y2_sum[ui]       += gs->y2_sum[uj];
+    gs->zoh2_sum[ui]     += gs->zoh2_sum[uj];
+    gs->sub_y2_sum[ui]   += gs->sub_y2_sum[uj];
+    gs->sub_zoh2_sum[ui] += gs->sub_zoh2_sum[uj];
+    gs->cum_frames[ui]   += gs->cum_frames[uj];
+    gs->n_assigns[ui]    += gs->n_assigns[uj];
+    if (gs->first_frame[uj] > 0 &&
+        (gs->first_frame[ui] == 0 || gs->first_frame[uj] < gs->first_frame[ui]))
+    {
+        gs->first_frame[ui] = gs->first_frame[uj];
+    }
+    if (gs->last_visit[uj] > gs->last_visit[ui])
+    {
+        gs->last_visit[ui] = gs->last_visit[uj];
+    }
+    for (size_t q = 0; q < gs->g_tot; q++)
+    {
+        gs->G[ui][q] += gs->G[uj][q];
+    }
+    for (size_t q = 0; q < gs->r_tot; q++)
+    {
+        gs->R[ui][q] += gs->R[uj][q];
+    }
+    if (gs->cur_k == uj)
+    {
+        gs->cur_k = ui;
+    }
+    eofpf_gram_compact_drop(gs, uj);
+    gs->n_merges++;
 }
 
 int eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
@@ -1824,35 +2002,84 @@ int eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
         }
     }
 
-    /* 2. Check best redundant pair from K x K Gram transfer-loss matrix */
-    int32_t bi = gs->last_xfer.best_merge_i;
-    int32_t bj = gs->last_xfer.best_merge_j;
-    if (bi < 0 || bj < 0 || (uint32_t) bi >= gs->k_used || (uint32_t) bj >= gs->k_used || bi == bj)
+    /* 1b. Absorb stale immature orphan (w_eff < 1024, unvisited for >= 12 chunks, not active)
+     * into its nearest same-mode mature cluster so transient warmup glitches cannot occupy
+     * permanent slots or leave empty rows in the K x K transfer-loss matrix. */
+    for (uint32_t k = 0; k < gs->k_used; k++)
+    {
+        if (k == gs->cur_k || gs->w_eff[k] >= 1024.0)
+        {
+            continue;
+        }
+        if (gs->visit_seq < gs->last_visit[k] + 12u)
+        {
+            continue;
+        }
+        int32_t best_j  = -1;
+        double  best_d2 = 1.0e30;
+        for (uint32_t j = 0; j < gs->k_used; j++)
+        {
+            if (j == k || gs->desc_mode[j] != gs->desc_mode[k] || gs->w_eff[j] < 1024.0)
+            {
+                continue;
+            }
+            double d2 = desc_dist2_scaled(gs, gs->desc[k], gs->desc[j]);
+            if (d2 < best_d2)
+            {
+                best_d2 = d2;
+                best_j  = (int32_t) j;
+            }
+        }
+        if (best_j >= 0)
+        {
+            eofpf_gram_merge_into(gs, (uint32_t) best_j, k);
+            return 1;
+        }
+    }
+
+    /* 2. Find best redundant MATURE pair from K x K Gram transfer-loss matrix */
+    uint32_t b_full      = (gs->B <= gs->eff_modes) ? gs->B : gs->eff_modes;
+    uint32_t b_sub       = (b_full < 16u) ? b_full : 16u;
+    uint32_t P_sub       = (gs->P < 8u) ? gs->P : 8u;
+    uint32_t D_sub       = P_sub * b_sub;
+    double   min_merge_w = fmax(1024.0, 16.0 * (double) D_sub);
+
+    uint32_t K   = gs->k_used;
+    int32_t  bi  = -1;
+    int32_t  bj  = -1;
+    double   bmr = merge_thresh;
+    if (gs->last_xfer.K == K)
+    {
+        for (uint32_t i = 0; i < K; i++)
+        {
+            if (gs->w_eff[i] < min_merge_w)
+            {
+                continue;
+            }
+            for (uint32_t j = i + 1u; j < K; j++)
+            {
+                if (gs->w_eff[j] < min_merge_w || gs->desc_mode[i] != gs->desc_mode[j])
+                {
+                    continue;
+                }
+                double mr = gs->last_xfer.merge_ratio[(size_t) i * K + j];
+                if (isfinite(mr) && mr > 0.0 && mr < bmr)
+                {
+                    bmr = mr;
+                    bi  = (int32_t) i;
+                    bj  = (int32_t) j;
+                }
+            }
+        }
+    }
+    if (bi < 0 || bj < 0)
     {
         return 0;
-    }
-    if (gs->last_xfer.best_merge_ratio >= merge_thresh)
-    {
-        return 0;
-    }
-    if (bi > bj)
-    {
-        int32_t tmp = bi;
-        bi          = bj;
-        bj          = tmp;
     }
     uint32_t ui = (uint32_t) bi;
     uint32_t uj = (uint32_t) bj;
-    if (gs->desc_mode[ui] != gs->desc_mode[uj])
-    {
-        return 0;
-    }
 
     /* Exact sub-block Cholesky merge verification before committing */
-    uint32_t b_full = (gs->B <= gs->eff_modes) ? gs->B : gs->eff_modes;
-    uint32_t b_sub  = (b_full < 16u) ? b_full : 16u;
-    uint32_t P_sub  = (gs->P < 8u) ? gs->P : 8u;
-    uint32_t D_sub  = P_sub * b_sub;
     size_t   dd     = (size_t) D_sub * D_sub;
     size_t   db     = (size_t) D_sub * b_sub;
     double  *Gi     = (double *) calloc(dd, sizeof(double));
@@ -1876,8 +2103,8 @@ int eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
         double lami = fmax(reg_rel, 1.0e-4) * fmax(tri / (double) D_sub, 1.0e-12);
         double lamj = fmax(reg_rel, 1.0e-4) * fmax(trj / (double) D_sub, 1.0e-12);
         double dfi = 0.0, dfj = 0.0;
-        if (rv_cholesky_solve_ridge(D_sub, b_sub, Gi, Ri, lami, Wi, &dfi) == 0 &&
-            rv_cholesky_solve_ridge(D_sub, b_sub, Gj, Rj, lamj, Wj, &dfj) == 0)
+        if (solve_sub_zoh_ridge(D_sub, b_sub, Gi, Ri, lami, Wi, &dfi) == 0 &&
+            solve_sub_zoh_ridge(D_sub, b_sub, Gj, Rj, lamj, Wj, &dfj) == 0)
         {
             double fsub = (double) b_sub / (double) (gs->eff_modes > 0u ? gs->eff_modes : 1u);
             double z2i = 0.0, ssei = 0.0, z2j = 0.0, ssej = 0.0;
@@ -1887,9 +2114,24 @@ int eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
                               gs->zoh2_sum[uj] * fsub, &z2j, &ssej);
             double sig2i = ssei / (fmax(gs->w_eff[ui], 1.0) * (double) b_sub);
             double sig2j = ssej / (fmax(gs->w_eff[uj], 1.0) * (double) b_sub);
-            double mr    = rv_exact_pair_merge_ratio(D_sub, b_sub, Gi, Ri, Wi, gs->w_eff[ui], sig2i,
-                                                     dfi, Gj, Rj, Wj, gs->w_eff[uj], sig2j, dfj,
-                                                     fmax(reg_rel, 1.0e-4), tau_corr);
+            /* Shift Ri, Rj, Wi, Wj to ZOH increments so rv_exact_pair_merge_ratio's pooled solve
+             * is also ZOH-centered (exact match for W_pool - W_i = dW_pool - dW_i). */
+            for (uint32_t d = 0; d < D_sub; d++)
+            {
+                for (uint32_t j = 0; j < b_sub; j++)
+                {
+                    Ri[(size_t) d * b_sub + j] -= Gi[(size_t) d * D_sub + j];
+                    Rj[(size_t) d * b_sub + j] -= Gj[(size_t) d * D_sub + j];
+                }
+            }
+            for (uint32_t j = 0; j < b_sub; j++)
+            {
+                Wi[(size_t) j * b_sub + j] -= 1.0;
+                Wj[(size_t) j * b_sub + j] -= 1.0;
+            }
+            double mr = rv_exact_pair_merge_ratio(D_sub, b_sub, Gi, Ri, Wi, gs->w_eff[ui], sig2i,
+                                                  dfi, Gj, Rj, Wj, gs->w_eff[uj], sig2j, dfj,
+                                                  fmax(reg_rel, 1.0e-4), tau_corr);
             if (mr < merge_thresh)
             {
                 do_m = 1;
@@ -1908,38 +2150,7 @@ int eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
     }
 
     /* Commit full-Gram merge of uj into ui */
-    double ni   = fmax(gs->w_eff[ui], 1.0);
-    double nj   = fmax(gs->w_eff[uj], 1.0);
-    double nsum = ni + nj;
-    for (int d = 0; d < EOFPF_REG_DIM; d++)
-    {
-        gs->desc[ui][d] = (ni * gs->desc[ui][d] + nj * gs->desc[uj][d]) / nsum;
-    }
-    gs->w_eff[ui]        += gs->w_eff[uj];
-    gs->y2_sum[ui]       += gs->y2_sum[uj];
-    gs->zoh2_sum[ui]     += gs->zoh2_sum[uj];
-    gs->sub_y2_sum[ui]   += gs->sub_y2_sum[uj];
-    gs->sub_zoh2_sum[ui] += gs->sub_zoh2_sum[uj];
-    gs->cum_frames[ui] += gs->cum_frames[uj];
-    gs->n_assigns[ui]  += gs->n_assigns[uj];
-    if (gs->first_frame[uj] > 0 && gs->first_frame[uj] < gs->first_frame[ui])
-    {
-        gs->first_frame[ui] = gs->first_frame[uj];
-    }
-    for (size_t q = 0; q < gs->g_tot; q++)
-    {
-        gs->G[ui][q] += gs->G[uj][q];
-    }
-    for (size_t q = 0; q < gs->r_tot; q++)
-    {
-        gs->R[ui][q] += gs->R[uj][q];
-    }
-    if (gs->cur_k == uj)
-    {
-        gs->cur_k = ui;
-    }
-    eofpf_gram_compact_drop(gs, uj);
-    gs->n_merges++;
+    eofpf_gram_merge_into(gs, ui, uj);
     return 1;
 }
 
@@ -1978,21 +2189,22 @@ int eofpf_gram_update_metric(EOFPF_GRAM_STATE *gs, int tie_wind_xy, double prior
         return -1;
     }
     gs->last_metric_r2 = r2;
-    /* Normalize so RMS scale across dims stays bounded, then EMA-blend smoothly */
+    /* Normalize so RMS scale across dims stays bounded, then EMA-blend gently when R^2 is informative */
     double s2 = 0.0;
     for (int d = 0; d < EOFPF_REG_DIM; d++)
     {
         s2 += new_sc[d] * new_sc[d];
     }
-    if (s2 > 1.0e-12)
+    if (r2 > 0.25 && s2 > 1.0e-12)
     {
         double nf = sqrt((double) EOFPF_REG_DIM / s2);
         for (int d = 0; d < EOFPF_REG_DIM; d++)
         {
             double tgt = new_sc[d] * nf;
-            if (tgt < 0.1) tgt = 0.1;
-            if (tgt > 10.0) tgt = 10.0;
-            gs->desc_scale[d] = 0.80 * gs->desc_scale[d] + 0.20 * tgt;
+            double hi  = (d == 3) ? 1.5 : 2.0;
+            if (tgt < 0.5) tgt = 0.5;
+            if (tgt > hi) tgt = hi;
+            gs->desc_scale[d] = 0.85 * gs->desc_scale[d] + 0.15 * tgt;
         }
     }
     return 0;
@@ -2084,7 +2296,7 @@ int eofpf_gram_score_bw_ladder(const EOFPF_GRAM_STATE *gs,
         }
         double lam = fmax(reg_rel, 1.0e-4) * fmax(tr / (double) D_sub, 1.0e-12);
         double mse = 0.0;
-        if (w_tot > 16.0 && rv_cholesky_solve_ridge(D_sub, b_sub, G_mix, R_mix, lam, W_mix, NULL) == 0)
+        if (w_tot > 16.0 && solve_sub_zoh_ridge(D_sub, b_sub, G_mix, R_mix, lam, W_mix, NULL) == 0)
         {
             for (uint32_t r = 0; r < n_chunk; r++)
             {

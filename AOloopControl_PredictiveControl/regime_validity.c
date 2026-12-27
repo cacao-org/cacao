@@ -1079,14 +1079,14 @@ void rv_bw_ladder_update(RV_BW_LADDER *lad, const double err2[RV_NB_BW], double 
     }
     if (wsum > 1.0e-18)
     {
-        double inv_w = 1.0 / wsum;
-        double eff   = 0.0;
+        double inv_w   = 1.0 / wsum;
+        double log_eff = 0.0;
         for (uint32_t i = 0; i < RV_NB_BW; i++)
         {
             lad->w_cur[i] *= inv_w;
-            double bw_val  = (lad->bw_mult[i] > 0.0) ? lad->bw_mult[i] : 4.0;
-            eff           += lad->w_cur[i] * bw_val;
+            double bw_val  = (lad->bw_mult[i] > 0.0) ? lad->bw_mult[i] : 3.0;
+            log_eff       += lad->w_cur[i] * log(bw_val);
         }
-        lad->eff_bw_mult = eff;
+        lad->eff_bw_mult = exp(log_eff);
     }
 }
