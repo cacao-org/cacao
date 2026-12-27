@@ -7,6 +7,7 @@
  * @brief   Real-time modal filtering, pseudo-open-loop (PSOL) reconstruction, and predictive mixing
  */
 
+// MILK_CMAKE_MANDATE_LAPACKE
 // MILK_CMAKE_REQUEST_BLAS
 
 #include <math.h>
@@ -17,7 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef HAVE_BLAS
+#if defined(HAVE_BLAS) || defined(HAVE_LAPACKE)
 #    include "milk_blas_lapacke.h"
 #endif
 
@@ -75,14 +76,18 @@ static uint32_t ogprobe_nbmode                               = 64;
 static uint32_t ogprobe_stride                               = 1;
 static uint32_t ogprobe_hold                                 = 3;
 static uint64_t ogprobe_seed                                 = 0x506F6B654F47ULL;
-static int64_t  dmclip_enable                                = 0;
-static float    dmclip_maxstroke                             = 8.0f;
-static float    dmclip_gain                                  = 0.38f;
-static uint32_t dmclip_start                                 = 0;
-static char     dmclip_dmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
-static char     dmclip_cmstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
-static uint64_t dmclip_clip_frames                           = 0;
-static float    dmclip_peak_um                               = 0.0f;
+static int64_t  dmclip_enable                                 = 0;
+static float    dmclip_maxstroke                              = 8.0f;
+static float    dmclip_gain                                   = 0.38f;
+static float    dmclip_psol_gain                              = 1.0f;
+static uint32_t dmclip_start                                  = 0;
+static char     dmclip_dmstream[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char     dmclip_actstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     dmclip_defstream[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static char     dmclip_cmstream[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static uint64_t dmclip_clip_frames                            = 0;
+static float    dmclip_peak_um                                = 0.0f;
+static float    dmclip_peak_deficit_um                        = 0.0f;
 static int64_t  comptbuff                                    = 0;
 static int64_t  autolim                                      = 0;
 static float    autolimprobegain                             = 0.1f;
@@ -93,6 +98,7 @@ static float    auxDMmvalmixfact                             = 1.0f;
 static int64_t  auxDMmvalmodulate                            = 0;
 static float    auxDMmvalmodperiod                           = 20.0f;
 static int64_t  enablePF                                     = 0;
+static uint32_t PF_mode                                      = 0;
 static uint32_t PF_NBblock                                   = 0;
 static uint32_t PF_maxwaitus                                 = 500;
 static float    PFmixcoeff                                   = 1.0f;
@@ -172,6 +178,8 @@ typedef struct
     uint32_t PFcbuff_index;
     double  *mvalPFres;
     double  *mvalPFold;
+    float   *pf_prev_mixf;
+    float   *pf_prev_cmd;
 
     // Gain/Mult/Limit/Zero
     IMGID    imgmgain;
@@ -212,6 +220,7 @@ typedef struct
     IMGID    imgtbuff_mvalDM;
     IMGID    imgtbuff_mvalWFS;
     IMGID    imgtbuff_mvalOL;
+    IMGID    imgtbuff_mvalPFres;
     IMGID    imgtbuff_mvalprobe;
     uint32_t tbuff_alloc_size;
     uint32_t tbuffindex;
@@ -271,14 +280,20 @@ typedef struct
     IMGID    imgmodevalDMf;
     uint64_t imgmodevalDMfcnt0old;
 
-    // Actuator-stroke back-calculation anti-windup & clipped-DM PSOL
+    // Actuator-stroke / realized-OPD tracking anti-windup & exact clipped-DM PSOL
     IMGID     imgDMclip;
+    IMGID     imgDMact;
+    IMGID     imgDMdef;
     IMGID     imgCMdm;
     int       dmclip_ready;
     int       dmclip_have_prev;
+    uint64_t  dmact_probe_cnt;
+    uint64_t  dmdef_probe_cnt;
     uint32_t  dmclip_npix;
     uint64_t  dmclip_cm_cnt0;
     float    *dmclip_inv_norm2;
+    float    *dmclip_pinv; /* [NBmode * npix] exact Tikhonov pseudoinverse (G + lam I)^-1 CM */
+    uint8_t  *dmclip_cm_active;
     float    *dmclip_raw;
     float    *dmclip_aw;
     uint32_t *dmclip_idx;
@@ -390,8 +405,10 @@ static MFILT_STATE *modal_filter_init(uint32_t NBmode)
     WRITE_IMAGENAME(name, "aol%lu_modevalPF_cbuff", AOloopindex);
     state->imgcbuff_mvalPF = stream_connect_create_2Df32(name, MFILT_PFCBUFF_SIZE, NBmode);
 
-    state->mvalPFres = (double *) calloc(NBmode, sizeof(double));
-    state->mvalPFold = (double *) calloc(NBmode, sizeof(double));
+    state->mvalPFres    = (double *) calloc(NBmode, sizeof(double));
+    state->mvalPFold    = (double *) calloc(NBmode, sizeof(double));
+    state->pf_prev_mixf = (float *) calloc(NBmode, sizeof(float));
+    state->pf_prev_cmd  = (float *) calloc(NBmode, sizeof(float));
 
     // Gain / Mult / Limit / Zeropoint
     WRITE_IMAGENAME(name, "aol%lu_mgain", AOloopindex);
@@ -490,6 +507,8 @@ static MFILT_STATE *modal_filter_init(uint32_t NBmode)
     state->imgtbuff_mvalWFS = stream_connect_create_3Df32(name, NBmode, tbsize, 2);
     WRITE_IMAGENAME(name, "aol%lu_modevalOL_buff", AOloopindex);
     state->imgtbuff_mvalOL = stream_connect_create_3Df32(name, NBmode, tbsize, 2);
+    WRITE_IMAGENAME(name, "aol%lu_modevalPFres_buff", AOloopindex);
+    state->imgtbuff_mvalPFres = stream_connect_create_3Df32(name, NBmode, tbsize, 2);
     WRITE_IMAGENAME(name, "aol%lu_modevalprobe_buff", AOloopindex);
     state->imgtbuff_mvalprobe = stream_connect_create_3Df32(name, NBmode, tbsize, 2);
 
@@ -537,6 +556,8 @@ static void modal_filter_cleanup(MFILT_STATE *state)
     free(state->dyn_H_mimo);
     free(state->mvalPFres);
     free(state->mvalPFold);
+    free(state->pf_prev_mixf);
+    free(state->pf_prev_cmd);
     free(state->mlimitcntarray);
     free(state->mvalDMave);
     free(state->mvalDMrms);
@@ -553,6 +574,8 @@ static void modal_filter_cleanup(MFILT_STATE *state)
     free(state->psOL_wfs);
     free(state->psOL_dm);
     free(state->dmclip_inv_norm2);
+    free(state->dmclip_pinv);
+    free(state->dmclip_cm_active);
     free(state->dmclip_raw);
     free(state->dmclip_aw);
     free(state->dmclip_idx);
@@ -640,6 +663,13 @@ static void solve_and_apply_testOL(PROCESSINFO *processinfo, FPS *fps, MFILT_STA
                                  latencyhardwfr + latencysoftwfr, psol_WFSfact);
 }
 
+static int mfilt_cmp_dbl(const void *a, const void *b)
+{
+    double da = *(const double *) a;
+    double db = *(const double *) b;
+    return (da > db) - (da < db);
+}
+
 static void mfilt_refresh_dmclip_norms(MFILT_STATE *state, uint32_t NBmode)
 {
     if (!state->dmclip_ready || state->imgCMdm.ID == -1 || state->imgCMdm.im == NULL)
@@ -648,6 +678,12 @@ static void mfilt_refresh_dmclip_norms(MFILT_STATE *state, uint32_t NBmode)
     }
     const float *cm   = state->imgCMdm.im->array.F;
     uint32_t     npix = state->dmclip_npix;
+    if (state->dmclip_cm_active != NULL)
+    {
+        memset(state->dmclip_cm_active, 0, sizeof(uint8_t) * npix);
+    }
+    double *diag_nz = (double *) malloc(sizeof(double) * NBmode);
+    uint32_t n_nz   = 0;
     for (uint32_t mi = 0; mi < NBmode; mi++)
     {
         const float *row = &cm[(size_t) mi * npix];
@@ -656,9 +692,126 @@ static void mfilt_refresh_dmclip_norms(MFILT_STATE *state, uint32_t NBmode)
         {
             double v = (double) row[p];
             s += v * v;
+            if (state->dmclip_cm_active != NULL && fabs(v) > 1.0e-6)
+            {
+                state->dmclip_cm_active[p] = 1u;
+            }
         }
         state->dmclip_inv_norm2[mi] = (s > 1.0e-12) ? (float) (1.0 / s) : 0.0f;
+        if (diag_nz != NULL && s > 1.0e-12)
+        {
+            diag_nz[n_nz++] = s;
+        }
     }
+
+    /* Build exact Tikhonov-regularized pseudoinverse P_pinv = (CM * CM^T + lam I)^-1 * CM so
+     * that P * P_pinv has all eigenvalues strictly in [0, 1) even for correlated or slaved
+     * modal bases (preventing diagonal-projection Gram-overlap overshoot). */
+    int pinv_ok = 0;
+#if defined(HAVE_BLAS) && defined(HAVE_LAPACKE)
+    if (state->dmclip_pinv != NULL && NBmode > 0 && NBmode <= 4096 && n_nz > 0)
+    {
+        uint32_t *act_cols = (uint32_t *) malloc(sizeof(uint32_t) * npix);
+        uint32_t  n_act    = 0;
+        if (act_cols != NULL)
+        {
+            for (uint32_t p = 0; p < npix; p++)
+            {
+                if (state->dmclip_cm_active == NULL || state->dmclip_cm_active[p])
+                {
+                    act_cols[n_act++] = p;
+                }
+            }
+        }
+        if (n_act > 0)
+        {
+            double *G = (double *) calloc((size_t) NBmode * NBmode, sizeof(double));
+            double *B = (double *) malloc((size_t) NBmode * n_act * sizeof(double));
+            if (G != NULL && B != NULL)
+            {
+                for (uint32_t mi = 0; mi < NBmode; mi++)
+                {
+                    const float *src = &cm[(size_t) mi * npix];
+                    double      *dst = &B[(size_t) mi * n_act];
+                    for (uint32_t k = 0; k < n_act; k++)
+                    {
+                        dst[k] = (double) src[act_cols[k]];
+                    }
+                }
+                cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, (int) NBmode, (int) n_act,
+                            1.0, B, (int) n_act, 0.0, G, (int) NBmode);
+
+                qsort(diag_nz, n_nz, sizeof(double), mfilt_cmp_dbl);
+                double med_d = diag_nz[n_nz / 2u];
+                double lam   = 0.002 * med_d;
+                if (lam < 1.0e-9)
+                {
+                    lam = 1.0e-9;
+                }
+                for (uint32_t mi = 0; mi < NBmode; mi++)
+                {
+                    G[(size_t) mi * NBmode + mi] += lam;
+                }
+                lapack_int info =
+                    LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', (lapack_int) NBmode, G,
+                                   (lapack_int) NBmode);
+                if (info == 0)
+                {
+                    info = LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'U', (lapack_int) NBmode,
+                                          (lapack_int) n_act, G, (lapack_int) NBmode, B,
+                                          (lapack_int) n_act);
+                }
+                if (info == 0)
+                {
+                    memset(state->dmclip_pinv, 0, sizeof(float) * (size_t) NBmode * npix);
+                    for (uint32_t mi = 0; mi < NBmode; mi++)
+                    {
+                        const double *src = &B[(size_t) mi * n_act];
+                        float        *dst = &state->dmclip_pinv[(size_t) mi * npix];
+                        for (uint32_t k = 0; k < n_act; k++)
+                        {
+                            dst[act_cols[k]] = (float) src[k];
+                        }
+                    }
+                    pinv_ok = 1;
+                }
+            }
+            free(B);
+            free(G);
+        }
+        free(act_cols);
+    }
+#endif
+    if (!pinv_ok && state->dmclip_pinv != NULL)
+    {
+        /* Safe normalized fallback if LAPACKE unavailable or NBmode > 4096 */
+        double max_col_s = 1.0;
+        for (uint32_t p = 0; p < npix; p++)
+        {
+            double cs = 0.0;
+            for (uint32_t mi = 0; mi < NBmode; mi++)
+            {
+                float v = cm[(size_t) mi * npix + p];
+                cs += (double) v * (double) v * (double) state->dmclip_inv_norm2[mi];
+            }
+            if (cs > max_col_s)
+            {
+                max_col_s = cs;
+            }
+        }
+        float scale = (float) (1.0 / max_col_s);
+        for (uint32_t mi = 0; mi < NBmode; mi++)
+        {
+            const float *src = &cm[(size_t) mi * npix];
+            float       *dst = &state->dmclip_pinv[(size_t) mi * npix];
+            float        f   = state->dmclip_inv_norm2[mi] * scale;
+            for (uint32_t p = 0; p < npix; p++)
+            {
+                dst[p] = src[p] * f;
+            }
+        }
+    }
+    free(diag_nz);
     state->dmclip_cm_cnt0 = state->imgCMdm.md[0].cnt0;
 }
 
@@ -908,11 +1061,14 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         memset(state->mvaloutapply, 0, sizeof(float) * NBmode);
         memset(state->mvalDMbuff, 0, sizeof(float) * NBmode * MFILT_NBDMTSTEP);
         memset(state->mvalDMOL, 0, sizeof(float) * NBmode);
+        memset(state->pf_prev_mixf, 0, sizeof(float) * NBmode);
+        memset(state->pf_prev_cmd, 0, sizeof(float) * NBmode);
         memset(state->ogprobecmd, 0, sizeof(float) * NBmode);
         state->ogprobe_hold_cnt = 0;
         state->dmclip_have_prev = 0;
         dmclip_clip_frames      = 0;
         dmclip_peak_um          = 0.0f;
+        dmclip_peak_deficit_um  = 0.0f;
         imgout->md[0].write = 1;
         memset(imgout->array.F, 0, sizeof(float) * NBmode);
         processinfo_update_output_stream(processinfo, imgout, NULL);
@@ -1056,10 +1212,36 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             state->ogprobe_was_on   = 0;
         }
 
-        // Optional actuator-stroke back-calculation anti-windup & clipped-DM PSOL
+        // Optional realized-OPD deficit (dm01deficit / dm01actual - dm01disp) or stroke rail
+        // tracking anti-windup and exact realized-DM PSOL via P_pinv = (CM CM^T + lam I)^-1 CM
+        if (dmclip_enable == 1 && dmclip_defstream[0] != '\0' &&
+            strcmp(dmclip_defstream, "none") != 0 && state->imgDMdef.ID == -1 &&
+            (state->dmdef_probe_cnt++ % 100u) == 0u)
+        {
+            (void) mfilt_try_attach_shm(dmclip_defstream, &state->imgDMdef, dcimg, dcnimg);
+        }
+        if (dmclip_enable == 1 && dmclip_actstream[0] != '\0' &&
+            strcmp(dmclip_actstream, "none") != 0 && state->imgDMact.ID == -1 &&
+            (state->dmact_probe_cnt++ % 100u) == 0u)
+        {
+            (void) mfilt_try_attach_shm(dmclip_actstream, &state->imgDMact, dcimg, dcnimg);
+        }
+        const int use_defstream =
+            (state->imgDMdef.ID != -1 && state->imgDMdef.im != NULL &&
+             state->imgDMdef.md[0].datatype == _DATATYPE_FLOAT &&
+             (uint32_t) state->imgDMdef.md[0].nelement == state->dmclip_npix &&
+             state->imgDMdef.md[0].cnt0 > 0);
+        const int use_actstream =
+            (!use_defstream && state->imgDMact.ID != -1 && state->imgDMact.im != NULL &&
+             state->imgDMact.md[0].datatype == _DATATYPE_FLOAT &&
+             (uint32_t) state->imgDMact.md[0].nelement == state->dmclip_npix &&
+             state->imgDMact.md[0].cnt0 > 0);
+        const int use_realized_fb = (use_defstream || use_actstream);
+
         int dmclip_active = 0;
-        if (dmclip_enable == 1 && dmclip_maxstroke > 0.0f && state->dmclip_ready &&
-            testOL == 0 && selfRMenable == 0 && state->imgDMclip.im->md[0].cnt0 > 0)
+        if (dmclip_enable == 1 && (use_realized_fb || dmclip_maxstroke > 0.0f) &&
+            state->dmclip_ready && testOL == 0 && selfRMenable == 0 &&
+            state->imgDMclip.im->md[0].cnt0 > 0)
         {
             if (state->imgCMdm.md[0].cnt0 != state->dmclip_cm_cnt0)
             {
@@ -1067,56 +1249,137 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             }
             const float *restrict u_disp = state->imgDMclip.im->array.F;
             const uint32_t npix          = state->dmclip_npix;
-            const float    umax          = dmclip_maxstroke;
             uint32_t       nclip         = 0;
             float          pk            = 0.0f;
+            float          pk_def        = 0.0f;
 
-            for (uint32_t p = 0; p < npix; p++)
+            if (use_defstream)
             {
-                float u  = u_disp[p];
-                float au = fabsf(u);
-                if (au > pk)
+                const float   *restrict u_def  = state->imgDMdef.im->array.F;
+                const uint8_t *restrict cm_act = state->dmclip_cm_active;
+                for (uint32_t p = 0; p < npix; p++)
                 {
-                    pk = au;
+                    float au = fabsf(u_disp[p]);
+                    if (au > pk)
+                    {
+                        pk = au;
+                    }
+                    if (cm_act != NULL && !cm_act[p])
+                    {
+                        continue;
+                    }
+                    float dw  = u_def[p];
+                    float adw = fabsf(dw);
+                    if (adw > pk_def)
+                    {
+                        pk_def = adw;
+                    }
+                    if (adw > 1.0e-5f)
+                    {
+                        state->dmclip_idx[nclip] = p;
+                        state->dmclip_du[nclip]  = dw;
+                        nclip++;
+                    }
                 }
-                if (u > umax)
+            }
+            else if (use_actstream)
+            {
+                const float   *restrict u_act  = state->imgDMact.im->array.F;
+                const uint8_t *restrict cm_act = state->dmclip_cm_active;
+                for (uint32_t p = 0; p < npix; p++)
                 {
-                    state->dmclip_idx[nclip] = p;
-                    state->dmclip_du[nclip]  = umax - u;
-                    nclip++;
+                    float u  = u_disp[p];
+                    float au = fabsf(u);
+                    if (au > pk)
+                    {
+                        pk = au;
+                    }
+                    if (cm_act != NULL && !cm_act[p])
+                    {
+                        continue;
+                    }
+                    float dw  = u_act[p] - u;
+                    float adw = fabsf(dw);
+                    if (adw > pk_def)
+                    {
+                        pk_def = adw;
+                    }
+                    if (adw > 1.0e-5f)
+                    {
+                        state->dmclip_idx[nclip] = p;
+                        state->dmclip_du[nclip]  = dw;
+                        nclip++;
+                    }
                 }
-                else if (u < -umax)
+            }
+            else
+            {
+                const float umax = dmclip_maxstroke;
+                for (uint32_t p = 0; p < npix; p++)
                 {
-                    state->dmclip_idx[nclip] = p;
-                    state->dmclip_du[nclip]  = -umax - u;
-                    nclip++;
+                    float u  = u_disp[p];
+                    float au = fabsf(u);
+                    if (au > pk)
+                    {
+                        pk = au;
+                    }
+                    if (u > umax)
+                    {
+                        float dw = umax - u;
+                        state->dmclip_idx[nclip] = p;
+                        state->dmclip_du[nclip]  = dw;
+                        if (-dw > pk_def)
+                        {
+                            pk_def = -dw;
+                        }
+                        nclip++;
+                    }
+                    else if (u < -umax)
+                    {
+                        float dw = -umax - u;
+                        state->dmclip_idx[nclip] = p;
+                        state->dmclip_du[nclip]  = dw;
+                        if (dw > pk_def)
+                        {
+                            pk_def = dw;
+                        }
+                        nclip++;
+                    }
                 }
             }
             if (pk > dmclip_peak_um)
             {
                 dmclip_peak_um = pk;
             }
+            if (pk_def > dmclip_peak_deficit_um)
+            {
+                dmclip_peak_deficit_um = pk_def;
+            }
             if (nclip > 0)
             {
                 dmclip_clip_frames++;
-                float g_aw = dmclip_gain;
+                const float g_aw_cap = use_realized_fb ? 0.85f : 0.50f;
+                float       g_aw     = dmclip_gain;
                 if (g_aw < 0.0f)
                 {
                     g_aw = 0.0f;
                 }
-                else if (g_aw > 0.50f)
+                else if (g_aw > g_aw_cap)
                 {
-                    g_aw = 0.50f;
+                    g_aw = g_aw_cap;
                 }
-                float g_psol = 1.5f * g_aw;
-                if (g_psol > 0.70f)
+                float g_psol = use_realized_fb ? dmclip_psol_gain : (1.5f * g_aw);
+                if (g_psol < 0.0f)
                 {
-                    g_psol = 0.70f;
+                    g_psol = 0.0f;
                 }
-                const float *restrict cm        = state->imgCMdm.im->array.F;
-                const float *restrict inv_norm2 = state->dmclip_inv_norm2;
-                const uint32_t *restrict cidx   = state->dmclip_idx;
-                const float *restrict    cdu    = state->dmclip_du;
+                else if (g_psol > (use_realized_fb ? 1.0f : 0.70f))
+                {
+                    g_psol = use_realized_fb ? 1.0f : 0.70f;
+                }
+                const float *restrict pinv    = state->dmclip_pinv;
+                const uint32_t *restrict cidx = state->dmclip_idx;
+                const float *restrict    cdu  = state->dmclip_du;
                 int prev_slot = (state->DMtstep - 1 + MFILT_NBDMTSTEP) % MFILT_NBDMTSTEP;
                 float *restrict dm_prev =
                     (compOL == 1 && state->dmclip_have_prev)
@@ -1124,25 +1387,32 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                         : NULL;
 
                 uint32_t m_start = (dmclip_start < NBmode) ? dmclip_start : NBmode;
-                for (uint32_t mi = 0; mi < m_start; mi++)
+                uint32_t mi_beg  = (use_realized_fb && dm_prev != NULL) ? 0u : m_start;
+                for (uint32_t mi = 0; mi < mi_beg; mi++)
                 {
                     state->dmclip_aw[mi] = 0.0f;
                 }
-                for (uint32_t mi = m_start; mi < NBmode; mi++)
+                for (uint32_t mi = mi_beg; mi < NBmode; mi++)
                 {
-                    const float *restrict row = &cm[(size_t) mi * npix];
+                    const float *restrict prow = &pinv[(size_t) mi * npix];
                     float acc = 0.0f;
                     for (uint32_t j = 0; j < nclip; j++)
                     {
-                        acc += row[cidx[j]] * cdu[j];
+                        acc += prow[cidx[j]] * cdu[j];
                     }
-                    float raw = acc * inv_norm2[mi];
-                    float aw  = g_aw * raw;
-                    state->dmclip_aw[mi] = aw;
-                    state->mvalDMc[mi]  += aw;
                     if (dm_prev != NULL)
                     {
-                        dm_prev[mi] += g_psol * raw;
+                        dm_prev[mi] += g_psol * acc;
+                    }
+                    if (mi >= m_start)
+                    {
+                        float aw             = g_aw * acc;
+                        state->dmclip_aw[mi] = aw;
+                        state->mvalDMc[mi]  += aw;
+                    }
+                    else
+                    {
+                        state->dmclip_aw[mi] = 0.0f;
                     }
                 }
                 dmclip_active = (m_start < NBmode);
@@ -1169,6 +1439,35 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         const float *restrict mm     = state->imgmmult.im->array.F;
         const float *restrict ml     = state->imgmlimit.im->array.F;
         const float *restrict aux    = state->imgauxmDM.im->array.F;
+
+        int use_pf      = (enablePF == 1) && (compOL == 1);
+        int pf_parallel = (PF_mode == 1u);
+
+        // If parallel PF was previously active and PF is now disabled or switched back to
+        // convex, bumplessly absorb the previous feedforward offset into the integrator state.
+        if (!use_pf || !pf_parallel)
+        {
+            for (uint32_t mi = 0; mi < NBmode; mi++)
+            {
+                if (state->pf_prev_mixf[mi] != 0.0f)
+                {
+                    float dmc = state->mvalDMc[mi] +
+                                state->pf_prev_mixf[mi] * state->pf_prev_cmd[mi];
+                    float limit = ml[mi];
+                    if (dmc > limit)
+                    {
+                        dmc = limit;
+                    }
+                    else if (dmc < -limit)
+                    {
+                        dmc = -limit;
+                    }
+                    state->mvalDMc[mi]      = dmc;
+                    state->pf_prev_mixf[mi] = 0.0f;
+                    state->pf_prev_cmd[mi]  = 0.0f;
+                }
+            }
+        }
 
         for (uint32_t mi = 0; mi < NBmode; mi++)
         {
@@ -1212,8 +1511,6 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             state->mvaloutapply[state->testOL_active_mode] += state->testOL_pokecmd;
         }
         state->modal_limit_counter++;
-
-        int use_pf = (enablePF == 1) && (compOL == 1);
 
         // Emit immediately on critical path when PF is disabled
         if (!use_pf)
@@ -1474,8 +1771,96 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                     mix_out[mi]             = mixf;
                     state->mvalvelapply[mi] = 0.0f;
 
-                    if (mixf > 0.0f)
+                    if (pf_parallel)
                     {
+                        float rg = 1.0f;
+                        if (recg != NULL)
+                        {
+                            rg = recg[mi];
+                            if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                            else if (rg > 4.0f) rg = 4.0f;
+                        }
+                        float wfs_to_dm = (psol_WFSfact * mwfsf[mi]) / rg;
+                        float cmd_pf    = wfs_to_dm * zpo[mi] - mval_pf[mi];
+                        if (PFleak > 0.0f && mi >= PFleak_start)
+                        {
+                            float pf_mm = 1.0f - PFleak * (1.0f - mm[mi]);
+                            if (pf_mm < 0.0f)
+                            {
+                                pf_mm = 0.0f;
+                            }
+                            else if (pf_mm > 1.0f)
+                            {
+                                pf_mm = 1.0f;
+                            }
+                            cmd_pf *= pf_mm;
+                        }
+
+                        // Bumpless transfer when mixf changes so u_total has zero step jump
+                        float u_int = state->mvalDMc[mi];
+                        float d_mix = mixf - state->pf_prev_mixf[mi];
+                        if (d_mix != 0.0f)
+                        {
+                            float ref_pf = (mixf > 0.0f) ? cmd_pf : state->pf_prev_cmd[mi];
+                            u_int       -= d_mix * ref_pf;
+                        }
+
+                        float limit   = ml[mi];
+                        float dmc_new = u_int + mixf * cmd_pf;
+                        if (dmc_new > limit)
+                        {
+                            dmc_new = limit;
+                            state->mlimitcntarray[mi]++;
+                            u_int = dmc_new - mixf * cmd_pf;
+                        }
+                        else if (dmc_new < -limit)
+                        {
+                            dmc_new = -limit;
+                            state->mlimitcntarray[mi]++;
+                            u_int = dmc_new - mixf * cmd_pf;
+                        }
+                        if (u_int > limit)
+                        {
+                            u_int = limit;
+                        }
+                        else if (u_int < -limit)
+                        {
+                            u_int = -limit;
+                        }
+
+                        state->mvalDMc[mi]      = u_int;
+                        state->pf_prev_mixf[mi] = mixf;
+                        state->pf_prev_cmd[mi]  = (mixf > 0.0f) ? cmd_pf : 0.0f;
+
+                        if (auxDMmvalenable == 1)
+                        {
+                            state->mvalout[mi] = dmc_new + auxDMfact * aux[mi];
+                        }
+                        else
+                        {
+                            state->mvalout[mi] = dmc_new;
+                        }
+                        state->mvaloutapply[mi] =
+                            state->mvalout[mi] + state->selfRMpokecmd[mi] + state->ogprobecmd[mi];
+
+                        if (mr_vel_on && mixf > 0.0f)
+                        {
+                            float vr   = -mixf * PF_mr_velgain * mval_pf_vel[mi];
+                            float vlim = 0.5f * limit;
+                            if (vr > vlim)
+                            {
+                                vr = vlim;
+                            }
+                            else if (vr < -vlim)
+                            {
+                                vr = -vlim;
+                            }
+                            state->mvalvelapply[mi] = vr;
+                        }
+                    }
+                    else if (mixf > 0.0f)
+                    {
+                        // Legacy convex blend: u = mixf * cmd_pf + (1 - mixf) * dmc_int
                         // PSOL modevalOL/PF has +phi_turb sign in DM units; scale WFS zpo by 1/(g*H_reg)
                         float rg = 1.0f;
                         if (recg != NULL)
@@ -1598,6 +1983,43 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                     state->mvalPFres[mi] = (double) ol_out[mi] - pfold;
                 }
             }
+            else if (state->imgmvalPF.md[0].cnt0 > 0)
+            {
+                // Shadow PF monitoring when PF.enable == 0 but applyEOFPF is already active
+                const float *restrict mval_pf = state->imgmvalPF.im->array.F;
+                memcpy(&state->imgcbuff_mvalPF.im->array.F[(size_t) state->PFcbuff_index * NBmode],
+                       mval_pf, sizeof(float) * NBmode);
+                state->PFcbuff_index = (state->PFcbuff_index + 1) % MFILT_PFCBUFF_SIZE;
+
+                int ti1 = (int) state->PFcbuff_index - 1 - latint;
+                int ti0 = ti1 - 1;
+                while (ti1 < 0)
+                {
+                    ti1 += MFILT_PFCBUFF_SIZE;
+                }
+                while (ti0 < 0)
+                {
+                    ti0 += MFILT_PFCBUFF_SIZE;
+                }
+                const float *restrict pf_b0 =
+                    &state->imgcbuff_mvalPF.im->array.F[(size_t) ti0 * NBmode];
+                const float *restrict pf_b1 =
+                    &state->imgcbuff_mvalPF.im->array.F[(size_t) ti1 * NBmode];
+                for (uint32_t mi = 0; mi < NBmode; mi++)
+                {
+                    double pfold         = (double) (latfrac * pf_b0[mi] + w_b1 * pf_b1[mi]);
+                    state->mvalPFold[mi] = pfold;
+                    state->mvalPFres[mi] = (double) ol_out[mi] - pfold;
+                }
+            }
+            else
+            {
+                for (uint32_t mi = 0; mi < NBmode; mi++)
+                {
+                    state->mvalPFold[mi] = 0.0;
+                    state->mvalPFres[mi] = (double) ol_out[mi];
+                }
+            }
 
             // Record actual applied DM command & ramp velocity into PSOL ring buffers
             memcpy(&state->mvalDMbuff[(size_t) state->DMtstep * NBmode], state->mvaloutapply,
@@ -1671,6 +2093,10 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             memcpy(&state->imgtbuff_mvalWFS.im->array.F[kkoff], wfs_in, sizeof(float) * NBmode);
             memcpy(&state->imgtbuff_mvalOL.im->array.F[kkoff], state->imgOLmval.im->array.F,
                    sizeof(float) * NBmode);
+            for (uint32_t mi = 0; mi < NBmode; mi++)
+            {
+                state->imgtbuff_mvalPFres.im->array.F[kkoff + mi] = (float) state->mvalPFres[mi];
+            }
             memcpy(&state->imgtbuff_mvalprobe.im->array.F[kkoff], state->ogprobecmd,
                    sizeof(float) * NBmode);
             if (auxDMmvalenable == 1)
@@ -1715,10 +2141,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                 state->imgtbuff_mvalDM.md[0].cnt1    = (uint64_t) done_slice;
                 state->imgtbuff_mvalprobe.md[0].cnt1 = (uint64_t) done_slice;
                 state->imgtbuff_mvalWFS.md[0].cnt1   = (uint64_t) done_slice;
+                state->imgtbuff_mvalPFres.md[0].cnt1 = (uint64_t) done_slice;
                 state->imgtbuff_mvalOL.md[0].cnt1    = (uint64_t) done_slice;
                 processinfo_update_output_stream(processinfo, state->imgtbuff_mvalDM.im, NULL);
                 processinfo_update_output_stream(processinfo, state->imgtbuff_mvalprobe.im, NULL);
                 processinfo_update_output_stream(processinfo, state->imgtbuff_mvalWFS.im, NULL);
+                processinfo_update_output_stream(processinfo, state->imgtbuff_mvalPFres.im, NULL);
                 processinfo_update_output_stream(processinfo, state->imgtbuff_mvalOL.im, NULL);
 
                 double inv_n =
@@ -1998,18 +2426,27 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
     X(".comp.dmclip.maxstroke", &dmclip_maxstroke, FPTYPE_FLOAT32, 0,                              \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "symmetric DM actuator stroke rail [+/- um]")        \
     X(".comp.dmclip.gain", &dmclip_gain, FPTYPE_FLOAT32, 0,                                        \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "modal anti-windup pullback gain [0..0.5]")          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "modal anti-windup pullback gain [0..0.85]")         \
+    X(".comp.dmclip.psol_gain", &dmclip_psol_gain, FPTYPE_FLOAT32, 0,                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "PSOL realized-OPD feedback weight when actstream is connected [0..1]")                      \
     X(".comp.dmclip.start", &dmclip_start, FPTYPE_UINT32, 0,                                       \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
       "first mode index pulled back by dmclip (protects low-order/petal modes)")                   \
     X(".comp.dmclip.dmstream", dmclip_dmstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
-      "total DM disp stream to monitor")                                                           \
+      "total DM disp stream to monitor (requested OPD)")                                           \
+    X(".comp.dmclip.actstream", dmclip_actstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,      \
+      "optional realized-OPD stream from dmpreshaper (e.g. dm01actual)")                           \
+    X(".comp.dmclip.defstream", dmclip_defstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,      \
+      "optional atomic OPD deficit stream from dmpreshaper (e.g. dm01deficit)")                    \
     X(".comp.dmclip.cmstream", dmclip_cmstream, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
       "DM modal basis cube (def: aolN_CMmodesDM)")                                                 \
     X(".comp.dmclip.clip_frames", &dmclip_clip_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,    \
-      "cumulative frames with >= 1 clipped DM actuator")                                           \
+      "cumulative frames with >= 1 clipped/deficit DM actuator")                                   \
     X(".comp.dmclip.peak_um", &dmclip_peak_um, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
       "peak |dmstream| actuator command seen [um]")                                                \
+    X(".comp.dmclip.peak_deficit_um", &dmclip_peak_deficit_um, FPTYPE_FLOAT32, 0,                  \
+      FPFLAG_DEFAULT_OUTPUT, "peak |actstream - dmstream| OPD deficit seen [um]")                  \
     X(".comp.tbuff", &comptbuff, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,          \
       "compute telemetry buffers")                                                                 \
     X(".comp.autolim", &autolim, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,          \
@@ -2029,6 +2466,8 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "auxDM mod period [frame]")                          \
     X(".PF.enable", &enablePF, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,            \
       "enable predictive filter")                                                                  \
+    X(".PF.mode", &PF_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,              \
+      "PF blend law (0=convex legacy, 1=parallel residual-integrator)")                            \
     X(".PF.NBblock", &PF_NBblock, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,        \
       "nb blocks to wait from")                                                                    \
     X(".PF.maxwaitus", &PF_maxwaitus, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
@@ -2119,13 +2558,28 @@ static MILK_HOT errno_t modalfilter_compute(const MILK_RUNNABLE *self)
 
     MFILT_STATE *state = modal_filter_init(NBmode);
 
-    // Optional DM actuator-stroke anti-windup streams (dm01disp + aolN_CMmodesDM)
+    // Optional DM actuator-stroke / realized-OPD anti-windup streams (dm01disp/actual/deficit)
     state->imgDMclip.ID = -1;
+    state->imgDMact.ID  = -1;
+    state->imgDMdef.ID  = -1;
     state->imgCMdm.ID   = -1;
     if (dmclip_dmstream[0] != '\0' && strcmp(dmclip_dmstream, "none") != 0)
     {
         state->imgDMclip = imgid_make_from_fpskey(dmclip_dmstream, dcfpsname, ".comp.dmclip.dmstream");
         resolveIMGID(&state->imgDMclip, ERRMODE_NULL, dcimg, dcnimg);
+
+        if (dmclip_defstream[0] != '\0' && strcmp(dmclip_defstream, "none") != 0)
+        {
+            state->imgDMdef =
+                imgid_make_from_fpskey(dmclip_defstream, dcfpsname, ".comp.dmclip.defstream");
+            resolveIMGID(&state->imgDMdef, ERRMODE_NULL, dcimg, dcnimg);
+        }
+        if (dmclip_actstream[0] != '\0' && strcmp(dmclip_actstream, "none") != 0)
+        {
+            state->imgDMact =
+                imgid_make_from_fpskey(dmclip_actstream, dcfpsname, ".comp.dmclip.actstream");
+            resolveIMGID(&state->imgDMact, ERRMODE_NULL, dcimg, dcnimg);
+        }
 
         char cm_name[STRINGMAXLEN_STREAMNAME];
         if (dmclip_cmstream[0] != '\0' && strcmp(dmclip_cmstream, "none") != 0)
@@ -2148,6 +2602,9 @@ static MILK_HOT errno_t modalfilter_compute(const MILK_RUNNABLE *self)
             {
                 state->dmclip_npix      = dm_npix;
                 state->dmclip_inv_norm2 = (float *) calloc(NBmode, sizeof(float));
+                state->dmclip_pinv =
+                    (float *) calloc((size_t) NBmode * dm_npix, sizeof(float));
+                state->dmclip_cm_active = (uint8_t *) calloc(dm_npix, sizeof(uint8_t));
                 state->dmclip_raw       = (float *) calloc(NBmode, sizeof(float));
                 state->dmclip_aw        = (float *) calloc(NBmode, sizeof(float));
                 state->dmclip_idx       = (uint32_t *) calloc(dm_npix, sizeof(uint32_t));

@@ -77,6 +77,19 @@ static float    p_deconv_tmax_ms                          = 0.0f;
 static int64_t  p_energy_weight                           = 1;
 static uint32_t p_stencil_rad                             = 2;
 static int64_t  p_fill_uncal                              = 0;
+static int64_t  p_fill_radial                             = 1;
+static uint32_t p_sstat_mode                              = 0;
+static int64_t  p_sstat_only                              = 0;
+static uint32_t p_sstat_dmx                               = 64;
+static uint32_t p_sstat_dmy                               = 64;
+static char     p_sstat_opdrm[FUNCTION_PARAMETER_STRMAXLEN] = "";
+static float    p_sstat_f0_hz                             = 1355.0f;
+static float    p_sstat_pitch_mm                          = 1.5f;
+static float    p_sstat_wave_c                            = 7.9f;
+static float    p_sstat_bend_beta                         = 0.0132f;
+static uint32_t p_sstat_rim_bc                            = 1;
+static uint32_t p_sstat_rad                               = 2;
+static float    p_sstat_reg                               = 0.0f;
 
 static float o_err_before      = 0.0f;
 static float o_err_after       = 0.0f;
@@ -133,6 +146,33 @@ static float o_max_step_gain   = 0.0f;
       "local neighborhood half-width R for KMODE=4 ((2R+1)x(2R+1) per-actuator stencil, 1..5)")    \
     X(".fill_uncal", &p_fill_uncal, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "KMODE=3/4: smoothly interpolate uncalibrated actuators from calibrated neighbors")          \
+    X(".fill_radial", &p_fill_radial, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
+      "KMODE=4 fill_uncal: match radius & rotate stencil azimuthally around circular rim")         \
+    X(".sstat.mode", &p_sstat_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "static OPD->force zonal stencil: 0=off | 1=plate PDE 5x5 | 2=blind OPD-RM local pinv")      \
+    X(".sstat.only", &p_sstat_only, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
+      "synthesize static-only KMODE=4 kernel (C_dyn=0) without requiring a 3D RM")                 \
+    X(".sstat.dmx", &p_sstat_dmx, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
+      "DM X size for .sstat.only=ON (default 64)")                                                 \
+    X(".sstat.dmy", &p_sstat_dmy, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
+      "DM Y size for .sstat.only=ON (default 64)")                                                 \
+    X(".sstat.opdrm", p_sstat_opdrm, FPTYPE_FITSFILENAME, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                     \
+      "measured static actuator-to-OPD cube [dmx, dmy, N_in] for .sstat.mode=2")                   \
+    X(".sstat.f0_hz", &p_sstat_f0_hz, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
+      "plate PDE fundamental frequency f0 [Hz] for .sstat.mode=1")                                 \
+    X(".sstat.pitch_mm", &p_sstat_pitch_mm, FPTYPE_FLOAT32, 0,                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "actuator pitch [mm] for .sstat.mode=1")            \
+    X(".sstat.wave_c", &p_sstat_wave_c, FPTYPE_FLOAT32, 0,                                         \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "membrane wave speed c_m [m/s] for .sstat.mode=1")  \
+    X(".sstat.bend_beta", &p_sstat_bend_beta, FPTYPE_FLOAT32, 0,                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "flexural dispersion beta [m^2/s] (.sstat.mode=1)") \
+    X(".sstat.rim_bc", &p_sstat_rim_bc, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
+      "plate PDE rim BC for .sstat.mode=1: 1=free Neumann | 0=clamped Dirichlet")                  \
+    X(".sstat.rad", &p_sstat_rad, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
+      "static zonal stencil radius R_s (1..5, default 2 -> 5x5)")                                  \
+    X(".sstat.reg", &p_sstat_reg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
+      "optional high-k Tikhonov regularization on S_STAT (0 = exact plate inverse)")          \
     X(".out.err_before", &o_err_before, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \
       "unshaped tracking error norm vs ideal target")                                              \
     X(".out.err_after", &o_err_after, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                    \
@@ -314,6 +354,12 @@ typedef struct
     double   ov_before_pct;
     double   ov_after_pct;
     double   off_red_x;
+    int      has_s_stat;
+    uint32_t sstat_rad;
+    uint32_t sstat_nb;
+    int      has_a_fwd;
+    uint32_t afwd_rad;
+    uint32_t afwd_nb;
 } PS_OUT_META;
 
 static int ps_write_mef_kernel(const char        *raw_path,
@@ -322,6 +368,8 @@ static int ps_write_mef_kernel(const char        *raw_path,
                                const float       *p_fwd,
                                const float       *p_pinv,
                                const long         p_naxes[3],
+                               const float       *s_stat,
+                               const float       *a_fwd,
                                const PS_OUT_META *meta)
 {
     const char *path = (raw_path[0] == '!') ? (raw_path + 1) : raw_path;
@@ -405,6 +453,33 @@ static int ps_write_mef_kernel(const char        *raw_path,
                     &status);
     dval = meta->off_red_x;
     fits_update_key(fptr, TDOUBLE, "OFFREDX", &dval, "Peak off-diagonal reduction factor", &status);
+    if (meta->has_s_stat && s_stat != NULL)
+    {
+        lval = 1;
+        fits_update_key(fptr, TLONG, "SSTATON", &lval,
+                        "1=static OPD->force zonal stencil S_STAT present", &status);
+        lval = (long) meta->sstat_rad;
+        fits_update_key(fptr, TLONG, "SSTATRAD", &lval, "Static S_STAT stencil radius R_s",
+                        &status);
+        lval = (long) meta->sstat_nb;
+        fits_update_key(fptr, TLONG, "SSTATNB", &lval, "Static S_STAT neighbors ((2*R_s+1)^2)",
+                        &status);
+        lval = 1;
+        fits_update_key(fptr, TLONG, "SSTATPRE", &lval,
+                        "1=cascade f_eq=S_STAT*w_des feeds C_dyn", &status);
+    }
+    if (meta->has_a_fwd && a_fwd != NULL)
+    {
+        lval = 1;
+        fits_update_key(fptr, TLONG, "AFWDON", &lval,
+                        "1=exact static forward operator A_FWD present", &status);
+        lval = (long) meta->afwd_rad;
+        fits_update_key(fptr, TLONG, "AFWDRAD", &lval, "Forward A_FWD stencil radius R_f",
+                        &status);
+        lval = (long) meta->afwd_nb;
+        fits_update_key(fptr, TLONG, "AFWDNB", &lval, "Forward A_FWD neighbors ((2*R_f+1)^2)",
+                        &status);
+    }
 
     fits_write_img(fptr, TFLOAT, 1, n_c, (void *) c_data, &status);
 
@@ -423,6 +498,36 @@ static int ps_write_mef_kernel(const char        *raw_path,
         fits_update_key(fptr, TSTRING, "EXTNAME", (void *) "P_PINV",
                         "Dual projection basis (P_PINV^T P_FWD = I)", &status);
         fits_write_img(fptr, TFLOAT, 1, n_p, (void *) p_pinv, &status);
+    }
+
+    /* Optional static OPD->force zonal stencil S_STAT [sstat_nb, dmx*dmy] */
+    if (meta->has_s_stat && s_stat != NULL)
+    {
+        long     ax_s[2] = { (long) meta->sstat_nb, (long) ((size_t) meta->dmx * meta->dmy) };
+        LONGLONG n_s     = (LONGLONG) ax_s[0] * ax_s[1];
+        fits_create_img(fptr, FLOAT_IMG, 2, ax_s, &status);
+        fits_update_key(fptr, TSTRING, "EXTNAME", (void *) "S_STAT",
+                        "Per-actuator static OPD->force gather stencil", &status);
+        lval = (long) meta->sstat_rad;
+        fits_update_key(fptr, TLONG, "SSTATRAD", &lval, "Static stencil radius R_s", &status);
+        lval = (long) meta->sstat_nb;
+        fits_update_key(fptr, TLONG, "SSTATNB", &lval, "Static stencil neighbors", &status);
+        fits_write_img(fptr, TFLOAT, 1, n_s, (void *) s_stat, &status);
+    }
+
+    /* Optional exact SPD static forward operator A_FWD [afwd_nb, dmx*dmy] for dm01actual */
+    if (meta->has_a_fwd && a_fwd != NULL)
+    {
+        long     ax_f[2] = { (long) meta->afwd_nb, (long) ((size_t) meta->dmx * meta->dmy) };
+        LONGLONG n_f     = (LONGLONG) ax_f[0] * ax_f[1];
+        fits_create_img(fptr, FLOAT_IMG, 2, ax_f, &status);
+        fits_update_key(fptr, TSTRING, "EXTNAME", (void *) "A_FWD",
+                        "Per-actuator exact static forward equilibrium operator", &status);
+        lval = (long) meta->afwd_rad;
+        fits_update_key(fptr, TLONG, "AFWDRAD", &lval, "Forward stencil radius R_f", &status);
+        lval = (long) meta->afwd_nb;
+        fits_update_key(fptr, TLONG, "AFWDNB", &lval, "Forward stencil neighbors", &status);
+        fits_write_img(fptr, TFLOAT, 1, n_f, (void *) a_fwd, &status);
     }
 
     fits_close_file(fptr, &status);
@@ -877,6 +982,415 @@ static int ps_deconv_twosided_toeplitz(const double *s_obs,
 }
 
 /* ================================================================
+ * 3b. STATIC OPD->FORCE ZONAL STENCIL BUILDERS (S_STAT & A_FWD)
+ * ============================================================= */
+
+static int ps_build_plate_stencil_grid(size_t  dmx,
+                                       size_t  dmy,
+                                       double  k2,
+                                       double  k4,
+                                       int     rim_bc,
+                                       float **out_f32)
+{
+    const size_t n_dm = dmx * dmy;
+    const size_t n_nb = 25u; /* exact 5x5 biharmonic stencil (R = 2) */
+    uint8_t     *mask = (uint8_t *) calloc(n_dm, sizeof(uint8_t));
+    double      *lc   = (double *) calloc(n_dm, sizeof(double));
+    double      *ln   = (double *) calloc(n_dm * 4u, sizeof(double));
+    float       *st   = (float *) calloc(n_dm * n_nb, sizeof(float));
+    if (!mask || !lc || !ln || !st)
+    {
+        free(st);
+        free(ln);
+        free(lc);
+        free(mask);
+        return -1;
+    }
+
+    const double cx    = 0.5 * (double) (dmx - 1u);
+    const double cy    = 0.5 * (double) (dmy - 1u);
+    const double r_rim = 0.5 * (double) ((dmx < dmy) ? dmx : dmy) + 0.5;
+    const double r2max = r_rim * r_rim;
+    for (size_t ay = 0; ay < dmy; ay++)
+    {
+        const double dy = (double) ay - cy;
+        for (size_t ax = 0; ax < dmx; ax++)
+        {
+            const double dx = (double) ax - cx;
+            if (dx * dx + dy * dy <= r2max)
+            {
+                mask[ay * dmx + ax] = 1u;
+            }
+        }
+    }
+
+    static const int ddx[4] = { -1, 1, 0, 0 };
+    static const int ddy[4] = { 0, 0, -1, 1 };
+    for (size_t ay = 0; ay < dmy; ay++)
+    {
+        for (size_t ax = 0; ax < dmx; ax++)
+        {
+            const size_t id = ay * dmx + ax;
+            if (!mask[id])
+            {
+                continue;
+            }
+            int deg = 0;
+            for (int d = 0; d < 4; d++)
+            {
+                int nx = (int) ax + ddx[d];
+                int ny = (int) ay + ddy[d];
+                if (nx >= 0 && nx < (int) dmx && ny >= 0 && ny < (int) dmy &&
+                    mask[(size_t) ny * dmx + (size_t) nx])
+                {
+                    ln[id * 4u + (size_t) d] = 1.0;
+                    deg++;
+                }
+            }
+            lc[id] = (rim_bc == 1) ? -(double) deg : -4.0;
+        }
+    }
+
+    for (size_t ay = 0; ay < dmy; ay++)
+    {
+        for (size_t ax = 0; ax < dmx; ax++)
+        {
+            const size_t id = ay * dmx + ax;
+            if (!mask[id])
+            {
+                continue;
+            }
+            double s5[25];
+            memset(s5, 0, sizeof(s5));
+            const double lc0 = lc[id];
+            s5[12]          += 1.0 - k2 * lc0 + k4 * lc0 * lc0;
+
+            for (int d1 = 0; d1 < 4; d1++)
+            {
+                const double w1 = ln[id * 4u + (size_t) d1];
+                if (w1 == 0.0)
+                {
+                    continue;
+                }
+                const int    mx = (int) ax + ddx[d1];
+                const int    my = (int) ay + ddy[d1];
+                const size_t md = (size_t) my * dmx + (size_t) mx;
+                const size_t p1 = (size_t) ((ddy[d1] + 2) * 5 + (ddx[d1] + 2));
+                s5[p1]         += (-k2 + k4 * (lc0 + lc[md])) * w1;
+
+                for (int d2 = 0; d2 < 4; d2++)
+                {
+                    const double w2 = ln[md * 4u + (size_t) d2];
+                    if (w2 == 0.0)
+                    {
+                        continue;
+                    }
+                    const int    ox = ddx[d1] + ddx[d2];
+                    const int    oy = ddy[d1] + ddy[d2];
+                    const size_t p2 = (size_t) ((oy + 2) * 5 + (ox + 2));
+                    s5[p2]         += k4 * w1 * w2;
+                }
+            }
+            float *dst = &st[id * n_nb];
+            for (size_t p = 0; p < n_nb; p++)
+            {
+                dst[p] = (float) s5[p];
+            }
+        }
+    }
+
+    free(ln);
+    free(lc);
+    free(mask);
+    *out_f32 = st;
+    return 0;
+}
+
+static int ps_build_plate_sstat(size_t   dmx,
+                                size_t   dmy,
+                                double   f0_hz,
+                                double   pitch_mm,
+                                double   wave_c,
+                                double   bend_beta,
+                                int      rim_bc,
+                                double   reg,
+                                float  **sstat_out,
+                                float  **afwd_out)
+{
+    const double p_m  = ((pitch_mm > 1.0e-4) ? pitch_mm : 1.5) * 1.0e-3;
+    const double f0   = (f0_hz > 1.0) ? f0_hz : 1355.0;
+    const double w0   = 2.0 * 3.14159265358979323846 * f0;
+    const double cm_p = ((wave_c >= 0.0) ? wave_c : 7.9) / p_m;
+    const double b_p  = ((bend_beta >= 0.0) ? bend_beta : 0.0132) / (p_m * p_m);
+    const double k2   = (cm_p / w0) * (cm_p / w0);
+    const double k4   = (b_p / w0) * (b_p / w0);
+
+    if (ps_build_plate_stencil_grid(dmx, dmy, k2, k4, rim_bc, afwd_out) != 0)
+    {
+        return -1;
+    }
+    if (reg <= 1.0e-12)
+    {
+        const size_t n = dmx * dmy * 25u;
+        *sstat_out     = (float *) malloc(sizeof(float) * n);
+        if (*sstat_out == NULL)
+        {
+            free(*afwd_out);
+            *afwd_out = NULL;
+            return -1;
+        }
+        memcpy(*sstat_out, *afwd_out, sizeof(float) * n);
+        return 0;
+    }
+    const double k2_s = k2 / (1.0 + reg * 8.0 * k2);
+    const double k4_s = k4 / (1.0 + reg * 64.0 * k4);
+    if (ps_build_plate_stencil_grid(dmx, dmy, k2_s, k4_s, rim_bc, sstat_out) != 0)
+    {
+        free(*afwd_out);
+        *afwd_out = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+static int ps_build_blind_sstat(const char *opdrm_path,
+                                size_t      dmx,
+                                size_t      dmy,
+                                const int  *mode_ax,
+                                const int  *mode_ay,
+                                const double *mode_amp,
+                                const int  *act2mode,
+                                size_t      n_in,
+                                uint32_t    rad,
+                                double      reg,
+                                int         fill_uncal,
+                                float     **sstat_out)
+{
+    double *opd_raw  = NULL;
+    int     naxis    = 0;
+    long    naxes[3] = { 1, 1, 1 };
+    if (ps_load_fits_f64(opdrm_path, &opd_raw, &naxis, naxes, NULL) != 0)
+    {
+        fprintf(stderr, "compdmpreshaper: failed to load .sstat.opdrm '%s'\n", opdrm_path);
+        return -1;
+    }
+    const size_t n_dm = dmx * dmy;
+    size_t       n_m  = 0;
+    if (naxis == 3 && (size_t) naxes[0] == dmx && (size_t) naxes[1] == dmy)
+    {
+        n_m = (size_t) naxes[2];
+    }
+    else if (naxis == 2 && (size_t) naxes[0] == n_dm)
+    {
+        n_m = (size_t) naxes[1];
+    }
+    if (n_m != n_in)
+    {
+        fprintf(stderr, "compdmpreshaper: .sstat.opdrm shape mismatch (n_m=%zu vs n_in=%zu)\n",
+                n_m, n_in);
+        free(opd_raw);
+        return -1;
+    }
+
+    const int    rad_i = (int) ((rad >= 1u && rad <= 5u) ? rad : 2u);
+    const int    side  = 2 * rad_i + 1;
+    const size_t n_nb  = (size_t) (side * side);
+    const int    obs_r = rad_i + 3;
+    const double lam_s = (reg > 1.0e-9) ? reg : 1.0e-5;
+
+    float *st = (float *) calloc(n_dm * n_nb, sizeof(float));
+    if (st == NULL)
+    {
+        free(opd_raw);
+        return -1;
+    }
+
+    size_t *loc_q  = (size_t *) malloc(sizeof(size_t) * n_nb);
+    size_t *obs_id = (size_t *) malloc(sizeof(size_t) * n_dm);
+    double *a_mat  = (double *) malloc(sizeof(double) * n_nb * n_nb);
+    double *rhs0   = (double *) malloc(sizeof(double) * n_nb);
+    double *ones   = (double *) malloc(sizeof(double) * n_nb);
+    if (!loc_q || !obs_id || !a_mat || !rhs0 || !ones)
+    {
+        free(ones);
+        free(rhs0);
+        free(a_mat);
+        free(obs_id);
+        free(loc_q);
+        free(st);
+        free(opd_raw);
+        return -1;
+    }
+
+    int ok = 1;
+    for (size_t m = 0; m < n_in; m++)
+    {
+        const int    jx = mode_ax[m];
+        const int    jy = mode_ay[m];
+        const size_t jm = (size_t) jy * dmx + (size_t) jx;
+
+        size_t n_loc = 0;
+        for (int dy = -rad_i; dy <= rad_i; dy++)
+        {
+            int qy = jy + dy;
+            if (qy < 0 || qy >= (int) dmy)
+            {
+                continue;
+            }
+            for (int dx = -rad_i; dx <= rad_i; dx++)
+            {
+                int qx = jx + dx;
+                if (qx < 0 || qx >= (int) dmx)
+                {
+                    continue;
+                }
+                int qm = act2mode[(size_t) qy * dmx + (size_t) qx];
+                if (qm >= 0)
+                {
+                    loc_q[n_loc++] = (size_t) qm;
+                }
+            }
+        }
+        if (n_loc == 0)
+        {
+            loc_q[n_loc++] = m;
+        }
+
+        size_t n_obs = 0;
+        for (int dy = -obs_r; dy <= obs_r; dy++)
+        {
+            int ry = jy + dy;
+            if (ry < 0 || ry >= (int) dmy)
+            {
+                continue;
+            }
+            for (int dx = -obs_r; dx <= obs_r; dx++)
+            {
+                int rx = jx + dx;
+                if (rx < 0 || rx >= (int) dmx)
+                {
+                    continue;
+                }
+                size_t rd = (size_t) ry * dmx + (size_t) rx;
+                if (act2mode[rd] >= 0)
+                {
+                    obs_id[n_obs++] = rd;
+                }
+            }
+        }
+
+        memset(a_mat, 0, sizeof(double) * n_loc * n_loc);
+        memset(rhs0, 0, sizeof(double) * n_loc);
+        for (size_t iq = 0; iq < n_loc; iq++)
+        {
+            const size_t qm = loc_q[iq];
+            const double aq = (fabs(mode_amp[qm]) > 1.0e-12) ? mode_amp[qm] : 1.0;
+            const double *gq = &opd_raw[qm * n_dm];
+            ones[iq]         = 1.0;
+            rhs0[iq]         = gq[jm] / aq;
+            for (size_t jq = iq; jq < n_loc; jq++)
+            {
+                const size_t q2  = loc_q[jq];
+                const double aq2 = (fabs(mode_amp[q2]) > 1.0e-12) ? mode_amp[q2] : 1.0;
+                const double *g2 = &opd_raw[q2 * n_dm];
+                double        s  = 0.0;
+                for (size_t ir = 0; ir < n_obs; ir++)
+                {
+                    size_t rd = obs_id[ir];
+                    s        += (gq[rd] / aq) * (g2[rd] / aq2);
+                }
+                a_mat[iq * n_loc + jq] = s;
+                a_mat[jq * n_loc + iq] = s;
+            }
+            a_mat[iq * n_loc + iq] += lam_s;
+        }
+
+        lapack_int info = LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_loc, a_mat,
+                                         (lapack_int) n_loc);
+        if (info == 0)
+        {
+            info = LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_loc, 1, a_mat,
+                                  (lapack_int) n_loc, rhs0, 1);
+        }
+        if (info == 0)
+        {
+            info = LAPACKE_dpotrs(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_loc, 1, a_mat,
+                                  (lapack_int) n_loc, ones, 1);
+        }
+        if (info != 0)
+        {
+            ok = 0;
+            break;
+        }
+
+        /* Enforce exact unity piston preservation: sum_q s_q = 1 */
+        double sum_s = 0.0;
+        double sum_1 = 0.0;
+        for (size_t iq = 0; iq < n_loc; iq++)
+        {
+            sum_s += rhs0[iq];
+            sum_1 += ones[iq];
+        }
+        const double lag = (fabs(sum_1) > 1.0e-12) ? ((1.0 - sum_s) / sum_1) : 0.0;
+        for (size_t iq = 0; iq < n_loc; iq++)
+        {
+            const size_t qm   = loc_q[iq];
+            const int    ix   = mode_ax[qm];
+            const int    iy   = mode_ay[qm];
+            const int    dx   = jx - ix;
+            const int    dy   = jy - iy;
+            const size_t i_dm = (size_t) iy * dmx + (size_t) ix;
+            const size_t p_id = (size_t) ((dy + rad_i) * side + (dx + rad_i));
+            st[i_dm * n_nb + p_id] = (float) (rhs0[iq] + lag * ones[iq]);
+        }
+    }
+
+    if (ok && fill_uncal != 0 && n_in > 0)
+    {
+        for (int iy = 0; iy < (int) dmy; iy++)
+        {
+            for (int ix = 0; ix < (int) dmx; ix++)
+            {
+                const size_t i_dm = (size_t) iy * dmx + (size_t) ix;
+                if (act2mode[i_dm] >= 0)
+                {
+                    continue;
+                }
+                size_t best_m = 0;
+                double best_d = 1.0e30;
+                for (size_t m = 0; m < n_in; m++)
+                {
+                    double ddx = (double) ix - (double) mode_ax[m];
+                    double ddy = (double) iy - (double) mode_ay[m];
+                    double d2  = ddx * ddx + ddy * ddy;
+                    if (d2 < best_d)
+                    {
+                        best_d = d2;
+                        best_m = m;
+                    }
+                }
+                const size_t src_dm = (size_t) mode_ay[best_m] * dmx + (size_t) mode_ax[best_m];
+                memcpy(&st[i_dm * n_nb], &st[src_dm * n_nb], sizeof(float) * n_nb);
+            }
+        }
+    }
+
+    free(ones);
+    free(rhs0);
+    free(a_mat);
+    free(obs_id);
+    free(loc_q);
+    free(opd_raw);
+    if (!ok)
+    {
+        free(st);
+        return -1;
+    }
+    *sstat_out = st;
+    return 0;
+}
+
+/* ================================================================
  * 4.  RUNNABLE ENTRY POINT
  * ============================================================= */
 
@@ -889,7 +1403,73 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
         fpsresync_fps_to_modvar(dcfpsptr, dcfpsbindings, dcfpsnbindings, 1);
     }
 
-    if (p_resp3d[0] == '\0' || p_inmodes[0] == '\0' || p_outkernel[0] == '\0')
+    if (p_outkernel[0] == '\0')
+    {
+        fprintf(stderr, "compdmpreshaper: .outkernel is required\n");
+        return RETURN_FAILURE;
+    }
+
+    /* Fast path: static-only zonal MIMO kernel (.sstat.only=ON, C_dyn=0) */
+    if (p_sstat_only != 0)
+    {
+        if (p_sstat_mode != 1u)
+        {
+            fprintf(stderr, "compdmpreshaper: .sstat.only=ON requires .sstat.mode=1\n");
+            return RETURN_FAILURE;
+        }
+        MILK_PROCINFO_INIT(self);
+        errno_t sret = RETURN_FAILURE;
+        MILK_PROCINFO_LOOPSTART(self);
+        {
+            const size_t dmx   = (p_sstat_dmx > 0u) ? p_sstat_dmx : 64u;
+            const size_t dmy   = (p_sstat_dmy > 0u) ? p_sstat_dmy : 64u;
+            const size_t n_dm  = dmx * dmy;
+            const double dt_s  = (p_dt_us > 0.0f) ? ((double) p_dt_us * 1.0e-6) : 5.0e-4;
+            float       *sstat = NULL;
+            float       *afwd  = NULL;
+            float       *czero = (float *) calloc(n_dm * 25u, sizeof(float));
+            if (czero != NULL &&
+                ps_build_plate_sstat(dmx, dmy, (double) p_sstat_f0_hz, (double) p_sstat_pitch_mm,
+                                     (double) p_sstat_wave_c, (double) p_sstat_bend_beta,
+                                     (int) p_sstat_rim_bc, (double) p_sstat_reg, &sstat,
+                                     &afwd) == 0)
+            {
+                PS_OUT_META smeta;
+                memset(&smeta, 0, sizeof(smeta));
+                smeta.kmode       = 4u;
+                smeta.dt_sec      = dt_s;
+                smeta.dmx         = (uint32_t) dmx;
+                smeta.dmy         = (uint32_t) dmy;
+                smeta.n_in        = (uint32_t) n_dm;
+                smeta.m_buf       = 1u;
+                smeta.stencil_rad = 2u;
+                smeta.stencil_nb  = 25u;
+                smeta.max_gain    = 1.0;
+                smeta.has_s_stat  = 1;
+                smeta.sstat_rad   = 2u;
+                smeta.sstat_nb    = 25u;
+                smeta.has_a_fwd   = 1;
+                smeta.afwd_rad    = 2u;
+                smeta.afwd_nb     = 25u;
+                long c_ax[3]      = { 25L, (long) n_dm, 1L };
+                long p_ax[3]      = { (long) dmx, (long) dmy, (long) n_dm };
+                if (ps_write_mef_kernel(p_outkernel, czero, c_ax, NULL, NULL, p_ax, sstat, afwd,
+                                        &smeta) == 0)
+                {
+                    sret = RETURN_SUCCESS;
+                }
+            }
+            free(czero);
+            free(afwd);
+            free(sstat);
+            break;
+        }
+        MILK_PROCINFO_END(self);
+        DEBUG_TRACE_FEXIT();
+        return sret;
+    }
+
+    if (p_resp3d[0] == '\0' || p_inmodes[0] == '\0')
     {
         fprintf(stderr, "compdmpreshaper: .resp3d, .inmodes, and .outkernel are required\n");
         return RETURN_FAILURE;
@@ -913,6 +1493,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
     float  *c_out_f32 = NULL;
     float  *pf_f32    = NULL;
     float  *pp_f32    = NULL;
+    float  *sstat_f32 = NULL;
+    float  *afwd_f32  = NULL;
     int    *mode_ax   = NULL;
     int    *mode_ay   = NULL;
     double *mode_amp  = NULL;
@@ -1887,8 +2469,9 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
                                  ? (off_pre_pk / ((off_post_pk > 1.0e-12) ? off_post_pk : 1.0e-12))
                                  : 1.0;
 
-    /* 9. Write self-contained MEF kernel FITS file */
+    /* 9. Optional static OPD->force zonal stencil S_STAT & forward A_FWD */
     PS_OUT_META meta;
+    memset(&meta, 0, sizeof(meta));
     meta.kmode         = kmode;
     meta.dt_sec        = dt_sec;
     meta.dmx           = (uint32_t) dmx;
@@ -1912,6 +2495,42 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
     meta.ov_after_pct  = ov_post;
     meta.off_red_x     = off_red_x;
 
+    if (p_sstat_mode == 1u)
+    {
+        if (ps_build_plate_sstat(dmx, dmy, (double) p_sstat_f0_hz, (double) p_sstat_pitch_mm,
+                                 (double) p_sstat_wave_c, (double) p_sstat_bend_beta,
+                                 (int) p_sstat_rim_bc, (double) p_sstat_reg, &sstat_f32,
+                                 &afwd_f32) != 0)
+        {
+            goto cleanup;
+        }
+        meta.has_s_stat = 1;
+        meta.sstat_rad  = 2u;
+        meta.sstat_nb   = 25u;
+        meta.has_a_fwd  = 1;
+        meta.afwd_rad   = 2u;
+        meta.afwd_nb    = 25u;
+    }
+    else if (p_sstat_mode == 2u)
+    {
+        if (p_sstat_opdrm[0] == '\0' || !mode_ax || !mode_ay || !mode_amp || !act2mode)
+        {
+            fprintf(stderr,
+                    "compdmpreshaper: .sstat.mode=2 requires KMODE=3/4 and .sstat.opdrm\n");
+            goto cleanup;
+        }
+        const uint32_t sr = (p_sstat_rad >= 1u && p_sstat_rad <= 5u) ? p_sstat_rad : 2u;
+        if (ps_build_blind_sstat(p_sstat_opdrm, dmx, dmy, mode_ax, mode_ay, mode_amp, act2mode,
+                                 n_in, sr, (double) p_sstat_reg, (int) p_fill_uncal,
+                                 &sstat_f32) != 0)
+        {
+            goto cleanup;
+        }
+        meta.has_s_stat = 1;
+        meta.sstat_rad  = sr;
+        meta.sstat_nb   = (2u * sr + 1u) * (2u * sr + 1u);
+    }
+
     long p_naxes[3] = { (long) dmx, (long) dmy, (long) n_in };
     if (kmode == 2u)
     {
@@ -1925,7 +2544,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
             c_out_f32[k] = (float) c_kern[(k * n_in + 0) * n_in + 0];
         }
         long c_naxes[3] = { 1, 1, (long) m_buf };
-        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, &meta) != 0)
+        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, sstat_f32,
+                                afwd_f32, &meta) != 0)
         {
             goto cleanup;
         }
@@ -1982,7 +2602,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
             }
         }
         long c_naxes[3] = { (long) dmx, (long) dmy, (long) m_buf };
-        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, &meta) != 0)
+        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, sstat_f32,
+                                afwd_f32, &meta) != 0)
         {
             goto cleanup;
         }
@@ -2039,7 +2660,11 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
         }
         if (p_fill_uncal != 0 && n_in > 0)
         {
-            /* Fill uncalibrated actuators by copying the stencil of their nearest calibrated neighbor */
+            /* Fill uncalibrated actuators: when fill_radial=ON, match radial distance to DM
+             * center and azimuthally rotate the calibrated stencil so a radial strip/wedge
+             * accurately populates the full 360-degree asymmetric circular free rim. */
+            const double cx = 0.5 * (double) (dmx - 1u);
+            const double cy = 0.5 * (double) (dmy - 1u);
             for (int iy = 0; iy < (int) dmy; iy++)
             {
                 for (int ix = 0; ix < (int) dmx; ix++)
@@ -2049,21 +2674,43 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
                     {
                         continue;
                     }
-                    size_t best_m = 0;
-                    double best_d = 1.0e30;
+                    const double r_dst  = hypot((double) ix - cx, (double) iy - cy);
+                    const double th_dst = atan2((double) iy - cy, (double) ix - cx);
+                    size_t       best_m = 0;
+                    double       best_c = 1.0e30;
                     for (size_t m = 0; m < n_in; m++)
                     {
-                        double ddx = (double) ix - (double) mode_ax[m];
-                        double ddy = (double) iy - (double) mode_ay[m];
-                        double d2  = ddx * ddx + ddy * ddy;
-                        if (d2 < best_d)
+                        double cost = 0.0;
+                        if (p_fill_radial != 0)
                         {
-                            best_d = d2;
+                            double r_src =
+                                hypot((double) mode_ax[m] - cx, (double) mode_ay[m] - cy);
+                            double dr  = fabs(r_dst - r_src);
+                            double ddx = (double) ix - (double) mode_ax[m];
+                            double ddy = (double) iy - (double) mode_ay[m];
+                            cost       = dr + 1.0e-3 * hypot(ddx, ddy);
+                        }
+                        else
+                        {
+                            double ddx = (double) ix - (double) mode_ax[m];
+                            double ddy = (double) iy - (double) mode_ay[m];
+                            cost       = ddx * ddx + ddy * ddy;
+                        }
+                        if (cost < best_c)
+                        {
+                            best_c = cost;
                             best_m = m;
                         }
                     }
                     const size_t src_dm =
                         (size_t) mode_ay[best_m] * dmx + (size_t) mode_ax[best_m];
+                    const double th_src =
+                        atan2((double) mode_ay[best_m] - cy, (double) mode_ax[best_m] - cx);
+                    const double dth =
+                        (p_fill_radial != 0 && r_dst > 1.0) ? (th_dst - th_src) : 0.0;
+                    const double cd  = cos(dth);
+                    const double sd  = sin(dth);
+
                     for (size_t k = 0; k < m_buf; k++)
                     {
                         const float *src = &c_out_f32[(k * n_dm + src_dm) * st_nb];
@@ -2073,11 +2720,48 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
                             int jy = iy + dy;
                             for (int dx = -rad_i; dx <= rad_i; dx++)
                             {
-                                int    jx = ix + dx;
-                                size_t p  = (size_t) ((dy + rad_i) * side + (dx + rad_i));
-                                if (jx >= 0 && jx < (int) dmx && jy >= 0 && jy < (int) dmy)
+                                int jx = ix + dx;
+                                if (jx < 0 || jx >= (int) dmx || jy < 0 || jy >= (int) dmy)
+                                {
+                                    continue;
+                                }
+                                size_t p = (size_t) ((dy + rad_i) * side + (dx + rad_i));
+                                if (fabs(dth) < 1.0e-6)
                                 {
                                     dst[p] = src[p];
+                                }
+                                else
+                                {
+                                    /* Rotate (dx, dy) back by -dth into source stencil frame */
+                                    double sx = (cd * (double) dx + sd * (double) dy) +
+                                                (double) rad_i;
+                                    double sy = (-sd * (double) dx + cd * (double) dy) +
+                                                (double) rad_i;
+                                    int    x0 = (int) floor(sx);
+                                    int    y0 = (int) floor(sy);
+                                    double fx = sx - (double) x0;
+                                    double fy = sy - (double) y0;
+                                    double v  = 0.0;
+                                    for (int oy = 0; oy <= 1; oy++)
+                                    {
+                                        int yy = y0 + oy;
+                                        if (yy < 0 || yy >= side)
+                                        {
+                                            continue;
+                                        }
+                                        double wy = (oy == 0) ? (1.0 - fy) : fy;
+                                        for (int ox = 0; ox <= 1; ox++)
+                                        {
+                                            int xx = x0 + ox;
+                                            if (xx < 0 || xx >= side)
+                                            {
+                                                continue;
+                                            }
+                                            double wx = (ox == 0) ? (1.0 - fx) : fx;
+                                            v += wx * wy * (double) src[(size_t) (yy * side + xx)];
+                                        }
+                                    }
+                                    dst[p] = (float) v;
                                 }
                             }
                         }
@@ -2086,7 +2770,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
             }
         }
         long c_naxes[3] = { (long) st_nb, (long) n_dm, (long) m_buf };
-        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, &meta) != 0)
+        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, NULL, NULL, p_naxes, sstat_f32,
+                                afwd_f32, &meta) != 0)
         {
             goto cleanup;
         }
@@ -2110,8 +2795,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
             pp_f32[i] = (float) p_pinv_d[i];
         }
         long c_naxes[3] = { (long) n_in, (long) n_in, (long) m_buf };
-        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, pf_f32, pp_f32, p_naxes, &meta) !=
-            0)
+        if (ps_write_mef_kernel(p_outkernel, c_out_f32, c_naxes, pf_f32, pp_f32, p_naxes,
+                                sstat_f32, afwd_f32, &meta) != 0)
         {
             goto cleanup;
         }
@@ -2157,6 +2842,8 @@ static MILK_HOT errno_t compdmpreshaper_compute(const MILK_RUNNABLE *self)
     ret = RETURN_SUCCESS;
 
 cleanup:
+    free(afwd_f32);
+    free(sstat_f32);
     free(act2mode);
     free(mode_amp);
     free(mode_ay);
