@@ -96,6 +96,14 @@ struct SL_ENGINE
     double *b1;
     double *w1;
     double  n1_eff[SL_MAX_CLUSTERS];
+    double  cl_e0_ema[SL_MAX_CLUSTERS];
+    double  split_grad[SL_MAX_CLUSTERS * SL_MAX_KEY_DIM];
+    double  key_scale_cur[SL_MAX_KEY_DIM];
+
+    /* C-native K x K Gram transfer-loss, merge & 4-bandwidth causal OOS ladder */
+    RV_BW_LADDER   bw_lad;
+    RV_XFER_RESULT last_xfer;
+    uint64_t       last_xfer_upd;
 
     /* Causal OOS Stein gates & running OOS MSE accumulators */
     double c0_ey;
@@ -114,6 +122,8 @@ struct SL_ENGINE
     float   *ring_y0_act;
     float   *ring_y0_raw;
     float   *ring_dy1_raw;
+    float   *ring_dy1_bw; /* [SL_RING_SIZE * RV_NB_BW * M] */
+    float   *ring_z;      /* [SL_RING_SIZE * SL_MAX_KEY_DIM] */
     float   *ring_base;
     float   *ring_ol;
     float   *ring_wfs;
@@ -128,6 +138,7 @@ struct SL_ENGINE
     float  *cur_y0_act;
     float  *cur_y0_raw;
     float  *cur_dy1_raw;
+    float  *cur_dy1_bw; /* [RV_NB_BW * M] */
     float  *cur_base;
     double *blend_w;
 
@@ -241,6 +252,8 @@ SL_ENGINE *sl_engine_create(const SL_CONFIG *cfg_in)
     if (eng->cfg.gamma1 < 0.9 || eng->cfg.gamma1 > 1.0) eng->cfg.gamma1 = 0.995;
     if (eng->cfg.gate_eta < 0.9 || eng->cfg.gate_eta >= 1.0) eng->cfg.gate_eta = 0.995;
     if (eng->cfg.outlier_sig < 3.0) eng->cfg.outlier_sig = 12.0;
+    if (eng->cfg.merge_thresh <= 0.0) eng->cfg.merge_thresh = 1.25;
+    if (eng->cfg.merge_tau < 1.0) eng->cfg.merge_tau = 2.5;
 
     eng->M       = eng->cfg.n_modes;
     eng->q_sh    = (eng->cfg.q_shared <= eng->M) ? eng->cfg.q_shared : eng->M;
@@ -277,6 +290,8 @@ SL_ENGINE *sl_engine_create(const SL_CONFIG *cfg_in)
     eng->ring_y0_act  = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
     eng->ring_y0_raw  = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
     eng->ring_dy1_raw = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
+    eng->ring_dy1_bw  = (float *) calloc((size_t) SL_RING_SIZE * RV_NB_BW * M, sizeof(float));
+    eng->ring_z       = (float *) calloc((size_t) SL_RING_SIZE * SL_MAX_KEY_DIM, sizeof(float));
     eng->ring_base    = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
     eng->ring_ol      = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
     eng->ring_wfs     = (float *) calloc((size_t) SL_RING_SIZE * M, sizeof(float));
@@ -287,6 +302,7 @@ SL_ENGINE *sl_engine_create(const SL_CONFIG *cfg_in)
     eng->cur_y0_act   = (float *) calloc(M, sizeof(float));
     eng->cur_y0_raw   = (float *) calloc(M, sizeof(float));
     eng->cur_dy1_raw  = (float *) calloc(M, sizeof(float));
+    eng->cur_dy1_bw   = (float *) calloc((size_t) RV_NB_BW * M, sizeof(float));
     eng->cur_base     = (float *) calloc(M, sizeof(float));
     eng->blend_w      = (double *) calloc(mp, sizeof(double));
 
@@ -294,10 +310,10 @@ SL_ENGINE *sl_engine_create(const SL_CONFIG *cfg_in)
         !eng->dol_sd || !eng->dm_mean || !eng->dm_m2 || !eng->dm_sd || !eng->ol_prev ||
         !eng->dol_hist || !eng->G0 || !eng->b0 || !eng->w0 || !eng->G1 || !eng->b1 || !eng->w1 ||
         !eng->ring_phi || !eng->ring_y0_fit || !eng->ring_y0_act || !eng->ring_y0_raw ||
-        !eng->ring_dy1_raw || !eng->ring_base || !eng->ring_ol || !eng->ring_wfs ||
-        !eng->ring_tweak || !eng->cur_phi || !eng->cur_dol || !eng->cur_y0_fit ||
-        !eng->cur_y0_act || !eng->cur_y0_raw || !eng->cur_dy1_raw || !eng->cur_base ||
-        !eng->blend_w)
+        !eng->ring_dy1_raw || !eng->ring_dy1_bw || !eng->ring_z || !eng->ring_base ||
+        !eng->ring_ol || !eng->ring_wfs || !eng->ring_tweak || !eng->cur_phi || !eng->cur_dol ||
+        !eng->cur_y0_fit || !eng->cur_y0_act || !eng->cur_y0_raw || !eng->cur_dy1_raw ||
+        !eng->cur_dy1_bw || !eng->cur_base || !eng->blend_w)
     {
         sl_engine_destroy(eng);
         return NULL;
@@ -342,6 +358,8 @@ void sl_engine_destroy(SL_ENGINE *eng)
     free(eng->ring_y0_act);
     free(eng->ring_y0_raw);
     free(eng->ring_dy1_raw);
+    free(eng->ring_dy1_bw);
+    free(eng->ring_z);
     free(eng->ring_base);
     free(eng->ring_ol);
     free(eng->ring_wfs);
@@ -352,6 +370,7 @@ void sl_engine_destroy(SL_ENGINE *eng)
     free(eng->cur_y0_act);
     free(eng->cur_y0_raw);
     free(eng->cur_dy1_raw);
+    free(eng->cur_dy1_bw);
     free(eng->cur_base);
     free(eng->blend_w);
     free(eng);
@@ -419,8 +438,21 @@ void sl_engine_reset(SL_ENGINE *eng)
     memset(eng->w1, 0, sizeof(double) * (size_t) Kmax * mp);
     for (uint32_t k = 0; k < Kmax; k++)
     {
-        eng->n1_eff[k] = 0.0;
+        eng->n1_eff[k]    = 0.0;
+        eng->cl_e0_ema[k] = 0.0;
     }
+    memset(eng->split_grad, 0, sizeof(eng->split_grad));
+    for (uint32_t j = 0; j < SL_MAX_KEY_DIM; j++)
+    {
+        double ks = eng->cfg.key_scale[j];
+        eng->key_scale_cur[j] = (sl_isfinite_d(ks) && ks > 0.0) ? ks : 1.0;
+    }
+    rv_bw_ladder_init(&eng->bw_lad, eng->cfg.gate_eta);
+    memset(&eng->last_xfer, 0, sizeof(eng->last_xfer));
+    eng->last_xfer.best_merge_i     = -1;
+    eng->last_xfer.best_merge_j     = -1;
+    eng->last_xfer.best_merge_ratio = 1.0e30;
+    eng->last_xfer_upd              = 0;
 
     eng->c0_ey       = 0.0;
     eng->c0_yy       = 0.0;
@@ -437,8 +469,10 @@ void sl_engine_reset(SL_ENGINE *eng)
 
     uint32_t g_act = eng->diag.gric_active;
     memset(&eng->diag, 0, sizeof(eng->diag));
-    eng->diag.gric_active = g_act;
-    eng->diag.last_cid    = -1;
+    eng->diag.gric_active      = g_act;
+    eng->diag.last_cid         = -1;
+    eng->diag.eff_bw           = (float) (eng->cfg.rlim * eng->cfg.blend_bw);
+    eng->diag.best_merge_ratio = 1.0e30f;
 }
 
 /* Exact exponentially-weighted ridge normal equations: (G + lam * I) w = b.
@@ -794,7 +828,7 @@ static void extract_key(SL_ENGINE   *eng,
         if (!sl_isfinite_d(zv)) zv = 0.0;
         if (zv > 10.0) zv = 10.0;
         else if (zv < -10.0) zv = -10.0;
-        z_out[j] = zv;
+        z_out[j] = zv * eng->key_scale_cur[j];
     }
 }
 
@@ -872,6 +906,294 @@ static int32_t assign_cluster(SL_ENGINE *eng, const double *z, int learn_on, dou
     }
     *dist_out = sqrt(best_d2);
     return (int32_t) best_k;
+}
+
+static void rls_solve_only(const double *Gm,
+                           const double *bm,
+                           double       *wm,
+                           uint32_t      p,
+                           double        lam)
+{
+    double L[SL_MAX_PFEAT * SL_MAX_PFEAT];
+    double y[SL_MAX_PFEAT];
+    for (uint32_t i = 0; i < p; i++)
+    {
+        for (uint32_t j = 0; j <= i; j++)
+        {
+            double s = Gm[(size_t) i * p + j] + ((i == j) ? lam : 0.0);
+            for (uint32_t k = 0; k < j; k++)
+            {
+                s -= L[i * p + k] * L[j * p + k];
+            }
+            if (i == j)
+            {
+                if (!sl_isfinite_d(s) || s <= 1.0e-18)
+                {
+                    return;
+                }
+                L[i * p + i] = sqrt(s);
+            }
+            else
+            {
+                L[i * p + j] = s / L[j * p + j];
+            }
+        }
+    }
+    for (uint32_t i = 0; i < p; i++)
+    {
+        double s = bm[i];
+        for (uint32_t k = 0; k < i; k++)
+        {
+            s -= L[i * p + k] * y[k];
+        }
+        y[i] = s / L[i * p + i];
+    }
+    for (int32_t i = (int32_t) p - 1; i >= 0; i--)
+    {
+        double s = y[i];
+        for (uint32_t k = (uint32_t) i + 1u; k < p; k++)
+        {
+            s -= L[k * p + (uint32_t) i] * wm[k];
+        }
+        double wi = s / L[(uint32_t) i * p + (uint32_t) i];
+        wm[i]     = sl_isfinite_d(wi) ? wi : 0.0;
+    }
+}
+
+static void sl_resync_gric_anchors(SL_ENGINE *eng)
+{
+#ifdef HAVE_LIBGRIC
+    if (eng->gric_ctx == NULL)
+    {
+        return;
+    }
+    gric_cluster_reset(eng->gric_ctx);
+    gric_cluster_set_query_mode(eng->gric_ctx, 0);
+    for (uint32_t k = 0; k < eng->k_used; k++)
+    {
+        int64_t gid = -1;
+        (void) gric_cluster_feed_frame(eng->gric_ctx,
+                                       eng->anchors + (size_t) k * eng->key_dim, &gid);
+    }
+#else
+    (void) eng;
+#endif
+}
+
+static void sl_merge_cluster_pair(SL_ENGINE *eng, uint32_t bi, uint32_t bj)
+{
+    if (bi >= eng->k_used || bj >= eng->k_used || bi == bj)
+    {
+        return;
+    }
+    if (bi > bj)
+    {
+        uint32_t tmp = bi;
+        bi           = bj;
+        bj           = tmp;
+    }
+
+    uint32_t M    = eng->M;
+    uint32_t p    = eng->p_feat;
+    uint32_t d_k  = eng->key_dim;
+    size_t   mp   = (size_t) M * p;
+    size_t   mpp  = (size_t) M * p * p;
+    double   ni   = fmax(eng->n1_eff[bi], 1.0);
+    double   nj   = fmax(eng->n1_eff[bj], 1.0);
+    double   nsum = ni + nj;
+
+    /* Weighted anchor centroid & EMA residual merge */
+    double *ai = eng->anchors + (size_t) bi * d_k;
+    double *aj = eng->anchors + (size_t) bj * d_k;
+    for (uint32_t j = 0; j < d_k; j++)
+    {
+        ai[j] = (ni * ai[j] + nj * aj[j]) / nsum;
+        eng->split_grad[(size_t) bi * d_k + j] =
+            (ni * eng->split_grad[(size_t) bi * d_k + j] +
+             nj * eng->split_grad[(size_t) bj * d_k + j]) /
+            nsum;
+    }
+    eng->cl_e0_ema[bi] = (ni * eng->cl_e0_ema[bi] + nj * eng->cl_e0_ema[bj]) / nsum;
+    eng->n1_eff[bi]    = nsum;
+
+    /* Exact Gram sum & Cholesky re-solve for merged cluster bi */
+    double *Gi = eng->G1 + (size_t) bi * mpp;
+    double *Gj = eng->G1 + (size_t) bj * mpp;
+    double *Bi = eng->b1 + (size_t) bi * mp;
+    double *Bj = eng->b1 + (size_t) bj * mp;
+    double *Wi = eng->w1 + (size_t) bi * mp;
+    for (size_t q = 0; q < mpp; q++)
+    {
+        Gi[q] += Gj[q];
+    }
+    for (size_t q = 0; q < mp; q++)
+    {
+        Bi[q] += Bj[q];
+    }
+    for (uint32_t m = 0; m < M; m++)
+    {
+        rls_solve_only(Gi + (size_t) m * p * p, Bi + (size_t) m * p, Wi + (size_t) m * p, p,
+                       eng->cfg.lam1);
+    }
+
+    /* Compact slots bj+1 .. k_used-1 down by 1 */
+    uint32_t tail = eng->k_used - 1u - bj;
+    if (tail > 0u)
+    {
+        memmove(eng->anchors + (size_t) bj * d_k, eng->anchors + (size_t) (bj + 1u) * d_k,
+                sizeof(double) * (size_t) tail * d_k);
+        memmove(eng->split_grad + (size_t) bj * d_k, eng->split_grad + (size_t) (bj + 1u) * d_k,
+                sizeof(double) * (size_t) tail * d_k);
+        memmove(&eng->n1_eff[bj], &eng->n1_eff[bj + 1u], sizeof(double) * tail);
+        memmove(&eng->cl_e0_ema[bj], &eng->cl_e0_ema[bj + 1u], sizeof(double) * tail);
+        memmove(eng->G1 + (size_t) bj * mpp, eng->G1 + (size_t) (bj + 1u) * mpp,
+                sizeof(double) * (size_t) tail * mpp);
+        memmove(eng->b1 + (size_t) bj * mp, eng->b1 + (size_t) (bj + 1u) * mp,
+                sizeof(double) * (size_t) tail * mp);
+        memmove(eng->w1 + (size_t) bj * mp, eng->w1 + (size_t) (bj + 1u) * mp,
+                sizeof(double) * (size_t) tail * mp);
+    }
+    uint32_t last = eng->k_used - 1u;
+    memset(eng->G1 + (size_t) last * mpp, 0, sizeof(double) * mpp);
+    memset(eng->b1 + (size_t) last * mp, 0, sizeof(double) * mp);
+    memset(eng->w1 + (size_t) last * mp, 0, sizeof(double) * mp);
+    memset(eng->split_grad + (size_t) last * d_k, 0, sizeof(double) * d_k);
+    eng->n1_eff[last]    = 0.0;
+    eng->cl_e0_ema[last] = 0.0;
+    eng->k_used--;
+    eng->diag.merges_done++;
+
+    /* Remap pending ring-buffer cluster IDs */
+    for (uint32_t s = 0; s < SL_RING_SIZE; s++)
+    {
+        if (eng->ring_cid[s] == (int32_t) bj)
+        {
+            eng->ring_cid[s] = (int32_t) bi;
+        }
+        else if (eng->ring_cid[s] > (int32_t) bj)
+        {
+            eng->ring_cid[s]--;
+        }
+    }
+
+    sl_resync_gric_anchors(eng);
+}
+
+static void sl_periodic_validity_step(SL_ENGINE *eng)
+{
+    if (eng->k_used < 2u)
+    {
+        eng->diag.intrinsic_k_5pct = eng->k_used;
+        eng->diag.best_merge_ratio = 1.0e30f;
+        return;
+    }
+
+    double min_n = fmax(20.0, 0.5 * (double) eng->cfg.n_warmup);
+    rv_gram_xfer_permode(eng->k_used, eng->M, eng->p_feat, eng->G1, eng->w1, eng->n1_eff,
+                         eng->cl_e0_ema, eng->cfg.lam1, min_n, eng->cfg.merge_tau,
+                         &eng->last_xfer);
+    eng->last_xfer_upd         = eng->diag.updates;
+    eng->diag.best_merge_ratio = (float) eng->last_xfer.best_merge_ratio;
+    eng->diag.intrinsic_k_5pct = eng->last_xfer.intrinsic_k_5pct;
+
+    /* Optional online NNLS metric refinement once >= 4 clusters exist */
+    if (eng->cfg.metric_adapt && eng->k_used >= 4u)
+    {
+        double raw_anc[SL_MAX_CLUSTERS * SL_MAX_KEY_DIM];
+        uint32_t d_k = eng->key_dim;
+        for (uint32_t k = 0; k < eng->k_used; k++)
+        {
+            for (uint32_t j = 0; j < d_k; j++)
+            {
+                double sc = fmax(eng->key_scale_cur[j], 1.0e-3);
+                raw_anc[(size_t) k * d_k + j] = eng->anchors[(size_t) k * d_k + j] / sc;
+            }
+        }
+        double new_sc[SL_MAX_KEY_DIM];
+        if (rv_fit_nnls_metric(eng->k_used, d_k, raw_anc, eng->last_xfer.d_model, NULL, NULL,
+                               eng->key_scale_cur, 0.25, 0.2, 5.0, new_sc, NULL) == 0)
+        {
+            /* Normalize geometric mean of scales so rlim remains comparable */
+            double sum2 = 0.0;
+            for (uint32_t j = 0; j < d_k; j++)
+            {
+                sum2 += new_sc[j] * new_sc[j];
+            }
+            if (sum2 > 1.0e-12)
+            {
+                double norm_f = sqrt((double) d_k / sum2);
+                for (uint32_t j = 0; j < d_k; j++)
+                {
+                    double tgt = new_sc[j] * norm_f;
+                    if (tgt < 0.2) tgt = 0.2;
+                    if (tgt > 3.0) tgt = 3.0;
+                    double old_s          = eng->key_scale_cur[j];
+                    eng->key_scale_cur[j] = 0.85 * old_s + 0.15 * tgt;
+                    double ratio          = eng->key_scale_cur[j] / fmax(old_s, 1.0e-6);
+                    for (uint32_t k = 0; k < eng->k_used; k++)
+                    {
+                        eng->anchors[(size_t) k * d_k + j] *= ratio;
+                    }
+                }
+                sl_resync_gric_anchors(eng);
+            }
+        }
+    }
+
+    /* Optional closed-form Gram merge of most redundant pair (or stale warmup orphan eviction) */
+    if (eng->cfg.merge_on && eng->k_used >= 2u)
+    {
+        if (eng->last_xfer.best_merge_i >= 0 && eng->last_xfer.best_merge_j >= 0 &&
+            eng->last_xfer.best_merge_ratio < eng->cfg.merge_thresh)
+        {
+            sl_merge_cluster_pair(eng, (uint32_t) eng->last_xfer.best_merge_i,
+                                  (uint32_t) eng->last_xfer.best_merge_j);
+        }
+        else if (eng->diag.updates >= 512u)
+        {
+            /* Evict any dead/zombie anchor (n1_eff < 1.0) into its nearest populated neighbor */
+            int32_t dead_k = -1;
+            int32_t live_k = -1;
+            for (uint32_t k = 0; k < eng->k_used; k++)
+            {
+                if (eng->n1_eff[k] < 1.0 && dead_k < 0)
+                {
+                    dead_k = (int32_t) k;
+                }
+                else if (eng->n1_eff[k] >= min_n)
+                {
+                    live_k = (int32_t) k;
+                }
+            }
+            if (dead_k >= 0 && live_k >= 0)
+            {
+                uint32_t d_k    = eng->key_dim;
+                double   best_d = 1.0e30;
+                int32_t  near_k = live_k;
+                const double *ad = eng->anchors + (size_t) dead_k * d_k;
+                for (uint32_t k = 0; k < eng->k_used; k++)
+                {
+                    if ((int32_t) k == dead_k || eng->n1_eff[k] < min_n)
+                    {
+                        continue;
+                    }
+                    const double *ak = eng->anchors + (size_t) k * d_k;
+                    double        d2 = 0.0;
+                    for (uint32_t j = 0; j < d_k; j++)
+                    {
+                        double dj = ad[j] - ak[j];
+                        d2       += dj * dj;
+                    }
+                    if (d2 < best_d)
+                    {
+                        best_d = d2;
+                        near_k = (int32_t) k;
+                    }
+                }
+                sl_merge_cluster_pair(eng, (uint32_t) near_k, (uint32_t) dead_k);
+            }
+        }
+    }
 }
 
 void sl_engine_step(SL_ENGINE   *eng,
@@ -1033,6 +1355,8 @@ void sl_engine_step(SL_ENGINE   *eng,
             const float *y0_act_s   = eng->ring_y0_act + (size_t) slot_s * M;
             const float *y0_raw_s   = eng->ring_y0_raw + (size_t) slot_s * M;
             const float *dy1_s      = eng->ring_dy1_raw + (size_t) slot_s * M;
+            const float *dy1_bw_s   = eng->ring_dy1_bw + (size_t) slot_s * RV_NB_BW * M;
+            const float *z_s        = eng->ring_z + (size_t) slot_s * SL_MAX_KEY_DIM;
             const float *twk_s      = eng->ring_tweak + (size_t) slot_s * M;
             const float *ol_tm1     = eng->ring_ol + (size_t) slot_tm1 * M;
             const float *wfs_tm1    = eng->ring_wfs + (size_t) slot_tm1 * M;
@@ -1040,15 +1364,18 @@ void sl_engine_step(SL_ENGINE   *eng,
             double       dc_sc      = (base_pf != NULL) ? 1.0 : eng->cfg.dc_leak;
             int          l1_ready   = (!enable_l0 || eng->n0_eff >= 40.0);
 
-            double sum_y2    = 0.0;
-            double sum_e0_2  = 0.0;
-            double sum_e1_2  = 0.0;
-            double dot_0_ey  = 0.0;
-            double dot_0_yy  = 0.0;
-            double dot_1_ey  = 0.0;
-            double dot_1_yy  = 0.0;
-            double max_z_err = 0.0;
-            int    finite_ok = 1;
+            double sum_y2      = 0.0;
+            double sum_e0_2    = 0.0;
+            double sum_e1_2    = 0.0;
+            double dot_0_ey    = 0.0;
+            double dot_0_yy    = 0.0;
+            double dot_1_ey    = 0.0;
+            double dot_1_yy    = 0.0;
+            double dot_e1_dy1  = 0.0;
+            double err2_bw[RV_NB_BW];
+            memset(err2_bw, 0, sizeof(err2_bw));
+            double max_z_err   = 0.0;
+            int    finite_ok   = 1;
 
             double a1_cur = (eng->c1_yy > 1.0e-18)
                                 ? fmin(1.0, fmax(0.0, eng->c1_ey / (eng->c1_yy + 1.0e-18)))
@@ -1088,15 +1415,24 @@ void sl_engine_step(SL_ENGINE   *eng,
                 double d1r = l1_ready ? (double) dy1_s[m] : 0.0;
                 double e1  = e0 - a1_cur * d1r;
 
-                sum_y2   += yt * yt;
-                sum_e0_2 += e0 * e0;
-                sum_e1_2 += e1 * e1;
-                dot_0_ey += yt * y0r;
-                dot_0_yy += y0r * y0r;
+                sum_y2     += yt * yt;
+                sum_e0_2   += e0 * e0;
+                sum_e1_2   += e1 * e1;
+                dot_0_ey   += yt * y0r;
+                dot_0_yy   += y0r * y0r;
                 if (l1_ready)
                 {
-                    dot_1_ey += e0 * d1r;
-                    dot_1_yy += d1r * d1r;
+                    dot_1_ey   += e0 * d1r;
+                    dot_1_yy   += d1r * d1r;
+                    dot_e1_dy1 += e1 * d1r;
+                    if (eng->cfg.bw_adapt)
+                    {
+                        for (uint32_t bi = 0; bi < RV_NB_BW; bi++)
+                        {
+                            double eb    = e0 - a1_cur * (double) dy1_bw_s[(size_t) bi * M + m];
+                            err2_bw[bi] += eb * eb;
+                        }
+                    }
                 }
             }
 
@@ -1176,8 +1512,43 @@ void sl_engine_step(SL_ENGINE   *eng,
                 if (do_l1_upd)
                 {
                     eng->n1_eff[cid_s] = g1 * eng->n1_eff[cid_s] + 1.0;
+                    double e0_pm       = sum_e0_2 / (double) M;
+                    if (eng->cl_e0_ema[cid_s] <= 0.0)
+                    {
+                        eng->cl_e0_ema[cid_s] = e0_pm;
+                    }
+                    else
+                    {
+                        eng->cl_e0_ema[cid_s] = 0.99 * eng->cl_e0_ema[cid_s] + 0.01 * e0_pm;
+                    }
+                    /* Heteroscedasticity-proof score-gradient drift EMA inside cluster cid_s */
+                    if (sum_e0_2 > 1.0e-18)
+                    {
+                        double u_score  = dot_e1_dy1 / sum_e0_2;
+                        double inv_rlim = 1.0 / fmax(eng->cfg.rlim, 0.1);
+                        uint32_t d_k    = eng->key_dim;
+                        const double *ak = eng->anchors + (size_t) cid_s * d_k;
+                        double       *sg = eng->split_grad + (size_t) cid_s * d_k;
+                        for (uint32_t j = 0; j < d_k; j++)
+                        {
+                            double dz = ((double) z_s[j] - ak[j]) * inv_rlim;
+                            sg[j]     = 0.995 * sg[j] + 0.005 * (u_score * dz);
+                        }
+                    }
+                }
+                if (l1_ready && eng->cfg.bw_adapt && eng->k_used > 1u)
+                {
+                    rv_bw_ladder_update(&eng->bw_lad, err2_bw, 20.0);
                 }
                 eng->diag.updates++;
+
+                if (eng->k_used >= 2u &&
+                    (eng->diag.updates - eng->last_xfer_upd >= 256u ||
+                     (eng->cfg.merge_on && eng->k_used >= eng->cfg.k_max &&
+                      eng->diag.updates - eng->last_xfer_upd >= 64u)))
+                {
+                    sl_periodic_validity_step(eng);
+                }
             }
         }
     }
@@ -1187,7 +1558,7 @@ void sl_engine_step(SL_ENGINE   *eng,
     double  dist      = 0.0;
     int32_t cid       = assign_cluster(eng, z_cur, can_spawn, &dist);
 
-    /* 5. Assemble Level-1 GRIC cluster weight blend (soft Gaussian LWPR or hard nearest) */
+    /* 5. Assemble Level-1 GRIC cluster weight blend (soft Gaussian LWPR, optional 4-bw ladder) */
     double a0       = (eng->c0_yy > 1.0e-18)
                           ? fmin(1.0, fmax(0.0, eng->c0_ey / (eng->c0_yy + 1.0e-18)))
                           : 0.0;
@@ -1197,23 +1568,25 @@ void sl_engine_step(SL_ENGINE   *eng,
     double sh0      = eng->n0_eff / (eng->n0_eff + 20.0);
     double gate_lim = eng->cfg.rlim * eng->cfg.gate_mult;
     int    has_l1   = 0;
+    double bw_wt[RV_NB_BW][SL_MAX_CLUSTERS];
+    int    have_bw_wt = 0;
+    memset(eng->cur_dy1_bw, 0, sizeof(float) * (size_t) RV_NB_BW * M);
 
     if (eng->k_used > 0u && dist <= gate_lim)
     {
         double nw = (eng->cfg.n_warmup > 0u) ? (double) eng->cfg.n_warmup : 1.0;
         if (eng->cfg.blend_soft && eng->k_used > 1u)
         {
-            double   kw[SL_MAX_CLUSTERS];
-            double   wsum    = 0.0;
-            double   sig     = eng->cfg.rlim * eng->cfg.blend_bw;
-            double   inv_2s2 = 0.5 / (sig * sig);
-            uint32_t d_k     = eng->key_dim;
+            double   d2_k[SL_MAX_CLUSTERS];
+            double   sh_k[SL_MAX_CLUSTERS];
+            uint32_t d_k = eng->key_dim;
 
             for (uint32_t k = 0; k < eng->k_used; k++)
             {
                 if (eng->n1_eff[k] < 1.0)
                 {
-                    kw[k] = 0.0;
+                    d2_k[k] = -1.0;
+                    sh_k[k] = 0.0;
                     continue;
                 }
                 const double *ak = eng->anchors + (size_t) k * d_k;
@@ -1223,28 +1596,106 @@ void sl_engine_step(SL_ENGINE   *eng,
                     double dj = z_cur[j] - ak[j];
                     d2       += dj * dj;
                 }
-                kw[k] = exp(-d2 * inv_2s2);
-                wsum += kw[k];
+                d2_k[k] = d2;
+                sh_k[k] = eng->n1_eff[k] / (eng->n1_eff[k] + nw);
             }
-            if (wsum > 1.0e-12)
+
+            if (eng->cfg.bw_adapt)
             {
-                double inv_ws = 1.0 / wsum;
-                memset(eng->blend_w, 0, sizeof(double) * mp);
-                for (uint32_t k = 0; k < eng->k_used; k++)
+                double base_sig = eng->cfg.rlim * eng->cfg.blend_bw;
+                double wt_eff[SL_MAX_CLUSTERS];
+                memset(wt_eff, 0, sizeof(double) * eng->k_used);
+                int any_ok = 0;
+
+                for (uint32_t bi = 0; bi < RV_NB_BW; bi++)
                 {
-                    if (kw[k] <= 1.0e-9)
+                    double mult    = eng->bw_lad.bw_mult[bi];
+                    double sig_b   = base_sig * mult;
+                    double inv_2s2 = (mult > 0.0) ? (0.5 / (sig_b * sig_b)) : 0.0;
+                    double wsum    = 0.0;
+                    for (uint32_t k = 0; k < eng->k_used; k++)
                     {
-                        continue;
+                        if (d2_k[k] < 0.0)
+                        {
+                            bw_wt[bi][k] = 0.0;
+                        }
+                        else
+                        {
+                            double kw    = (inv_2s2 > 0.0) ? exp(-d2_k[k] * inv_2s2) : 1.0;
+                            bw_wt[bi][k] = kw;
+                            wsum        += kw;
+                        }
                     }
-                    double        shk = eng->n1_eff[k] / (eng->n1_eff[k] + nw);
-                    double        wt  = (kw[k] * inv_ws) * shk;
-                    const double *wk  = eng->w1 + (size_t) k * mp;
-                    for (size_t i = 0; i < mp; i++)
+                    if (wsum > 1.0e-12)
                     {
-                        eng->blend_w[i] += wt * wk[i];
+                        double inv_ws = 1.0 / wsum;
+                        double wb     = eng->bw_lad.w_cur[bi];
+                        for (uint32_t k = 0; k < eng->k_used; k++)
+                        {
+                            bw_wt[bi][k] = (bw_wt[bi][k] * inv_ws) * sh_k[k];
+                            wt_eff[k]   += wb * bw_wt[bi][k];
+                        }
+                        any_ok = 1;
+                    }
+                    else
+                    {
+                        memset(bw_wt[bi], 0, sizeof(double) * eng->k_used);
                     }
                 }
-                has_l1 = 1;
+                if (any_ok)
+                {
+                    memset(eng->blend_w, 0, sizeof(double) * mp);
+                    for (uint32_t k = 0; k < eng->k_used; k++)
+                    {
+                        if (wt_eff[k] <= 1.0e-12)
+                        {
+                            continue;
+                        }
+                        const double *wk = eng->w1 + (size_t) k * mp;
+                        for (size_t i = 0; i < mp; i++)
+                        {
+                            eng->blend_w[i] += wt_eff[k] * wk[i];
+                        }
+                    }
+                    has_l1     = 1;
+                    have_bw_wt = 1;
+                }
+            }
+            else
+            {
+                double kw[SL_MAX_CLUSTERS];
+                double wsum    = 0.0;
+                double sig     = eng->cfg.rlim * eng->cfg.blend_bw;
+                double inv_2s2 = 0.5 / (sig * sig);
+                for (uint32_t k = 0; k < eng->k_used; k++)
+                {
+                    if (d2_k[k] < 0.0)
+                    {
+                        kw[k] = 0.0;
+                        continue;
+                    }
+                    kw[k] = exp(-d2_k[k] * inv_2s2);
+                    wsum += kw[k];
+                }
+                if (wsum > 1.0e-12)
+                {
+                    double inv_ws = 1.0 / wsum;
+                    memset(eng->blend_w, 0, sizeof(double) * mp);
+                    for (uint32_t k = 0; k < eng->k_used; k++)
+                    {
+                        if (kw[k] <= 1.0e-9)
+                        {
+                            continue;
+                        }
+                        double        wt = (kw[k] * inv_ws) * sh_k[k];
+                        const double *wk = eng->w1 + (size_t) k * mp;
+                        for (size_t i = 0; i < mp; i++)
+                        {
+                            eng->blend_w[i] += wt * wk[i];
+                        }
+                    }
+                    has_l1 = 1;
+                }
             }
         }
         else if (cid >= 0 && (uint32_t) cid < eng->k_used && eng->n1_eff[cid] >= 1.0)
@@ -1338,6 +1789,35 @@ void sl_engine_step(SL_ENGINE   *eng,
         eng->cur_y0_act[m]  = (float) y0_act;
         eng->cur_dy1_raw[m] = (float) dy1_raw;
 
+        if (have_bw_wt)
+        {
+            double y1k[SL_MAX_CLUSTERS];
+            for (uint32_t k = 0; k < eng->k_used; k++)
+            {
+                if (eng->n1_eff[k] < 1.0)
+                {
+                    y1k[k] = 0.0;
+                    continue;
+                }
+                const double *wkm = eng->w1 + (size_t) k * mp + (size_t) m * p;
+                double        s   = 0.0;
+                for (uint32_t j = 0; j < p; j++)
+                {
+                    s += wkm[j] * (double) xm[j];
+                }
+                y1k[k] = s;
+            }
+            for (uint32_t bi = 0; bi < RV_NB_BW; bi++)
+            {
+                double sb = 0.0;
+                for (uint32_t k = 0; k < eng->k_used; k++)
+                {
+                    sb += bw_wt[bi][k] * y1k[k];
+                }
+                eng->cur_dy1_bw[(size_t) bi * M + m] = (float) sb;
+            }
+        }
+
         float bv = 0.0f;
         if (eng->cfg.out_mode == 0u)
         {
@@ -1368,6 +1848,12 @@ void sl_engine_step(SL_ENGINE   *eng,
     memcpy(eng->ring_y0_act + (size_t) h * M, eng->cur_y0_act, sizeof(float) * M);
     memcpy(eng->ring_y0_raw + (size_t) h * M, eng->cur_y0_raw, sizeof(float) * M);
     memcpy(eng->ring_dy1_raw + (size_t) h * M, eng->cur_dy1_raw, sizeof(float) * M);
+    memcpy(eng->ring_dy1_bw + (size_t) h * RV_NB_BW * M, eng->cur_dy1_bw,
+           sizeof(float) * (size_t) RV_NB_BW * M);
+    for (uint32_t j = 0; j < SL_MAX_KEY_DIM; j++)
+    {
+        eng->ring_z[(size_t) h * SL_MAX_KEY_DIM + j] = (j < eng->key_dim) ? (float) z_cur[j] : 0.0f;
+    }
     memcpy(eng->ring_base + (size_t) h * M, eng->cur_base, sizeof(float) * M);
     memcpy(eng->ring_ol + (size_t) h * M, ol_cur, sizeof(float) * M);
     memcpy(eng->ring_wfs + (size_t) h * M, wfs, sizeof(float) * M);
@@ -1393,6 +1879,28 @@ void sl_engine_step(SL_ENGINE   *eng,
     eng->diag.alpha_l1   = (float) a1;
     eng->diag.tweak_rms  = (float) sqrt(twk_ss / (double) M);
     eng->diag.l1_rms     = (float) sqrt(l1_ss / (double) M);
+    eng->diag.eff_bw     = (float) (eng->cfg.rlim * eng->cfg.blend_bw *
+                                    (eng->cfg.bw_adapt ? eng->bw_lad.eff_bw_mult : 1.0));
+    double max_sp = 0.0;
+    for (uint32_t k = 0; k < eng->k_used; k++)
+    {
+        if (eng->n1_eff[k] < 20.0)
+        {
+            continue;
+        }
+        double n2 = 0.0;
+        for (uint32_t j = 0; j < eng->key_dim; j++)
+        {
+            double g = eng->split_grad[(size_t) k * eng->key_dim + j];
+            n2      += g * g;
+        }
+        double nm = sqrt(n2);
+        if (nm > max_sp)
+        {
+            max_sp = nm;
+        }
+    }
+    eng->diag.split_score = (float) max_sp;
 
     if (eng->oos_e_base2 > 1.0e-18)
     {
@@ -1426,6 +1934,16 @@ int sl_engine_save_gric(const SL_ENGINE *eng, const char *out_dir)
     }
 #endif
     return -1;
+}
+
+int sl_engine_get_xfer(const SL_ENGINE *eng, RV_XFER_RESULT *out)
+{
+    if (eng == NULL || out == NULL)
+    {
+        return -1;
+    }
+    *out = eng->last_xfer;
+    return 0;
 }
 
 uint32_t sl_engine_get_cluster_summary(const SL_ENGINE *eng,

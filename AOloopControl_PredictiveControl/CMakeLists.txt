@@ -17,9 +17,10 @@ milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES}
                          LINK_LIBS milklinoptimtools_static cacaoAOloopControl_static)
 # sources #include cross-plugin headers (e.g. linopt_imtools/*.h) directly
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
-# Keep IEEE finiteness checks intact in selflearn_core.c even under -Ofast
+# Keep IEEE finiteness checks intact in selflearn_core.c and regime_validity.c even under -Ofast
 set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/selflearn_core.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/regime_validity.c"
     PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only"
 )
 

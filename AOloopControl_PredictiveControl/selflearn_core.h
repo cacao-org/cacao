@@ -17,6 +17,7 @@
 #ifdef HAVE_LIBGRIC
 #    include <gric/gric.h>
 #endif
+#include "AOloopControl_PredictiveControl/regime_validity.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -72,6 +73,12 @@ typedef struct
     double   gate_eta;     /* Causal OOS Stein gate EMA decay (e.g. 0.995) */
     double   max_tweak;    /* Hard per-mode absolute tweak clamp [modal units] */
     double   outlier_sig;  /* Update rejection threshold in feature/target sigma (e.g. 12.0) */
+    double   key_scale[SL_MAX_KEY_DIM]; /* Per-axis loss-calibrated key weights (<=0 => 1.0) */
+    uint32_t bw_adapt;     /* 1 = 4-bandwidth causal OOS ladder over GRIC anchors */
+    uint32_t merge_on;     /* 1 = periodic closed-form Gram merge of redundant clusters */
+    uint32_t metric_adapt; /* 1 = periodic online NNLS metric refinement from xfer matrix */
+    double   merge_thresh; /* Merge pair when merge_ratio < merge_thresh (default 1.25) */
+    double   merge_tau;    /* Autocorrelation time [frames] for merge variance test (def 2.5) */
 } SL_CONFIG;
 
 typedef struct
@@ -79,17 +86,22 @@ typedef struct
     uint64_t frames;
     uint64_t updates;
     uint64_t outliers_skipped;
-    uint32_t gric_active;    /* 1 if compiled & running with libgric, 0 if fallback leader */
-    uint32_t n_clusters;     /* Active GRIC cluster count K */
-    int32_t  last_cid;       /* Last assigned cluster ID */
-    float    last_dist;      /* Last key distance to assigned anchor */
-    float    alpha_l0;       /* Live causal OOS Stein gate for Level 0 [0..1] */
-    float    alpha_l1;       /* Live causal OOS Stein gate for Level 1 [0..1] */
-    float    oos_vr_l0_pct;  /* Causal OOS variance reduction of L0 over baseline [%] */
-    float    oos_vr_l1_pct;  /* Causal OOS extra variance reduction of L1 over L0 [%] */
-    float    oos_vr_tot_pct; /* Causal OOS total variance reduction over baseline [%] */
-    float    tweak_rms;      /* Instantaneous RMS of applied tweak vector */
-    float    l1_rms;         /* Instantaneous RMS of Level-1 cluster contribution */
+    uint32_t gric_active;      /* 1 if compiled & running with libgric, 0 if fallback leader */
+    uint32_t n_clusters;       /* Active GRIC cluster count K */
+    int32_t  last_cid;         /* Last assigned cluster ID */
+    float    last_dist;        /* Last key distance to assigned anchor */
+    float    alpha_l0;         /* Live causal OOS Stein gate for Level 0 [0..1] */
+    float    alpha_l1;         /* Live causal OOS Stein gate for Level 1 [0..1] */
+    float    oos_vr_l0_pct;    /* Causal OOS variance reduction of L0 over baseline [%] */
+    float    oos_vr_l1_pct;    /* Causal OOS extra variance reduction of L1 over L0 [%] */
+    float    oos_vr_tot_pct;   /* Causal OOS total variance reduction over baseline [%] */
+    float    tweak_rms;        /* Instantaneous RMS of applied tweak vector */
+    float    l1_rms;           /* Instantaneous RMS of Level-1 cluster contribution */
+    float    eff_bw;           /* Effective blended kernel bandwidth in key space */
+    float    split_score;      /* Max within-cluster score-gradient drift statistic */
+    float    best_merge_ratio; /* Smallest off-diag Gram merge ratio (<1 => redundant pair) */
+    uint32_t merges_done;      /* Cumulative redundant clusters merged */
+    uint32_t intrinsic_k_5pct; /* Complete-linkage intrinsic K*(5%) from KxK xfer matrix */
 } SL_DIAG;
 
 typedef struct SL_ENGINE SL_ENGINE;
@@ -114,6 +126,7 @@ void sl_engine_step(SL_ENGINE   *eng,
                     SL_DIAG     *diag);
 
 int      sl_engine_save_gric(const SL_ENGINE *eng, const char *out_dir);
+int      sl_engine_get_xfer(const SL_ENGINE *eng, RV_XFER_RESULT *out);
 uint32_t sl_engine_get_cluster_summary(const SL_ENGINE *eng,
                                        float           *out_counts,
                                        uint32_t         max_k);

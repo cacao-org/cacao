@@ -660,9 +660,10 @@ int eofpf_phys_parse_wind_summary(EOFPF_PHYS_PRIOR *pp,
     double   vx[EOFPF_MAX_WL_LAYER];
     double   vy[EOFPF_MAX_WL_LAYER];
     double   wt[EOFPF_MAX_WL_LAYER];
-    int      nl    = 0;
-    double   w_sum = 0.0;
-    uint32_t nr    = (nrow < EOFPF_MAX_WL_LAYER) ? nrow : EOFPF_MAX_WL_LAYER;
+    int      nl     = 0;
+    double   w_sum  = 0.0;
+    double   w_stat = 0.0;
+    uint32_t nr     = (nrow < EOFPF_MAX_WL_LAYER) ? nrow : EOFPF_MAX_WL_LAYER;
 
     for (uint32_t r = 0; r < nr; r++)
     {
@@ -684,7 +685,8 @@ int eofpf_phys_parse_wind_summary(EOFPF_PHYS_PRIOR *pp,
         }
         if (hypot(lx, ly) < 0.15)
         {
-            continue; /* skip static pattern */
+            w_stat += lw; /* track quasi-static / petal layer weight */
+            continue;
         }
         vx[nl] = lx;
         vy[nl] = ly;
@@ -723,9 +725,15 @@ int eofpf_phys_parse_wind_summary(EOFPF_PHYS_PRIOR *pp,
             *wind_switched_out = 1;
         }
     }
+    double sfrac = (w_sum + w_stat > 1.0e-12) ? (w_stat / (w_sum + w_stat)) : 0.0;
+    if (sfrac > 0.95)
+    {
+        sfrac = 0.95;
+    }
     pp->vbar_x           = vbx;
     pp->vbar_y           = vby;
     pp->v_std            = sqrt(vvar);
+    pp->static_frac      = sfrac;
     pp->n_layers         = nl;
     pp->has_wind_summary = 1;
     return 1;
@@ -751,9 +759,10 @@ int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
     double vx[EOFPF_MAX_WL_LAYER];
     double vy[EOFPF_MAX_WL_LAYER];
     double wt[EOFPF_MAX_WL_LAYER];
-    int    nl    = 0;
-    double w_sum = 0.0;
-    uint32_t nr  = (nrow < EOFPF_MAX_WL_LAYER) ? nrow : EOFPF_MAX_WL_LAYER;
+    int    nl     = 0;
+    double w_sum  = 0.0;
+    double w_stat = 0.0;
+    uint32_t nr   = (nrow < EOFPF_MAX_WL_LAYER) ? nrow : EOFPF_MAX_WL_LAYER;
 
     for (uint32_t r = 0; r < nr; r++)
     {
@@ -775,7 +784,8 @@ int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
         }
         if (hypot(lx, ly) < 0.15)
         {
-            continue; /* skip static pattern */
+            w_stat += lw; /* track quasi-static / petal layer weight */
+            continue;
         }
         vx[nl] = lx;
         vy[nl] = ly;
@@ -814,9 +824,15 @@ int eofpf_phys_update_layers(EOFPF_PHYS_PRIOR *pp,
             *wind_switched_out = 1;
         }
     }
+    double sfrac = (w_sum + w_stat > 1.0e-12) ? (w_stat / (w_sum + w_stat)) : 0.0;
+    if (sfrac > 0.95)
+    {
+        sfrac = 0.95;
+    }
     pp->vbar_x           = vbx;
     pp->vbar_y           = vby;
     pp->v_std            = sqrt(vvar);
+    pp->static_frac      = sfrac;
     pp->n_layers         = nl;
     pp->has_wind_summary = 1;
 
@@ -1019,9 +1035,21 @@ void eofpf_phys_blend_block(const EOFPF_PHYS_PRIOR *pp,
     uint32_t D    = P * b;
     double   invw = 1.0 / w_emp;
 
+    const double *sxx = pp->sxx_unit[blk];
+    const double *syx = pp->syx_unit[blk];
+
+    /* Separate moving frozen-flow variance (alpha * c0_u) from quasi-static / petal / LWE
+     * persistent variance (st[j], constant across all lags k >= 1) and white WFS noise (nv[j]):
+     *   c0_e   = alpha * c0_u   + st + nv
+     *   r1_e   = alpha * r1_u   + st
+     *   rfar_e = alpha * rfar_u + st   (mean over k in [max(2, P/2) .. P-1])
+     * Subtracting r1 and rfar isolates alpha without misattributing static/petal offsets to
+     * fast frozen-flow advection or cross-mode coupling. */
     double sc[512];
+    double st[512];
     double nv[512];
     double py2 = 0.0;
+    uint32_t k0 = (P >= 4u) ? (P / 2u) : ((P >= 3u) ? (P - 1u) : 0u);
     for (uint32_t j = 0; j < b; j++)
     {
         double c0_e  = G_emp[(size_t) j * D + j] * invw;
@@ -1029,32 +1057,82 @@ void eofpf_phys_blend_block(const EOFPF_PHYS_PRIOR *pp,
         double c0_u  = pp->c0_unit[s0 + j];
         double r1_u  = pp->r1_unit[s0 + j];
         double a_max = (c0_u > 1.0e-30) ? (c0_e / c0_u) : 0.0;
-        double alpha = (r1_u > 1.0e-30) ? (r1_e / r1_u) : a_max;
-        if (alpha < 0.0)
+        double a_ff  = (r1_u > 1.0e-30) ? (r1_e / r1_u) : a_max;
+        if (a_ff < 0.0)
         {
-            alpha = 0.0;
+            a_ff = 0.0;
         }
-        if (alpha > a_max)
+        if (a_ff > a_max)
         {
-            alpha = a_max;
+            a_ff = a_max;
         }
-        double sig = alpha * c0_u;
+        double alpha  = a_ff;
+        double s_stat = 0.0;
+        int    sep_ok = 0;
+
+        if (k0 >= 2u && c0_u > 1.0e-30 && r1_e > 0.0)
+        {
+            double   rfar_e = 0.0;
+            double   rfar_u = 0.0;
+            uint32_t nfar   = P - k0;
+            for (uint32_t k = k0; k < P; k++)
+            {
+                rfar_e += G_emp[(size_t) j * D + (size_t) k * b + j] * invw;
+                rfar_u += sxx[(size_t) j * D + (size_t) k * b + j];
+            }
+            rfar_e /= (double) nfar;
+            rfar_u /= (double) nfar;
+
+            double dr_u = r1_u - rfar_u;
+            if (dr_u > 0.05 * c0_u)
+            {
+                sep_ok = 1;
+                double a_sep = (r1_e - rfar_e) / dr_u;
+                if (a_sep < 0.0)
+                {
+                    a_sep = 0.0;
+                }
+                if (a_sep < a_ff)
+                {
+                    alpha  = a_sep;
+                    s_stat = r1_e - alpha * r1_u;
+                    if (s_stat < 0.0)
+                    {
+                        s_stat = 0.0;
+                    }
+                }
+            }
+        }
+        if (!sep_ok && pp->static_frac > 0.0 && r1_e > 0.0)
+        {
+            s_stat = pp->static_frac * r1_e;
+            alpha  = (1.0 - pp->static_frac) * a_ff;
+        }
+        if (alpha * c0_u + s_stat > c0_e)
+        {
+            s_stat = c0_e - alpha * c0_u;
+            if (s_stat < 0.0)
+            {
+                s_stat = 0.0;
+                alpha  = a_max;
+            }
+        }
+        double sig = alpha * c0_u + s_stat;
         double n_j = c0_e - sig;
         if (n_j < 1.0e-3 * c0_e)
         {
             n_j = 1.0e-3 * c0_e;
         }
         sc[j] = sqrt((alpha > 1.0e-12) ? alpha : 1.0e-12);
+        st[j] = s_stat;
         nv[j] = n_j;
-        py2  += n_prior * (sc[j] * sc[j] * c0_u + n_j);
+        py2  += n_prior * (sc[j] * sc[j] * c0_u + s_stat + n_j);
     }
     if (prior_y2_out != NULL)
     {
         *prior_y2_out = py2;
     }
 
-    const double *sxx = pp->sxx_unit[blk];
-    const double *syx = pp->syx_unit[blk];
     for (uint32_t k1 = 0; k1 < P; k1++)
     {
         for (uint32_t i = 0; i < b; i++)
@@ -1069,6 +1147,15 @@ void eofpf_phys_blend_block(const EOFPF_PHYS_PRIOR *pp,
                     G_out[(size_t) row_d * D + col_d] +=
                         sci * sc[j] * sxx[(size_t) row_d * D + col_d];
                 }
+            }
+            if (st[i] > 0.0)
+            {
+                double ns = n_prior * st[i];
+                for (uint32_t k2 = 0; k2 < P; k2++)
+                {
+                    G_out[(size_t) row_d * D + (size_t) k2 * b + i] += ns;
+                }
+                R_out[(size_t) row_d * b + i] += ns;
             }
             G_out[(size_t) row_d * D + row_d] += n_prior * nv[i];
             for (uint32_t j = 0; j < b; j++)

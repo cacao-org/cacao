@@ -61,6 +61,7 @@ extern "C"
         double   vbar_x;      /* Last Cn2-weighted mean wind vx [m/s] */
         double   vbar_y;      /* Last Cn2-weighted mean wind vy [m/s] */
         double   v_std;       /* Last Cn2-weighted wind spread [m/s] */
+        double   static_frac; /* Static-layer (|v| < 0.15 m/s) variance fraction [0..0.95] */
         int      n_layers;    /* Active wind layer count */
     } EOFPF_PHYS_PRIOR;
 

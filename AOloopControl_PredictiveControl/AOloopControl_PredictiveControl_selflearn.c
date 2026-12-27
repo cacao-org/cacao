@@ -65,6 +65,15 @@ static float    p_gamma1       = 0.995f; /* Level-1 per-cluster forgetting facto
 static float    p_gate_eta     = 0.995f; /* Causal OOS Stein gate EMA decay */
 static float    p_max_tweak    = 0.25f;  /* Per-mode absolute tweak cap [modal um] */
 static float    p_outlier      = 12.0f;  /* Outlier rejection threshold [sigma] */
+static int64_t  p_bw_adapt     = 0;      /* 1=4-bandwidth causal OOS ladder */
+static int64_t  p_merge_on     = 0;      /* 1=closed-form Gram merge of redundant clusters */
+static int64_t  p_metric_adapt = 0;      /* 1=online NNLS key metric refinement */
+static float    p_merge_thresh = 1.25f;  /* Gram merge ratio threshold (<thresh => merge) */
+static float    p_merge_tau    = 2.5f;   /* Autocorrelation time [frames] for merge test */
+static float    p_ks0          = 1.0f;   /* Key axis 0 scale weight */
+static float    p_ks1          = 1.0f;   /* Key axis 1 scale weight */
+static float    p_ks2          = 1.0f;   /* Key axis 2 scale weight */
+static float    p_ks3          = 1.0f;   /* Key axis 3 scale weight */
 
 /* Live runtime toggles (FPFLAG_WRITERUN) for online A/B testing & safety */
 static int64_t p_learn_on   = 1;
@@ -87,8 +96,13 @@ static float    o_alpha_l1       = 0.0f;
 static float    o_oos_vr_l0_pct  = 0.0f;
 static float    o_oos_vr_l1_pct  = 0.0f;
 static float    o_oos_vr_tot_pct = 0.0f;
-static float    o_tweak_rms      = 0.0f;
-static float    o_l1_rms         = 0.0f;
+static float    o_tweak_rms        = 0.0f;
+static float    o_l1_rms           = 0.0f;
+static float    o_eff_bw           = 0.0f;
+static float    o_split_score      = 0.0f;
+static float    o_best_merge_ratio = 0.0f;
+static uint32_t o_merges_done      = 0;
+static uint32_t o_intrinsic_k5     = 0;
 
 #define FPS_PARAMS_SELFLEARN(X)                                                                   \
     X(".AOloopindex", &p_loopindex, FPTYPE_UINT64, 1,                                             \
@@ -168,6 +182,24 @@ static float    o_l1_rms         = 0.0f;
       "hard per-mode absolute tweak clamp [modal units]")                                         \
     X(".outlier_sig", &p_outlier, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "outlier update rejection threshold [sigma]")                                               \
+    X(".bw_adapt", &p_bw_adapt, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
+      "enable 4-bandwidth causal OOS ladder over GRIC anchors")                                   \
+    X(".merge_on", &p_merge_on, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
+      "enable periodic closed-form Gram merge of redundant clusters")                             \
+    X(".metric_adapt", &p_metric_adapt, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
+      "enable periodic online NNLS key-metric refinement")                                        \
+    X(".merge_thresh", &p_merge_thresh, FPTYPE_FLOAT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "Gram merge ratio threshold (<thresh => merge)")   \
+    X(".merge_tau", &p_merge_tau, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "autocorrelation time [frames] for Gram merge variance test")                               \
+    X(".key_s0", &p_ks0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "loss-calibrated scale weight on key axis 0")                                               \
+    X(".key_s1", &p_ks1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "loss-calibrated scale weight on key axis 1")                                               \
+    X(".key_s2", &p_ks2, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "loss-calibrated scale weight on key axis 2")                                               \
+    X(".key_s3", &p_ks3, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "loss-calibrated scale weight on key axis 3")                                               \
     X(".learnON", &p_learn_on, FPTYPE_ONOFF, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "enable continuous online learning")                                                        \
@@ -212,7 +244,17 @@ static float    o_l1_rms         = 0.0f;
     X(".out.tweak_rms", &o_tweak_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
       "instantaneous applied tweak RMS")                                                          \
     X(".out.l1_rms", &o_l1_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
-      "instantaneous Level-1 cluster contribution RMS")
+      "instantaneous Level-1 cluster contribution RMS")                                           \
+    X(".out.eff_bw", &o_eff_bw, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
+      "effective blended kernel bandwidth in key space")                                          \
+    X(".out.split_score", &o_split_score, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "max within-cluster score-gradient drift statistic")                                        \
+    X(".out.best_merge_ratio", &o_best_merge_ratio, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,     \
+      "smallest off-diag Gram merge ratio (<1 => redundant pair)")                                \
+    X(".out.merges_done", &o_merges_done, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
+      "cumulative redundant clusters merged via Gram test")                                       \
+    X(".out.intrinsic_k5", &o_intrinsic_k5, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "complete-linkage intrinsic K*(5%) from KxK Gram transfer-loss")
 
 MILK_PARAMS_DEFINE(cacaopc_selflearn, FPS_PARAMS_SELFLEARN);
 
@@ -313,8 +355,17 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
     cfg.gamma0      = (double) p_gamma0;
     cfg.gamma1      = (double) p_gamma1;
     cfg.gate_eta    = (double) p_gate_eta;
-    cfg.max_tweak   = (double) p_max_tweak;
-    cfg.outlier_sig = (double) p_outlier;
+    cfg.max_tweak    = (double) p_max_tweak;
+    cfg.outlier_sig  = (double) p_outlier;
+    cfg.bw_adapt     = (p_bw_adapt != 0) ? 1u : 0u;
+    cfg.merge_on     = (p_merge_on != 0) ? 1u : 0u;
+    cfg.metric_adapt = (p_metric_adapt != 0) ? 1u : 0u;
+    cfg.merge_thresh = (double) p_merge_thresh;
+    cfg.merge_tau    = (double) p_merge_tau;
+    cfg.key_scale[0] = (double) p_ks0;
+    cfg.key_scale[1] = (double) p_ks1;
+    cfg.key_scale[2] = (double) p_ks2;
+    cfg.key_scale[3] = (double) p_ks3;
 
     SL_ENGINE *eng = sl_engine_create(&cfg);
     if (eng == NULL)
@@ -392,8 +443,13 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
         o_oos_vr_l0_pct  = diag.oos_vr_l0_pct;
         o_oos_vr_l1_pct  = diag.oos_vr_l1_pct;
         o_oos_vr_tot_pct = diag.oos_vr_tot_pct;
-        o_tweak_rms      = diag.tweak_rms;
-        o_l1_rms         = diag.l1_rms;
+        o_tweak_rms        = diag.tweak_rms;
+        o_l1_rms           = diag.l1_rms;
+        o_eff_bw           = diag.eff_bw;
+        o_split_score      = diag.split_score;
+        o_best_merge_ratio = (diag.best_merge_ratio < 1.0e12f) ? diag.best_merge_ratio : -1.0f;
+        o_merges_done      = diag.merges_done;
+        o_intrinsic_k5     = diag.intrinsic_k_5pct;
 
         if (p_out_mode == 0u && imgstat.ID != -1)
         {
@@ -444,6 +500,29 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
     if (p_savedir[0] != '\0')
     {
         (void) sl_engine_save_gric(eng, p_savedir);
+        RV_XFER_RESULT xfer;
+        if (sl_engine_get_xfer(eng, &xfer) == 0 && xfer.K > 0u)
+        {
+            char xfpath[1024];
+            snprintf(xfpath, sizeof(xfpath), "%s/xfer_mat.tsv", p_savedir);
+            FILE *fp = fopen(xfpath, "w");
+            if (fp != NULL)
+            {
+                fprintf(fp, "# K=%u merges=%u intrinsic_k5=%u best_merge_ratio=%.6f\n",
+                        xfer.K, o_merges_done, xfer.intrinsic_k_5pct, xfer.best_merge_ratio);
+                fprintf(fp, "# xfer_asym[i,j] (row=train, col=test)\n");
+                for (uint32_t i = 0; i < xfer.K; i++)
+                {
+                    for (uint32_t j = 0; j < xfer.K; j++)
+                    {
+                        fprintf(fp, "%s%.6f", (j > 0u) ? "\t" : "",
+                                xfer.xfer_asym[(size_t) i * xfer.K + j]);
+                    }
+                    fprintf(fp, "\n");
+                }
+                fclose(fp);
+            }
+        }
     }
 
     free(out_twk_buf);
