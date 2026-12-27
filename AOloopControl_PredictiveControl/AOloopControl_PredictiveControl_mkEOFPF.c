@@ -30,7 +30,7 @@
 #include "processinfo.h"
 
 #include "AOloopControl_PredictiveControl/AOloopControl_PredictiveControl.h"
-#include "AOloopControl_PredictiveControl/eoflin_phys.h"
+#include "eoflin_phys.h"
 
 #define EOFPF_MAX_ORDER 64
 #define EOFPF_MAX_BLOCK 512
@@ -71,6 +71,16 @@ static float    p_regime_kappa                             = 0.10f;
 static float    p_regime_bw                                = 3.0f;
 static float    p_regime_rlim                              = 3.0f;
 static char     p_regime_in[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static int64_t  p_regime_act_scale                         = 0;
+static int64_t  p_regime_merge                             = 0;
+static int64_t  p_regime_metric_adapt                      = 0;
+static int64_t  p_regime_bw_adapt                          = 0;
+static float    p_regime_merge_thresh                      = 1.25f;
+static float    p_regime_merge_tau                         = 2.5f;
+static float    p_regime_s0                                = 1.0f;
+static float    p_regime_s1                                = 1.0f;
+static float    p_regime_s2                                = 1.0f;
+static float    p_regime_s3                                = 1.0f;
 static int64_t  p_mr_enable                                = 0;
 static float    p_mr_vel_reg_mult                          = 3.5f;
 static float    p_mr_vel_maxnorm2                          = 1.0f;
@@ -89,8 +99,12 @@ static uint32_t o_n_samples     = 0;
 static float    o_eff_samples   = 0.0f;
 static uint32_t o_phys_active   = 0;
 static uint32_t o_fx_active     = 0;
-static uint32_t o_regime_k      = 0;
-static int32_t  o_regime_cur_k  = -1;
+static uint32_t o_regime_k       = 0;
+static int32_t  o_regime_cur_k   = -1;
+static uint32_t o_regime_merges  = 0;
+static float    o_regime_eff_bw  = 0.0f;
+static float    o_regime_best_mr = 0.0f;
+static uint32_t o_regime_k5      = 0;
 static uint64_t o_wl_switches   = 0;
 static float    o_rms_ol        = 0.0f;
 static float    o_rms_zoh       = 0.0f;
@@ -189,6 +203,32 @@ static uint32_t o_reghist_rows  = 0;
       "regime anchor spawn radius")                                                               \
     X(".regime_in", p_regime_in, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
       "optional 1D external regime descriptor SHM stream")                                        \
+    X(".regime_act_scale", &p_regime_act_scale, FPTYPE_ONOFF, 0,                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "scale wind descriptor by actuator-crossing shift v*tau_lat/d_act (dimensionless)")         \
+    X(".regime_merge", &p_regime_merge, FPTYPE_ONOFF, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "enable closed-form Gram merge & modal-bootstrap orphan eviction")                          \
+    X(".regime_metric_adapt", &p_regime_metric_adapt, FPTYPE_ONOFF, 0,                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "enable online NNLS descriptor metric refinement from KxK transfer-loss")                   \
+    X(".regime_bw_adapt", &p_regime_bw_adapt, FPTYPE_ONOFF, 0,                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "enable 4-bandwidth causal OOS ladder for regime Gram blending")                            \
+    X(".regime_merge_thresh", &p_regime_merge_thresh, FPTYPE_FLOAT32, 0,                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "Gram merge ratio threshold (<thresh => merge redundant anchors)")                          \
+    X(".regime_merge_tau", &p_regime_merge_tau, FPTYPE_FLOAT32, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "autocorrelation time [frames] for Gram merge variance test")                               \
+    X(".regime_s0", &p_regime_s0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "loss-calibrated metric scale on descriptor axis 0")                                        \
+    X(".regime_s1", &p_regime_s1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "loss-calibrated metric scale on descriptor axis 1")                                        \
+    X(".regime_s2", &p_regime_s2, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "loss-calibrated metric scale on descriptor axis 2")                                        \
+    X(".regime_s3", &p_regime_s3, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
+      "loss-calibrated metric scale on descriptor axis 3")                                        \
     X(".mr_enable", &p_mr_enable, FPTYPE_ONOFF, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "enable multi-rate position+velocity matrix solve")                                         \
@@ -234,6 +274,14 @@ static uint32_t o_reghist_rows  = 0;
       "active regime Gram anchors")                                                               \
     X(".out.regime_cur_k", &o_regime_cur_k, FPTYPE_INT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
       "active regime anchor index (-1=off)")                                                      \
+    X(".out.regime_merges", &o_regime_merges, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "cumulative redundant/orphan regime anchors merged")                                        \
+    X(".out.regime_eff_bw", &o_regime_eff_bw, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
+      "effective regime Gram blending bandwidth")                                                 \
+    X(".out.regime_best_mr", &o_regime_best_mr, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
+      "smallest off-diag Gram merge ratio across active anchors")                                 \
+    X(".out.regime_k5", &o_regime_k5, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                    \
+      "complete-linkage intrinsic K*(5%) from KxK Gram transfer-loss")                            \
     X(".out.wl_switches", &o_wl_switches, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                \
       "detected wind-layer switch events")                                                        \
     X(".out.rms_ol", &o_rms_ol, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
@@ -1999,6 +2047,7 @@ static void compute_chunk_descriptor(const float            *hist_fm,
                                      uint32_t                n_added,
                                      const EOFPF_PHYS_PRIOR *phys,
                                      const IMGID            *img_reg,
+                                     double                  act_shift_fac,
                                      double                  desc_out[EOFPF_REG_DIM])
 {
     memset(desc_out, 0, sizeof(double) * EOFPF_REG_DIM);
@@ -2073,12 +2122,23 @@ static void compute_chunk_descriptor(const float            *hist_fm,
 
     if (phys != NULL && (phys->has_layers || phys->has_wind_summary))
     {
-        desc_out[0] = phys->vbar_x;
-        desc_out[1] = phys->vbar_y;
-        desc_out[2] = phys->v_std;
-        /* Use mid-order band log-RMS (immune to low-order TT/vib/LWE petaling, low chunk
-         * variance) scaled by 1.5x so seeing/SNR shifts refine wind [m/s] without false splits. */
-        desc_out[3] = 1.5 * l_mid;
+        if (act_shift_fac > 0.0)
+        {
+            /* Dimensionless actuator-crossing shift: v * tau_lat / d_act [actuators] + ln(RMS_mid) */
+            desc_out[0] = phys->vbar_x * act_shift_fac;
+            desc_out[1] = phys->vbar_y * act_shift_fac;
+            desc_out[2] = phys->v_std * act_shift_fac;
+            desc_out[3] = l_mid;
+        }
+        else
+        {
+            desc_out[0] = phys->vbar_x;
+            desc_out[1] = phys->vbar_y;
+            desc_out[2] = phys->v_std;
+            /* Use mid-order band log-RMS (immune to low-order TT/vib/LWE petaling, low chunk
+             * variance) scaled by 1.5x so seeing/SNR shifts refine wind [m/s] without false splits. */
+            desc_out[3] = 1.5 * l_mid;
+        }
         return;
     }
 
@@ -2393,10 +2453,18 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
 
     char regtbl_name[FUNCTION_PARAMETER_STRMAXLEN + 16];
     char reghist_name[FUNCTION_PARAMETER_STRMAXLEN + 16];
+    char xfer_name[FUNCTION_PARAMETER_STRMAXLEN + 16];
     snprintf(regtbl_name, sizeof(regtbl_name), "%s_regtbl", p_outPF);
     snprintf(reghist_name, sizeof(reghist_name), "%s_reghist", p_outPF);
+    snprintf(xfer_name, sizeof(xfer_name), "%s_xfer", p_outPF);
     IMGID imgregtbl  = stream_connect_create_2Df32(regtbl_name, EOFPF_REGTBL_COLS, EOFPF_REG_MAX_K);
     IMGID imgreghist = stream_connect_create_2Df32(reghist_name, EOFPF_REGHIST_COLS, EOFPF_REGHIST_MAX);
+    IMGID imgxfer    = stream_connect_create_2Df32(xfer_name, EOFPF_REG_MAX_K, EOFPF_REG_MAX_K);
+    if (imgxfer.ID != -1 && imgxfer.im != NULL)
+    {
+        memset(imgxfer.im->array.F, 0,
+               sizeof(float) * (size_t) EOFPF_REG_MAX_K * EOFPF_REG_MAX_K);
+    }
     if (imgregtbl.ID != -1 && imgregtbl.im != NULL)
     {
         memset(imgregtbl.im->array.F, 0,
@@ -2462,13 +2530,21 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
 
     int              use_gram = (p_gram_halflife > 0.0f) || (p_regime_kmax > 0u);
     EOFPF_GRAM_STATE gstate;
+    RV_BW_LADDER     reg_bw_lad;
     memset(&gstate, 0, sizeof(gstate));
+    rv_bw_ladder_init(&reg_bw_lad, 0.90);
     if (use_gram)
     {
         uint32_t kmax = (p_regime_kmax > 1u) ? p_regime_kmax : 1u;
         if (eofpf_gram_init(&gstate, eff_modes_init, B, P, kmax) != 0)
         {
             use_gram = 0;
+        }
+        else
+        {
+            double init_sc[EOFPF_REG_DIM] = { (double) p_regime_s0, (double) p_regime_s1,
+                                              (double) p_regime_s2, (double) p_regime_s3 };
+            eofpf_gram_set_scales(&gstate, init_sc);
         }
     }
 
@@ -2542,6 +2618,10 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
     o_fx_active              = (dm_kern.mode > 0) ? 1u : 0u;
     o_regime_k               = 0;
     o_regime_cur_k           = -1;
+    o_regime_merges          = 0;
+    o_regime_eff_bw          = p_regime_bw;
+    o_regime_best_mr         = 1.0e30f;
+    o_regime_k5              = 0;
     o_wl_switches            = 0;
     o_rms_ol                 = 0.0f;
     o_rms_zoh                = 0.0f;
@@ -2726,9 +2806,24 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
         }
         o_phys_active = (phys.has_layers && p_n_prior > 0.0f) ? 1u : 0u;
 
+        double act_shift_fac = 0.0;
+        if (p_regime_act_scale != 0)
+        {
+            double tau_s = ((double) lat_i + lat_a) / fmax((double) p_frate_hz, 1.0);
+            double d_act = (phys.dx > 1.0e-4)
+                               ? phys.dx
+                               : ((p_dm_dx > 1.0e-4f)
+                                      ? (double) p_dm_dx
+                                      : ((double) p_pup_diam /
+                                         fmax(sqrt(4.0 * (double) eff_modes / 3.14159265), 8.0)));
+            act_shift_fac = tau_s / fmax(d_act, 1.0e-4);
+        }
         double desc_now[EOFPF_REG_DIM];
         compute_chunk_descriptor(hist_fm, NBmode, eff_modes, n_valid, n_added, &phys, &img_reg,
-                                 desc_now);
+                                 act_shift_fac, desc_now);
+        uint8_t cur_desc_mode = (img_reg.ID != -1 && img_reg.im != NULL)
+                                    ? 2u
+                                    : ((phys.has_layers || phys.has_wind_summary) ? 1u : 0u);
 
         uint32_t diag_req = (p_diagminsamples >= P_diag + lat_i + fx_t0 + 16u)
                                 ? p_diagminsamples
@@ -3101,6 +3196,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             if (n_chunk >= 4u)
             {
                 uint32_t anc = eofpf_gram_select_anchor(&gstate, desc_now, (double) p_regime_rlim);
+                eofpf_gram_set_anchor_mode(&gstate, anc, cur_desc_mode);
                 double   dec = (p_gram_halflife > 1.0f)
                                    ? pow(0.5, (double) n_chunk / (double) p_gram_halflife)
                                    : 1.0;
@@ -3108,10 +3204,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 {
                     eofpf_gram_discount_all(&gstate, dec);
                 }
-                double   anc_dec = (gstate.k_used > 1u) ? 1.0 : dec;
-                double   ch_y2   = 0.0;
-                double   ch_zoh2 = 0.0;
-                uint32_t nblocks = (eff_modes + B - 1u) / B;
+                double   anc_dec     = (gstate.k_used > 1u) ? 1.0 : dec;
+                double   ch_y2       = 0.0;
+                double   ch_zoh2     = 0.0;
+                double   ch_sub_y2   = 0.0;
+                double   ch_sub_zoh2 = 0.0;
+                uint32_t nblocks     = (eff_modes + B - 1u) / B;
 
                 for (uint32_t blk = 0; blk < nblocks; blk++)
                 {
@@ -3163,6 +3261,34 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                             }
                         }
                     }
+                    if (blk == 0u)
+                    {
+                        uint32_t b_sub = (b < 16u) ? b : 16u;
+                        uint32_t m_off = (b >= 32u) ? 16u : 0u;
+                        double   sy2 = 0.0, sz2 = 0.0;
+                        for (uint32_t r = 0; r < n_chunk; r++)
+                        {
+                            const double *yr = &Y_blk[(size_t) r * b + m_off];
+                            const double *xr = &X_blk[(size_t) r * D + m_off];
+                            for (uint32_t j = 0; j < b_sub; j++)
+                            {
+                                double yv = yr[j];
+                                double dz = yv - xr[j];
+                                sy2      += yv * yv;
+                                sz2      += dz * dz;
+                            }
+                        }
+                        ch_sub_y2   = sy2;
+                        ch_sub_zoh2 = sz2;
+                        if (p_regime_bw_adapt != 0 && gstate.k_used >= 2u)
+                        {
+                            (void) eofpf_gram_score_bw_ladder(&gstate, desc_now,
+                                                              (double) p_regime_kappa,
+                                                              (double) p_regime_bw,
+                                                              (double) p_reglambda, X_blk, Y_blk,
+                                                              n_chunk, &reg_bw_lad);
+                        }
+                    }
                     ch_y2   += by2;
                     ch_zoh2 += bz2;
 
@@ -3181,27 +3307,83 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                     eofpf_gram_accum_block(&gstate, anc, blk, G_blk, R_blk, anc_dec);
                 }
 
-                gstate.w_eff[anc]    = anc_dec * gstate.w_eff[anc] + (double) n_chunk;
-                gstate.y2_sum[anc]   = anc_dec * gstate.y2_sum[anc] + ch_y2;
-                gstate.zoh2_sum[anc] = anc_dec * gstate.zoh2_sum[anc] + ch_zoh2;
-                gstate.cum_frames[anc] += n_chunk;
+                gstate.w_eff[anc]        = anc_dec * gstate.w_eff[anc] + (double) n_chunk;
+                gstate.y2_sum[anc]       = anc_dec * gstate.y2_sum[anc] + ch_y2;
+                gstate.zoh2_sum[anc]     = anc_dec * gstate.zoh2_sum[anc] + ch_zoh2;
+                gstate.sub_y2_sum[anc]   = anc_dec * gstate.sub_y2_sum[anc] + ch_sub_y2;
+                gstate.sub_zoh2_sum[anc] = anc_dec * gstate.sub_zoh2_sum[anc] + ch_sub_zoh2;
+                gstate.cum_frames[anc]  += n_chunk;
                 gstate.n_assigns[anc]++;
                 if (gstate.n_assigns[anc] == 1u)
                 {
                     gstate.first_frame[anc] = total_in_frames;
                 }
-                total_g_rows        += n_chunk;
-                o_regime_k           = gstate.k_used;
-                o_regime_cur_k       = (int32_t) gstate.cur_k;
-                if (wind_switched_now || prev_reg_k != o_regime_cur_k)
+                total_g_rows += n_chunk;
+
+                int32_t pre_merge_k = (int32_t) gstate.cur_k;
+                if (gstate.k_used >= 2u)
+                {
+                    double min_w_xf = 512.0;
+                    eofpf_gram_compute_xfer(&gstate, (double) p_reglambda, min_w_xf,
+                                            (double) p_regime_merge_tau);
+                    if (p_regime_metric_adapt != 0 && gstate.k_used >= 4u)
+                    {
+                        (void) eofpf_gram_update_metric(&gstate, 1, 0.30);
+                    }
+                    if (p_regime_merge != 0)
+                    {
+                        if (eofpf_gram_try_merge(&gstate, (double) p_reglambda,
+                                                 (double) p_regime_merge_thresh,
+                                                 (double) p_regime_merge_tau) > 0)
+                        {
+                            eofpf_gram_compute_xfer(&gstate, (double) p_reglambda, min_w_xf,
+                                                    (double) p_regime_merge_tau);
+                        }
+                    }
+                }
+                else
+                {
+                    gstate.last_xfer.K                = gstate.k_used;
+                    gstate.last_xfer.best_merge_ratio = 1.0e30;
+                    gstate.last_xfer.intrinsic_k_5pct = gstate.k_used;
+                }
+
+                if (imgxfer.ID != -1 && imgxfer.im != NULL)
+                {
+                    imgxfer.md[0].write = 1;
+                    float *xf           = imgxfer.im->array.F;
+                    memset(xf, 0, sizeof(float) * (size_t) EOFPF_REG_MAX_K * EOFPF_REG_MAX_K);
+                    uint32_t kx = (gstate.last_xfer.K <= EOFPF_REG_MAX_K) ? gstate.last_xfer.K
+                                                                          : EOFPF_REG_MAX_K;
+                    for (uint32_t i = 0; i < kx; i++)
+                    {
+                        for (uint32_t j = 0; j < kx; j++)
+                        {
+                            xf[(size_t) i * EOFPF_REG_MAX_K + j] =
+                                (float) gstate.last_xfer.xfer_asym[(size_t) i * kx + j];
+                        }
+                    }
+                    processinfo_update_output_stream(processinfo, imgxfer.im, NULL);
+                }
+
+                o_regime_k       = gstate.k_used;
+                o_regime_cur_k   = (int32_t) gstate.cur_k;
+                o_regime_merges  = gstate.n_merges;
+                o_regime_eff_bw  = (float) ((double) p_regime_bw *
+                                            (p_regime_bw_adapt ? reg_bw_lad.eff_bw_mult : 1.0));
+                o_regime_best_mr = (gstate.last_xfer.best_merge_ratio < 1.0e12)
+                                       ? (float) gstate.last_xfer.best_merge_ratio
+                                       : -1.0f;
+                o_regime_k5      = gstate.last_xfer.intrinsic_k_5pct;
+                if (wind_switched_now || prev_reg_k != pre_merge_k)
                 {
                     frames_in_reg = n_chunk;
-                    prev_reg_k    = o_regime_cur_k;
                 }
                 else
                 {
                     frames_in_reg += n_chunk;
                 }
+                prev_reg_k = o_regime_cur_k;
             }
         }
 
@@ -3213,10 +3395,12 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             double sh_now[EOFPF_REG_MAX_K];
             double w_emp_now = (double) n_valid;
             double w_tot_now = (double) n_valid;
+            double bw_active = (double) p_regime_bw *
+                               (p_regime_bw_adapt ? reg_bw_lad.eff_bw_mult : 1.0);
             if (use_gram)
             {
                 eofpf_gram_compute_weights(&gstate, desc_now, (double) p_regime_kappa,
-                                           (double) p_regime_bw, wk_now, sh_now, &w_emp_now,
+                                           bw_active, wk_now, sh_now, &w_emp_now,
                                            &w_tot_now);
             }
             else
@@ -3414,17 +3598,19 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
 
                 if (use_gram)
                 {
+                    double bw_use = (double) p_regime_bw *
+                                    (p_regime_bw_adapt ? reg_bw_lad.eff_bw_mult : 1.0);
                     eofpf_gram_blend_block(&gstate, blk, desc_now, (double) p_regime_kappa,
-                                           (double) p_regime_bw, G_blk, R_blk, &w_emp);
+                                           bw_use, G_blk, R_blk, &w_emp);
                     if (blk == 0u)
                     {
                         w_eff_b0 = w_emp;
                         double w_sum_y2 = 0.0;
                         double w_sum_z2 = 0.0;
                         double inv2bw = 0.0;
-                        if (p_regime_bw > 1.0e-6f)
+                        if (bw_use > 1.0e-6)
                         {
-                            inv2bw = 0.5 / ((double) p_regime_bw * (double) p_regime_bw);
+                            inv2bw = 0.5 / (bw_use * bw_use);
                         }
                         for (uint32_t k = 0; k < gstate.k_used; k++)
                         {
@@ -3434,7 +3620,10 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                                 double d2 = 0.0;
                                 for (int qi = 0; qi < EOFPF_REG_DIM; qi++)
                                 {
-                                    double dq = desc_now[qi] - gstate.desc[k][qi];
+                                    double sc = (gstate.desc_scale[qi] > 0.0)
+                                                    ? gstate.desc_scale[qi]
+                                                    : 1.0;
+                                    double dq = sc * (desc_now[qi] - gstate.desc[k][qi]);
                                     d2       += dq * dq;
                                 }
                                 wk = (double) p_regime_kappa +

@@ -12,6 +12,7 @@
 #define CACAO_AOLOOPCONTROL_PC_EOFLIN_PHYS_H
 
 #include <stdint.h>
+#include "AOloopControl_PredictiveControl/regime_validity.h"
 
 #ifdef __cplusplus
 extern "C"
@@ -78,15 +79,22 @@ extern "C"
         double   w_eff[EOFPF_REG_MAX_K];
         double   y2_sum[EOFPF_REG_MAX_K];
         double   zoh2_sum[EOFPF_REG_MAX_K];
+        double   sub_y2_sum[EOFPF_REG_MAX_K];
+        double   sub_zoh2_sum[EOFPF_REG_MAX_K];
         uint64_t cum_frames[EOFPF_REG_MAX_K];
         uint32_t n_assigns[EOFPF_REG_MAX_K];
         uint64_t first_frame[EOFPF_REG_MAX_K];
         double  *G[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*D_blk] per anchor */
         double  *R[EOFPF_REG_MAX_K]; /* Flat [sum_blk D_blk*b_blk] per anchor */
-        size_t  *g_off;              /* [nblocks] offset into G[k] */
-        size_t  *r_off;              /* [nblocks] offset into R[k] */
-        size_t   g_tot;
-        size_t   r_tot;
+        size_t         *g_off; /* [nblocks] offset into G[k] */
+        size_t         *r_off; /* [nblocks] offset into R[k] */
+        size_t          g_tot;
+        size_t          r_tot;
+        double          desc_scale[EOFPF_REG_DIM]; /* Per-axis loss-calibrated metric weights */
+        uint8_t         desc_mode[EOFPF_REG_MAX_K]; /* 0=modal bootstrap, 1=wind, 2=external */
+        uint32_t        n_merges;
+        RV_XFER_RESULT  last_xfer;
+        double          last_metric_r2;
     } EOFPF_GRAM_STATE;
 
     /* Pass-2 DM impulse kernel (Filtered-X) */
@@ -166,6 +174,26 @@ extern "C"
                                     double                  share_out[EOFPF_REG_MAX_K],
                                     double                 *w_emp_out,
                                     double                 *w_tot_out);
+    void eofpf_gram_set_scales(EOFPF_GRAM_STATE *gs, const double scales[EOFPF_REG_DIM]);
+    void eofpf_gram_set_anchor_mode(EOFPF_GRAM_STATE *gs, uint32_t anchor, uint8_t mode);
+    void eofpf_gram_compute_xfer(EOFPF_GRAM_STATE *gs,
+                                 double            reg_rel,
+                                 double            min_w_eff,
+                                 double            tau_corr);
+    int  eofpf_gram_try_merge(EOFPF_GRAM_STATE *gs,
+                              double            reg_rel,
+                              double            merge_thresh,
+                              double            tau_corr);
+    int  eofpf_gram_update_metric(EOFPF_GRAM_STATE *gs, int tie_wind_xy, double prior_ridge);
+    int  eofpf_gram_score_bw_ladder(const EOFPF_GRAM_STATE *gs,
+                                    const double            desc_now[EOFPF_REG_DIM],
+                                    double                  kappa,
+                                    double                  base_bw,
+                                    double                  reg_rel,
+                                    const double           *X_blk0,
+                                    const double           *Y_blk0,
+                                    uint32_t                n_chunk,
+                                    RV_BW_LADDER           *lad);
 
 #ifdef __cplusplus
 }
