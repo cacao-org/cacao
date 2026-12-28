@@ -6,6 +6,7 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
 file(GLOB SOURCEFILES "*.c" "*.cpp")
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
+list(REMOVE_ITEM INCLUDEFILES "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_internal.h")
 file(GLOB SCRIPTS "scripts/*")
 
 project(lib_${LIBNAME}_project)
@@ -17,10 +18,13 @@ milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES}
                          LINK_LIBS milklinoptimtools_static cacaoAOloopControl_static)
 # sources #include cross-plugin headers (e.g. linopt_imtools/*.h) directly
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
-# Keep IEEE finiteness checks intact in selflearn_core.c and regime_validity.c even under -Ofast
+# Keep IEEE finiteness checks intact in selflearn_core.c, regime_validity.c,
+# eofpf_oos.c, and eofpf_regime_tlm.c even under -Ofast
 set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/selflearn_core.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/regime_validity.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_oos.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_regime_tlm.c"
     PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only"
 )
 
