@@ -6,6 +6,7 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
 file(GLOB SOURCEFILES "*.c" "*.cpp")
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
+list(REMOVE_ITEM INCLUDEFILES "${CMAKE_CURRENT_SOURCE_DIR}/modalopt_internal.h")
 
 file(GLOB_RECURSE SCRIPTS LIST_DIRECTORIES false "scripts/*")
 list(FILTER SCRIPTS EXCLUDE REGEX "/\\..+")
@@ -18,6 +19,14 @@ include_directories("${PROJECT_SOURCE_DIR}/..")
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milklinoptimtools_static
                          milkstatistic_static)
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
+# Keep IEEE finiteness checks on SHM-sanitizing modalopt units intact under -Ofast
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/modalopt.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/modalopt_psd.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/modalopt_select.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/modalopt_diag_rot.c"
+    PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only"
+)
 milk_add_fpsexec_stubs(${LIBNAME})
 
 # CUSTOM ===========
