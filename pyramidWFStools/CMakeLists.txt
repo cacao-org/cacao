@@ -3,12 +3,22 @@ set(SRCNAME "pyramidWFStools")
 
 message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
+set(PYRWFS_CORE_SOURCES
+    pyrwfs_math.c
+    pyrwfs_detect_single.c
+    pyrwfs_detect_align.c
+    pyrwfs_detect_xcov.c
+    pyrwfs_detect_cube.c
+    pyrwfs_pupreg.c
+    pyrwfs_tlm_engine.c)
+
 set(SOURCEFILES
     pyramidWFStools.c
     pyWFSgridmatch.c
     pyWFStlm.c
     pyWFSfft.c
-    pyWFSfftcal.c)
+    pyWFSfftcal.c
+    ${PYRWFS_CORE_SOURCES})
 set(INCLUDEFILES
     pyramidWFStools.h
     pyrwfs_tlm_core.h
@@ -49,7 +59,7 @@ install(FILES ${UNITFILES} DESTINATION share/cacao/pyrwfs)
 # Tier 2 @calc extension (auto-loaded from lib/milk/calc.d/)
 if(USE_CALC)
     find_package(OpenMP REQUIRED)
-    add_library(cacaopyrwfs_calc SHARED calc/pyrwfs_calc_ext.c)
+    add_library(cacaopyrwfs_calc SHARED calc/pyrwfs_calc_ext.c ${PYRWFS_CORE_SOURCES})
     target_include_directories(
         cacaopyrwfs_calc PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
                                  "${CMAKE_SOURCE_DIR}/src/calc"
@@ -57,7 +67,7 @@ if(USE_CALC)
                                  "${CMAKE_SOURCE_DIR}/src/engine")
     target_compile_options(
         cacaopyrwfs_calc PRIVATE -O3 -march=native -fopenmp -fopenmp-simd
-                                 -fno-finite-math-only -Wall -Wextra -Werror
+                                 -fno-finite-math-only -fvisibility=hidden -Wall -Wextra -Werror
                                  -Wno-unused-parameter)
     target_link_libraries(cacaopyrwfs_calc PRIVATE OpenMP::OpenMP_C m)
     install(TARGETS cacaopyrwfs_calc LIBRARY DESTINATION lib/milk/calc.d)
