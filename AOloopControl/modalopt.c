@@ -105,6 +105,7 @@ static float    p_ms_max                                = 2.25f;
 static float    p_lam_dm                                = 1.0e-4f;
 static float    p_lam_slew                              = 0.0f;
 static float    p_rv_gdc_scale                          = 60.0f;
+static float    p_gdc_base                              = 3.0f;
 static uint32_t p_pf_mode                               = 1;
 static float    p_pf_mix_max                            = 0.98f;
 static float    p_pf_prior_w                            = 0.0f;
@@ -220,6 +221,9 @@ static uint32_t o_cmodes_rot_m = 0;
     X(".rv_gdc_scale", &p_rv_gdc_scale, FPTYPE_FLOAT32, 0,                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "Fisher DC windup ceiling G0/kappa_m (<=0 = disabled)")                                     \
+    X(".gdc_base", &p_gdc_base, FPTYPE_FLOAT32, 0,                                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "baseline Wiener static DC windup budget G0/kappa + sig^2/(3*bar_opt*kappa)^2 (<=0=off)")   \
     X(".pf_mode", &p_pf_mode, FPTYPE_UINT32, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "coordinated PF law (0=safe convex, 1=parallel residual-integrator)")                       \
@@ -1287,6 +1291,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     float    *d_lam_m      = (float *) calloc(NBmode, sizeof(float));
     float    *pf_hf_var    = (float *) calloc(NBmode, sizeof(float));
     float    *ol_ms_sl     = (float *) calloc(NBmode, sizeof(float));
+    float    *ol_tot_vec   = (float *) calloc(NBmode, sizeof(float));
+    float    *wfs_ms_sl    = (float *) calloc(NBmode, sizeof(float));
+    float    *wfs_var_ema  = (float *) calloc(NBmode, sizeof(float));
+    float    *gdc_cap_vec  = (float *) calloc(NBmode, sizeof(float));
     float    *n_eff_m      = (float *) calloc(NBmode, sizeof(float));
     float    *n_eff_pf     = (float *) calloc(NBmode, sizeof(float));
     uint32_t *pf_dec_valid = (uint32_t *) calloc(NBmode, sizeof(uint32_t));
@@ -1301,6 +1309,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     float    *a_tgt        = (float *) calloc(NBmode, sizeof(float));
     float    *mu_tgt       = (float *) calloc(NBmode, sizeof(float));
     float    *og_vec       = (float *) calloc(NBmode, sizeof(float));
+    float    *pf_dc_vec    = (float *) calloc(NBmode, sizeof(float));
     float    *ring_scl     = (float *) calloc(NBmode, sizeof(float));
     float    *pf_ring_scl  = (float *) calloc(NBmode, sizeof(float));
     uint8_t  *ring_flg     = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
@@ -1347,9 +1356,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         !grid.cint_i || !grid.h2_plant || !tmp_ol ||
         (has_wfs && !tmp_wfs) || !dec_ring || !pow_sl || !pow_ema || !cost_mat || !cost_ctf ||
         !cost_eb || !nvar_sl || !nvar_ema || !rv_ol_vec || !rv_anom || !d_lam_m || !pf_hf_var ||
-        !ol_ms_sl || !n_eff_m || !n_eff_pf || !pf_dec_valid || !pf_active || !pf_was_act ||
+        !ol_ms_sl || !ol_tot_vec || !wfs_ms_sl || !wfs_var_ema || !gdc_cap_vec || !n_eff_m ||
+        !n_eff_pf || !pf_dec_valid || !pf_active || !pf_was_act ||
         !mode_snr || !tau_mem_m || !g_pub || !a_pub || !mu_pub || !g_tgt || !a_tgt || !mu_tgt ||
-        !og_vec || !ring_scl || !pf_ring_scl || !ring_flg || !ring_cln || !pf_ring_cln ||
+        !og_vec || !pf_dc_vec || !ring_scl || !pf_ring_scl || !ring_flg || !ring_cln || !pf_ring_cln ||
         !med_buf || !dc_wfs || !r_coord || !eb_bof || !eb_bin_y || !eb_sm_y || !pf_alloc_ok)
     {
         mopt_kern_free(&kern);
@@ -1409,6 +1419,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         free(d_lam_m);
         free(pf_hf_var);
         free(ol_ms_sl);
+        free(ol_tot_vec);
+        free(wfs_ms_sl);
+        free(wfs_var_ema);
+        free(gdc_cap_vec);
         free(n_eff_m);
         free(n_eff_pf);
         free(pf_dec_valid);
@@ -1423,6 +1437,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         free(a_tgt);
         free(mu_tgt);
         free(og_vec);
+        free(pf_dc_vec);
         free(ring_scl);
         free(pf_ring_scl);
         free(ring_flg);
@@ -1573,6 +1588,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     double   ref_tot       = 0.0;
     double   ref_noise     = 0.0;
     double   ref_recvar    = 0.0;
+    double   prev_opt_v    = 0.0;
     int      ref_inited    = 0;
     int      ref_rv_inited = 0;
     int      reg_inited      = 0;
@@ -1784,7 +1800,11 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                 size_t row = (size_t) c * nf_comb;
                 for (uint32_t k = 0; k < nf_comb; k++)
                 {
-                    float lm             = lam_dm + lam_slew * (float) slew_w[k];
+                    /* Dynamic DM-effort regularization applies to AC bins (k >= 1);
+                     * keeping DC (k = 0) unpenalized preserves static shape accuracy
+                     * and prevents parallel-PF from gaining an unphysical DC discount
+                     * over the integrator while static windup is bounded via G_DC. */
+                    float lm             = (k == 0u) ? 0.0f : (lam_dm + lam_slew * (float) slew_w[k]);
                     grid.wt_mat[row + k] = grid.etf2[row + k] + lm * grid.ctf2[row + k];
                 }
             }
@@ -2295,6 +2315,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         uint32_t ring_now_cnt = 0;
         memset(ring_flg, 0, sizeof(uint8_t) * NBmode);
         memset(dc_wfs, 0, sizeof(float) * NBmode);
+        memset(wfs_ms_sl, 0, sizeof(float) * NBmode);
 
         if (has_wfs && p_ring_enable != 0 && ns_wfs > d_lag + 16u)
         {
@@ -2335,6 +2356,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                 double rho1    = (vw > 1.0e-24) ? (c1 / vw) : 0.0;
                 double rhod    = (vw > 1.0e-24) ? (cd / vw) : 0.0;
                 double vw_mean = vw / (double) ns_wfs;
+                wfs_ms_sl[m]   = (float) (vw_mean + mw * mw);
                 int    eof_dom = (pf_active[m] && mu_pub[m] > 0.35f);
                 int    is_ring = 0;
                 if (eof_dom)
@@ -2434,6 +2456,20 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                 }
             }
             o_ring_cnt += ring_now_cnt;
+        }
+        else if (has_wfs && ns_wfs > 0u)
+        {
+#pragma omp parallel for schedule(static)
+            for (uint32_t m = 0; m < NBmode; m++)
+            {
+                double s2 = 0.0;
+                for (uint32_t t = 0; t < ns_wfs; t++)
+                {
+                    double v = (double) tmp_wfs[(size_t) t * NBmode + m];
+                    s2      += v * v;
+                }
+                wfs_ms_sl[m] = (float) (s2 / (double) ns_wfs);
+            }
         }
 
         /* Read instantaneous reconstructor Fisher noise variance & radial sensitivity anomaly */
@@ -2633,6 +2669,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         {
             memcpy(pow_ema, pow_sl, sizeof(float) * (size_t) nf_comb * NBmode);
             memcpy(nvar_ema, nvar_sl, sizeof(float) * NBmode);
+            memcpy(wfs_var_ema, wfs_ms_sl, sizeof(float) * NBmode);
             for (uint32_t m = 0; m < NBmode; m++)
             {
                 n_eff_m[m] = (float) ns_ol;
@@ -2678,8 +2715,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                 {
                     lam_lo = 0.80;
                 }
-                n_eff_m[m]  = (float) ne_new;
-                nvar_ema[m] = (float) ((1.0 - lam_hi) * nv_cur + lam_hi * (double) nvar_sl[m]);
+                n_eff_m[m]     = (float) ne_new;
+                nvar_ema[m]    = (float) ((1.0 - lam_hi) * nv_cur + lam_hi * (double) nvar_sl[m]);
+                wfs_var_ema[m] = (float) ((1.0 - lam_hi) * (double) wfs_var_ema[m] +
+                                          lam_hi * (double) wfs_ms_sl[m]);
                 for (uint32_t k = 0; k < k_lo_end; k++)
                 {
                     size_t idx   = (size_t) k * NBmode + m;
@@ -3006,8 +3045,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                                 double clr   = dr + gv * hcr[k];
                                 double cli   = di + gv * hci[k];
                                 double cl2   = clr * clr + cli * cli;
-                                double lam_k = (double) lam_dm + (double) lam_slew * slew_w[k] +
-                                               dlm * (1.0 + 4.0 * slew_w[k]);
+                                double lam_k = (k == 0u)
+                                                   ? dlm
+                                                   : ((double) lam_dm + (double) lam_slew * slew_w[k] +
+                                                      dlm * (1.0 + 4.0 * slew_w[k]));
                                 double wt    = (cl2 > 1.0e-15)
                                                    ? ((d2 + lam_k * gv * gv) / cl2)
                                                    : 1.0;
@@ -3050,6 +3091,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                 tot_m += (double) pow_ema[(size_t) k * NBmode + m];
             }
             sum_ol_v    += tot_m;
+            ol_tot_vec[m] = (float) tot_m;
             double nv    = (double) nvar_ema[m];
             double nveff = (nv > (double) rv_ol_vec[m]) ? nv : (double) rv_ol_vec[m];
             double sn    = (tot_m > nveff) ? ((tot_m - nveff) / (nveff + 1.0e-24)) : 0.0;
@@ -3439,12 +3481,12 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         float  g_max_c   = (p_g_max > g_min_c) ? p_g_max : (g_min_c + 0.5f);
         float  mu_max_c  = (p_pf_mix_max < 0.0f) ? 0.0f
                                                  : ((p_pf_mix_max > 1.0f) ? 1.0f : p_pf_mix_max);
+        /* Basis-order-invariant reference noise variance (10th percentile of positive wfsRecVar) */
         double rv_lo_ref = 0.0;
-        if (use_rv && NBmode >= 32u)
+        if (use_rv && NBmode >= 16u)
         {
-            uint32_t n_lo  = (NBmode < 20u) ? NBmode : 20u;
             uint32_t l_cnt = 0u;
-            for (uint32_t j = 0; j < n_lo; j++)
+            for (uint32_t j = 0; j < NBmode; j++)
             {
                 if (rv_ol_vec[j] > 0.0f)
                 {
@@ -3453,18 +3495,139 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
             }
             if (l_cnt >= 4u)
             {
-                rv_lo_ref = (double) mopt_median_f64(med_buf, l_cnt);
+                qsort(med_buf, l_cnt, sizeof(double), mopt_cmp_f64);
+                rv_lo_ref = med_buf[l_cnt / 10u];
             }
         }
+        /* Robust median per-mode non-photon optical residual variance (basis- & stage-agnostic).
+         * Subtracts only analytic Fisher photon+RON variance rv_ol_vec (never empirical HF
+         * turbulence nvar_ema) so faint-star photon noise does not inflate the optical floor. */
+        double bar_opt2 = 0.0;
+        if (p_gdc_base > 0.0f)
+        {
+            if (has_wfs)
+            {
+                for (uint32_t m = 0; m < NBmode; m++)
+                {
+                    double w2  = (double) wfs_var_ema[m];
+                    double rv  = use_rv ? (double) rv_ol_vec[m] : 0.0;
+                    double ex2 = w2 - rv;
+                    double fl2 = 0.25 * w2;
+                    med_buf[m] = (ex2 > fl2) ? ex2 : fl2;
+                }
+                bar_opt2 = (double) mopt_median_f64(med_buf, NBmode);
+            }
+            else if (prev_opt_v > 0.0)
+            {
+                bar_opt2 = prev_opt_v / (double) NBmode;
+            }
+        }
+        /* Populate per-mode EOF self-DC gain from live eofPFmat for parallel-PSOL stability bounds */
+        for (uint32_t m = 0; m < NBmode; m++)
+        {
+            pf_dc_vec[m] = 0.985f;
+        }
+        if (has_pfmat && imgpfmat.md[0].size[1] >= NBmode && imgpfmat.md[0].cnt0 > 0)
+        {
+            const float *pfm_p = imgpfmat.im->array.F;
+            uint32_t     p_str = imgpfmat.md[0].size[0];
+            uint32_t     p_b   = (p_pf_blocksize > 0u) ? p_pf_blocksize : 1u;
+            uint32_t     p_ord = (p_pf_order > 0u) ? p_pf_order : 1u;
+            uint32_t     p_pb  = p_ord * p_b;
+            uint32_t     p_dt  = 0u;
+            if (p_str >= p_pb && p_pb > 0u)
+            {
+                p_dt = p_str - p_pb;
+            }
+            else if (p_b > 1u && (p_str % p_b) == 0u)
+            {
+                p_ord = p_str / p_b;
+                p_pb  = p_str;
+            }
+            else
+            {
+                p_b   = 1u;
+                p_ord = p_str;
+                p_pb  = p_str;
+            }
+            if (p_ord > MOPT_MAX_PF_TAPS)
+            {
+                p_ord = MOPT_MAX_PF_TAPS;
+                p_dt  = 0u;
+            }
+            else if (p_ord + p_dt > MOPT_MAX_PF_TAPS)
+            {
+                p_dt = MOPT_MAX_PF_TAPS - p_ord;
+            }
+            for (uint32_t m = 0; m < NBmode; m++)
+            {
+                const float *row = &pfm_p[(size_t) m * p_str];
+                uint32_t     jl  = m % p_b;
+                double       dcs = 0.0;
+                double       l1  = 0.0;
+                for (uint32_t t = 0; t < p_ord; t++)
+                {
+                    double tv = (double) row[(size_t) t * p_b + jl];
+                    if (isfinite(tv))
+                    {
+                        dcs += tv;
+                        l1  += fabs(tv);
+                    }
+                }
+                for (uint32_t t = 0; t < p_dt; t++)
+                {
+                    double tv = (double) row[p_pb + t];
+                    if (isfinite(tv))
+                    {
+                        dcs += tv;
+                        l1  += fabs(tv);
+                    }
+                }
+                if (l1 > 1.0e-6)
+                {
+                    if (dcs < 0.0) dcs = 0.0;
+                    if (dcs > 1.05) dcs = 1.05;
+                    pf_dc_vec[m] = (float) dcs;
+                }
+            }
+        }
+
         double sum_opt_v = 0.0;
 
         for (uint32_t m = 0; m < NBmode; m++)
         {
             uint32_t best_c    = 0;
             double   best_mu   = 0.0;
+            double   kappa2_m  = (use_rv && rv_lo_ref > 1.0e-24 && (double) rv_ol_vec[m] > rv_lo_ref)
+                                     ? ((double) rv_ol_vec[m] / rv_lo_ref)
+                                     : 1.0;
+            double   kappa_m   = sqrt(kappa2_m);
             double   gdc_max_m = (m >= n_free && rv_lo_ref > 1.0e-24)
                                      ? mopt_rv_gdc_max((double) rv_ol_vec[m], rv_lo_ref)
                                      : 1.0e9;
+            /* Universal Wiener minimum-MSE static windup bound (basis- & stage-agnostic):
+             * Minimizing sig^2/(1+G)^2 + (G/(1+G))^2 * bias^2 with 3-sigma non-photon optical
+             * systematic bias^2 = (3 * bar_opt * kappa_m)^2 gives G* = sig^2 / bias^2,
+             * plus baseline budget G0 / kappa_m for small well-sensed modes. */
+            if (p_gdc_base > 0.0f && bar_opt2 > 1.0e-24)
+            {
+                double nv     = (double) nvar_ema[m];
+                double nveff  = (nv > (double) rv_ol_vec[m]) ? nv : (double) rv_ol_vec[m];
+                double sig_v  = ((double) ol_tot_vec[m] > nveff)
+                                    ? ((double) ol_tot_vec[m] - nveff)
+                                    : 0.0;
+                double bias2  = 9.0 * bar_opt2 * kappa2_m;
+                double g_phys = ((double) p_gdc_base / kappa_m) + (sig_v / bias2);
+                if (g_phys < 2.0)
+                {
+                    g_phys = 2.0;
+                }
+                if (g_phys < gdc_max_m)
+                {
+                    gdc_max_m = g_phys;
+                }
+            }
+            gdc_cap_vec[m] = (float) ((gdc_max_m > 1.0e8) ? 1.0e8 : gdc_max_m);
             float    a_max_m   = cur_amax;
             if (p_alpha_max_hi >= cur_amin && p_alpha_max_hi < cur_amax && m >= 20u)
             {
@@ -3486,7 +3649,8 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                                     ? ((double) d_lam_m[m] - 0.08)
                                     : 0.0;
                 double mu_cap_m = mu_cap / (1.0 + 0.8 * exc_rv * exc_rv + 2.5 * dl_exc);
-                if (gdc_max_m < 1.0e6)
+                double dc_m     = ((double) pf_dc_vec[m] > 0.20) ? (double) pf_dc_vec[m] : 0.20;
+                if (p_pf_mode != 1u && gdc_max_m < 1.0e6)
                 {
                     double mu_gdc = 1.0 - 1.0 / (1.0 + 0.5 * gdc_max_m);
                     if (mu_cap_m > mu_gdc)
@@ -3512,6 +3676,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                     {
                         continue;
                     }
+                    double mu_cap_c = mu_cap_m;
                     if (gdc_max_m < 1.0e6)
                     {
                         double leak_c = 1.0 - (double) grid.alpha[c];
@@ -3519,9 +3684,32 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                         {
                             leak_c = 1.0e-5;
                         }
-                        if ((double) grid.g_eff[c] > gdc_max_m * leak_c + 1.0e-6)
+                        double g_int_c = (double) grid.g_eff[c] / leak_c;
+                        if (g_int_c > gdc_max_m + 1.0e-6)
                         {
                             continue;
+                        }
+                        if (p_pf_mode == 1u)
+                        {
+                            /* Exact parallel-mode DC gain G_DC = (g_int + mu*dc)/(1 - mu*dc) <= gdc_max_m */
+                            double mu_gdc_c =
+                                (gdc_max_m - g_int_c) / ((gdc_max_m + 1.0) * dc_m);
+                            if (mu_gdc_c < 0.0)
+                            {
+                                mu_gdc_c = 0.0;
+                            }
+                            if (mu_cap_c > mu_gdc_c)
+                            {
+                                mu_cap_c = mu_gdc_c;
+                            }
+                            /* Downward plant-attenuation passivity margin: guarantees closed-loop
+                             * DC denominator D_CL(gamma) = 1 + gamma*G_int - (1-gamma)*mu*dc >= 1
+                             * down to gamma = 1/3 (3x optical-gain / spider / clipping drop). */
+                            double mu_pass_c = (0.50 * g_int_c) / dc_m;
+                            if (mu_cap_c > mu_pass_c)
+                            {
+                                mu_cap_c = mu_pass_c;
+                            }
                         }
                     }
                     size_t cidx   = (size_t) c * NBmode + m;
@@ -3544,9 +3732,9 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                         if (num > 0.0)
                         {
                             mu_c = num / (denom + 0.015 * b_res);
-                            if (mu_c > mu_cap_m)
+                            if (mu_c > mu_cap_c)
                             {
-                                mu_c = mu_cap_m;
+                                mu_c = mu_cap_c;
                             }
                         }
                     }
@@ -3648,6 +3836,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
             a_tgt[m]  = a_raw;
             mu_tgt[m] = mu_raw;
         }
+        prev_opt_v = sum_opt_v;
 
         /* 9. Asymmetric SNR-adaptive EMA smoothing on published (g_pub, a_pub, mu_pub) */
         float b_up_base = (p_ema_up > 0.01f && p_ema_up <= 1.0f) ? p_ema_up : 0.30f;
@@ -3709,21 +3898,18 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                     a_cap_m = am;
                 }
             }
-            if (m >= n_free && rv_lo_ref > 1.0e-24)
+            double gdc_max_m = (double) gdc_cap_vec[m];
+            double g_eff_cur = (double) g_pub[m] * (double) og_vec[m];
+            if (g_eff_cur > 1.0e-6 && gdc_max_m < 1.0e6)
             {
-                double gdc_max_m = mopt_rv_gdc_max((double) rv_ol_vec[m], rv_lo_ref);
-                double g_eff_cur = (double) g_pub[m] * (double) og_vec[m];
-                if (g_eff_cur > 1.0e-6 && gdc_max_m < 1.0e6)
+                double ac = 1.0 - g_eff_cur / gdc_max_m;
+                if (ac < (double) cur_amin)
                 {
-                    double ac = 1.0 - g_eff_cur / gdc_max_m;
-                    if (ac < (double) cur_amin)
-                    {
-                        ac = (double) cur_amin;
-                    }
-                    if (ac < (double) a_cap_m)
-                    {
-                        a_cap_m = (float) ac;
-                    }
+                    ac = (double) cur_amin;
+                }
+                if (ac < (double) a_cap_m)
+                {
+                    a_cap_m = (float) ac;
                 }
             }
             if (a_pub[m] < cur_amin)
@@ -3748,9 +3934,37 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
             {
                 mu_pub[m] = 0.0f;
             }
-            if (mu_pub[m] > mu_max_c)
+            float mu_pub_cap = mu_max_c;
+            if (p_pf_mode == 1u)
             {
-                mu_pub[m] = mu_max_c;
+                double leak_pub = 1.0 - (double) a_pub[m];
+                if (leak_pub < 1.0e-5)
+                {
+                    leak_pub = 1.0e-5;
+                }
+                double g_int_pub = g_eff_cur / leak_pub;
+                double dc_m      = ((double) pf_dc_vec[m] > 0.20) ? (double) pf_dc_vec[m] : 0.20;
+                if (gdc_max_m < 1.0e6)
+                {
+                    double mu_gdc = (gdc_max_m - g_int_pub) / ((gdc_max_m + 1.0) * dc_m);
+                    if (mu_gdc < 0.0)
+                    {
+                        mu_gdc = 0.0;
+                    }
+                    if (mu_gdc < (double) mu_pub_cap)
+                    {
+                        mu_pub_cap = (float) mu_gdc;
+                    }
+                }
+                double mu_pass = (0.50 * g_int_pub) / dc_m;
+                if (mu_pass < (double) mu_pub_cap)
+                {
+                    mu_pub_cap = (float) mu_pass;
+                }
+            }
+            if (mu_pub[m] > mu_pub_cap)
+            {
+                mu_pub[m] = mu_pub_cap;
             }
         }
 
@@ -4453,6 +4667,10 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     free(d_lam_m);
     free(pf_hf_var);
     free(ol_ms_sl);
+    free(ol_tot_vec);
+    free(wfs_ms_sl);
+    free(wfs_var_ema);
+    free(gdc_cap_vec);
     free(n_eff_m);
     free(n_eff_pf);
     free(pf_dec_valid);
@@ -4467,6 +4685,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     free(a_tgt);
     free(mu_tgt);
     free(og_vec);
+    free(pf_dc_vec);
     free(ring_scl);
     free(pf_ring_scl);
     free(ring_flg);

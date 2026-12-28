@@ -5368,7 +5368,29 @@ static void pywfs_fft_solve_frame_ex(
     float lam_l2_amp      = (cfg->lam_l2_amp > 0.0f) ? cfg->lam_l2_amp : 8.0f;
     float gamma_amp       = (cfg->gamma_amp > 0.0f) ? cfg->gamma_amp : 0.95f;
     float ph_per_pup_f    = flux_eff / (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1);
-    float fscale_f        = (ph_per_pup_f > 6.0f) ? sqrtf(ph_per_pup_f / 6.0f) : 1.0f;
+    float ron2_phys       = cfg->ron_e * cfg->ron_e;
+    /* Exact bright-star flux normalization for GN solver conditioning:
+     * The PyWFS forward model is strictly homogeneous of degree 1 in flux. Once the mean
+     * illuminated pixel flux exceeds 2 * max(1, ron^2 + 0.25) (fully photon-noise-dominated
+     * on any detector), rescaling the packed detector frames (fine.Y_col, coarse.Y_col) and
+     * solver flux down to that dimensionless ceiling preserves full realized photon SNR while
+     * keeping pixel weighting, coarse/fine regularization, halo alpha estimation, and phase
+     * unwrapping strictly flux-scale-invariant across arbitrary bright magnitudes.
+     * True physical flux_f and cfg->ron_e remain untouched for wfsRecVar / wfsRecGain. */
+    float i_bar_cap       = 2.0f * ((ron2_phys + 0.25f > 1.0f) ? (ron2_phys + 0.25f) : 1.0f);
+    float bright_sc       = (i_bar_w > i_bar_cap) ? (i_bar_cap / i_bar_w) : 1.0f;
+    float flux_sol        = flux_eff * bright_sc;
+    float ph_per_pup_sol  = ph_per_pup_f * bright_sc;
+    float i_bar_sol       = i_bar_w * bright_sc;
+    if (bright_sc < 1.0f)
+    {
+        const int n_y_fine = ctx->fine.n_strips * ctx->fine.N * 16;
+        for (int p = 0; p < n_y_fine; p++)
+        {
+            ctx->fine.Y_col[p] *= bright_sc;
+        }
+    }
+    float fscale_f        = (ph_per_pup_sol > 6.0f) ? sqrtf(ph_per_pup_sol / 6.0f) : 1.0f;
     float lam_null        = ((cfg->lam_null >= 0.0f) ? cfg->lam_null : 0.35f) * fscale_f;
     float lam_l2_base     = (cfg->lam_l2 > 0.0f && cfg->lam_l2 < 0.005f) ? cfg->lam_l2 : 0.002f;
     float lam_l2_rnull    = lam_l2_base * fscale_f;
@@ -5382,7 +5404,7 @@ static void pywfs_fft_solve_frame_ex(
     if (use_rnull)
     {
         int floor_on = pywfs_rnull_compute_modal_floor(&ctx->rnull, flux_f, 1.0f - alpha_cur,
-                                                       cfg->ron_e, lam_l2_rnull,
+                                                       cfg->ron_e, lam_l2_rnull / bright_sc,
                                                        cfg->faint_noise_max_rad);
         if (floor_on) lam_mod_ptr = ctx->rnull.lam_mod;
     }
@@ -5565,28 +5587,28 @@ static void pywfs_fft_solve_frame_ex(
                 }
             }
             pywfs_pool_run(&ctx->pool, nth_fft, pywfs_build_ep_2d_task, &ctx->fine);
-            pywfs_level_run_prop_ex(&ctx->pool, nth_fft, &ctx->fine, 0, 1, flux_eff, alpha_cur,
-                                    cfg->ron_e * cfg->ron_e, 0.25f, NULL, NULL);
+            pywfs_level_run_prop_ex(&ctx->pool, nth_fft, &ctx->fine, 0, 1, flux_sol, alpha_cur,
+                                    ron2_phys, 0.25f, NULL, NULL);
             reuse_tag = 2;
         }
         else
 #endif
         {
             pywfs_level_build_ep(&ctx->fine);
-            pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, flux_eff, alpha_cur,
-                                 cfg->ron_e * cfg->ron_e, 0.25f, NULL, NULL);
+            pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, flux_sol, alpha_cur,
+                                 ron2_phys, 0.25f, NULL, NULL);
         }
         if (cfg->use_alpha && instant_alpha && ctx->fine.has_i_inc)
         {
-            pywfs_level_update_alpha(&ctx->fine, flux_eff, cfg->ron_e * cfg->ron_e, 0.25f, 0.85f,
+            pywfs_level_update_alpha(&ctx->fine, flux_sol, ron2_phys, 0.25f, 0.85f,
                                      &alpha_cur);
         }
-        chi2_pred = pywfs_level_compute_chi2(&ctx->fine, cfg->ron_e * cfg->ron_e, 0.25f);
+        chi2_pred = pywfs_level_compute_chi2(&ctx->fine, ron2_phys, 0.25f);
 
         float n_lit_c = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
                             ? ctx->rnull.n_det_lit
                             : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
-        float i_bar_c     = flux_f / n_lit_c;
+        float i_bar_c     = (flux_f * bright_sc) / n_lit_c;
         float c2_cold_eff = (cfg->chi2_cold_thr > 1.0f)
                                 ? (1.0f + (cfg->chi2_cold_thr - 1.0f) * (1.0f + 0.55f * i_bar_c))
                                 : cfg->chi2_cold_thr;
@@ -5601,7 +5623,7 @@ static void pywfs_fft_solve_frame_ex(
             if (use_rnull)
             {
                 pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine,
-                                     &ctx->rnull, flux_eff, cfg->ron_e, lam_null, lam_l2_rnull,
+                                     &ctx->rnull, flux_sol, cfg->ron_e, lam_null, lam_l2_rnull,
                                      lam_mod_ptr, cfg->n_gn_rti, cfg->n_cg_rti, reuse_tag,
                                      cfg->use_alpha, instant_alpha, &alpha_cur,
                                      check_post ? &chi2_final : NULL, solve_amp, 0, lam_lap_amp,
@@ -5609,7 +5631,7 @@ static void pywfs_fft_solve_frame_ex(
             }
             else
             {
-                pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_eff, cfg->ron_e,
+                pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
                                      cfg->lam_lap, cfg->lam_l2, cfg->n_gn_rti, cfg->n_cg_rti,
                                      reuse_tag, cfg->use_alpha, instant_alpha, &alpha_cur,
                                      check_post ? &chi2_final : NULL, solve_amp, 0, lam_lap_amp,
@@ -5648,6 +5670,15 @@ static void pywfs_fft_solve_frame_ex(
             float alpha_c = (cfg->use_alpha && ctx->coarse.has_i_inc) ? alpha_cur : 0.0f;
             pywfs_level_pack_y_bin2_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d, ctx->fine.N,
                                        &flux_c);
+            if (bright_sc < 1.0f)
+            {
+                const int n_y_c = ctx->coarse.n_strips * ctx->coarse.N * 16;
+                for (int p = 0; p < n_y_c; p++)
+                {
+                    ctx->coarse.Y_col[p] *= bright_sc;
+                }
+                flux_c *= bright_sc;
+            }
             float ph_per_pup_c =
                 flux_c / (float) (ctx->coarse.n_pup > 0 ? ctx->coarse.n_pup : 1);
             float fscale_c = (ph_per_pup_c > 22.0f) ? (ph_per_pup_c / 22.0f) : 1.0f;
@@ -5669,26 +5700,26 @@ static void pywfs_fft_solve_frame_ex(
         if (use_rnull)
         {
             pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine, &ctx->rnull,
-                                 flux_eff, cfg->ron_e, lam_null, lam_l2_rnull, lam_mod_ptr,
+                                 flux_sol, cfg->ron_e, lam_null, lam_l2_rnull, lam_mod_ptr,
                                  cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0, cfg->use_alpha,
                                  instant_alpha, &alpha_cur, &chi2_final, solve_amp, skip_amp0,
                                  lam_lap_amp, lam_l2_amp);
         }
         else
         {
-            pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_eff, cfg->ron_e,
+            pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
                                  cfg->lam_lap, cfg->lam_l2, cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0,
                                  cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final, solve_amp,
                                  skip_amp0, lam_lap_amp, lam_l2_amp);
         }
-        alpha_est_valid = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_w));
+        alpha_est_valid = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol));
     }
 
     /* Update causal detector-flux transmission EMA (zero extra FFTs!) */
-    if (cfg->flux_conserve != 0 && flux_eff > 10.0f)
+    if (cfg->flux_conserve != 0 && flux_sol > 10.0f)
     {
         float ih_sum = pywfs_level_ihat_sum(&ctx->fine);
-        float t_inst = ih_sum / flux_eff;
+        float t_inst = ih_sum / flux_sol;
         if (isfinite(t_inst) && t_inst >= 0.85f && t_inst <= 1.05f)
         {
             ctx->flux_trans_ema =
@@ -5705,12 +5736,12 @@ static void pywfs_fft_solve_frame_ex(
     {
         if (instant_alpha)
         {
-            float c2_inst_max = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_w);
+            float c2_inst_max = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol);
             ctx->alpha_ema    = (chi2_final < c2_inst_max) ? alpha_cur : 0.0f;
         }
         else if (alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
         {
-            float a_inst = pywfs_level_est_alpha(&ctx->fine, flux_eff, 0.80f);
+            float a_inst = pywfs_level_est_alpha(&ctx->fine, flux_sol, 0.80f);
             ctx->alpha_ema += cfg->alpha_ema_rate * (a_inst - ctx->alpha_ema);
             alpha_cur = ctx->alpha_ema;
         }
