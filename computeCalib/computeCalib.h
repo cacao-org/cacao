@@ -18,7 +18,7 @@
 
 #include "milk_runnable.h"
 
-// RM2zonal and compute_straight_CM are mandated units: declared weak in computeCalib.c
+// RM2zonal, compute_straight_CM, and mkdmmodes are mandated units: declared weak in computeCalib.c
 extern const MILK_RUNNABLE runnable_computeCalib_maskextrapolate;
 extern const MILK_RUNNABLE runnable_computeCalib_actmap_sample2D;
 extern const MILK_RUNNABLE runnable_computeCalib_computeHadamard;
@@ -27,6 +27,7 @@ extern const MILK_RUNNABLE runnable_computeCalib_compute_masksWFSDM;
 extern const MILK_RUNNABLE runnable_computeCalib_compute_control_modes;
 extern const MILK_RUNNABLE runnable_computeCalib_mkCMsvd;
 extern const MILK_RUNNABLE runnable_computeCalib_aolHaddec;
+extern const MILK_RUNNABLE runnable_computeCalib_mkdmmodes;
 
 
 imageID AOloopControl_computeCalib_mkHadamardModes(const char *DMmask_name, const char *outname);

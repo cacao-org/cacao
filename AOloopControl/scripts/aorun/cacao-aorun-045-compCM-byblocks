@@ -16,9 +16,9 @@ set -u
 MSextdescr="Compute CMs by blocks
 
 Marginalization modes:
-1 (recommended): marginalize in DM space for blocks 0 1, and WFS space after
-2: marginalize in WFS space
-3: marginalize in DM space
+1: marginalize in DM space for blocks 0 1, and WFS space after (legacy; introduces TT/LO cross-talk under linear MVM)
+2 (recommended for Track A MVM): marginalize in WFS space for all blocks
+3: marginalize in DM space (only for nonlinear wavefront-space reconstructors such as pyWFSfft)
 
 Calls script cacao-aorun-039-compstrCM
 
@@ -55,10 +55,12 @@ echo "SVDlim = ${SVDlim}"
 
 
 WHICH_MARG="-marg"
-MARGTT="-margDM 0:1"
-margstring="margDM01-margWFS"
+MARGTT=""
+margstring="margWFS"
 
-
+if [[ -z "${MARGMODE:-}" ]]; then
+MARGMODE=2
+fi
 
 if [[ ${MARGMODE} -eq 1 ]]; then
 echo "MARGMODE = 1"
@@ -75,7 +77,7 @@ margstring="margWFS"
 fi
 
 if [[ ${MARGMODE} -eq 3 ]]; then
-echo "MARGMODE = 2"
+echo "MARGMODE = 3"
 WHICH_MARG="-margDM"
 margstring="margDM"
 fi

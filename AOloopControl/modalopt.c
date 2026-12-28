@@ -52,6 +52,7 @@
 #endif
 
 #include "milk_runnable.h"
+#include "libmilkcommon/milk_shm_seqlock.h"
 #include "COREMOD_iofits/COREMOD_iofits.h"
 #include "COREMOD_memory/COREMOD_memory.h"
 #include "processinfo.h"
@@ -89,7 +90,8 @@ static char     p_inpfmat[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_inreghist[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_inrecgain[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_inrecvar[FUNCTION_PARAMETER_STRMAXLEN] = "";
-static char     p_kernel[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char     p_inq[FUNCTION_PARAMETER_STRMAXLEN]      = "";
+static char     p_kernel[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static float    p_fs_hz                                 = 1000.0f;
 static float    p_latency_fr                            = 2.5f;
 static float    p_og_scalar                             = 1.0f;
@@ -157,6 +159,7 @@ static float    o_ol_rms      = 0.0f;
 static float    o_pred_rms    = 0.0f;
 static float    o_var_red_pct = 0.0f;
 static float    o_solve_ms    = 0.0f;
+static uint32_t o_cmodes_rot_m = 0;
 
 #define FPS_PARAMS_MODALOPT(X)                                                                    \
     X(".AOloopindex", &p_loopindex, FPTYPE_UINT64, 1,                                             \
@@ -183,6 +186,8 @@ static float    o_solve_ms    = 0.0f;
       "optional reconstructor modal transfer stream (aolX_wfsRecGain)")                           \
     X(".inrecvar", p_inrecvar, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "optional reconstructor Fisher noise variance stream (aolX_wfsRecVar)")                     \
+    X(".inQ", p_inq, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,               \
+      "optional ping-pong inner CMODES rotation stream (aolX_cmodes_Q)")                          \
     X(".kernel", p_kernel, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
       "optional dynpsol H_diag/H_mimo FITS kernel")                                               \
     X(".fs_hz", &p_fs_hz, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,             \
@@ -322,7 +327,9 @@ static float    o_solve_ms    = 0.0f;
     X(".out.var_red_pct", &o_var_red_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
       "predicted variance reduction vs OL [%]")                                                   \
     X(".out.solve_ms", &o_solve_ms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "last update wall-clock compute [ms]")
+      "last update wall-clock compute [ms]")                                                      \
+    X(".out.cmodes_rot_m", &o_cmodes_rot_m, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "active rotated CMODES subspace size (0 = inactive)")
 
 MILK_PARAMS_DEFINE(cacao_modalopt, FPS_PARAMS_MODALOPT);
 
@@ -1074,6 +1081,20 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
         has_recvar = 1;
     }
 
+    int      q_cfg_en    = (p_inq[0] != '\0' && strcmp(p_inq, "none") != 0);
+    int      has_inq     = 0;
+    IMGID    imgq        = { .ID = -1 };
+    IMGID    img_rot_ga  = { .ID = -1 };
+    uint32_t rot_M       = 0;
+    uint64_t rot_q_cnt0  = 0;
+    uint32_t rot_n_upd   = 0;
+    float   *rot_A_in    = NULL;
+    float   *rot_A_tmp   = NULL;
+    float   *rot_z_ol    = NULL;
+    float   *rot_pow_ema = NULL;
+    float   *rot_g_pub   = NULL;
+    float   *rot_a_pub   = NULL;
+
     /* Optional dynpsol FIR kernel */
     MOPT_KERN kern;
     memset(&kern, 0, sizeof(kern));
@@ -1613,6 +1634,45 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
             imgrecvar.im != NULL && imgrecvar.md[0].size[0] >= NBmode)
         {
             has_recvar = 1;
+        }
+        if (q_cfg_en && !has_inq && mopt_try_attach_shm(p_inq, &imgq, dcimg, dcnimg) &&
+            imgq.im != NULL && imgq.md[0].datatype == _DATATYPE_FLOAT &&
+            imgq.md[0].naxis == 3 && imgq.md[0].size[0] > 0u &&
+            imgq.md[0].size[0] <= NBmode && imgq.md[0].size[0] <= 256u &&
+            imgq.md[0].size[1] == 2u * imgq.md[0].size[0] && imgq.md[0].size[2] == 2u)
+        {
+            rot_M       = imgq.md[0].size[0];
+            rot_A_in    = (float *) calloc((size_t) rot_M * rot_M, sizeof(float));
+            rot_A_tmp   = (float *) calloc((size_t) rot_M * rot_M, sizeof(float));
+            rot_z_ol    = (float *) calloc((size_t) slice_len * rot_M, sizeof(float));
+            rot_pow_ema = (float *) calloc((size_t) nf_hi_all * rot_M, sizeof(float));
+            rot_g_pub   = (float *) calloc(rot_M, sizeof(float));
+            rot_a_pub   = (float *) calloc(rot_M, sizeof(float));
+            if (rot_A_in && rot_A_tmp && rot_z_ol && rot_pow_ema && rot_g_pub && rot_a_pub)
+            {
+                for (uint32_t j = 0; j < rot_M; j++)
+                {
+                    rot_A_in[(size_t) j * rot_M + j] = 1.0f;
+                    rot_g_pub[j]                     = g_pub[j];
+                    rot_a_pub[j]                     = a_pub[j];
+                }
+                char rga_name[STRINGMAXLEN_STREAMNAME];
+                WRITE_IMAGENAME(rga_name, "aol%lu_cmodes_mopt_ga", p_loopindex);
+                img_rot_ga     = stream_connect_create_2Df32(rga_name, rot_M, 2);
+                has_inq        = 1;
+                o_cmodes_rot_m = rot_M;
+            }
+            else
+            {
+                free(rot_A_in);
+                free(rot_A_tmp);
+                free(rot_z_ol);
+                free(rot_pow_ema);
+                free(rot_g_pub);
+                free(rot_a_pub);
+                rot_A_in = rot_A_tmp = rot_z_ol = rot_pow_ema = rot_g_pub = rot_a_pub = NULL;
+                rot_M = 0;
+            }
         }
 
         /* Copy newly completed slice from double buffer (matching slot ID for PFres) */
@@ -4176,6 +4236,147 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                             ? (float) (100.0 * (sum_ol_v - sum_opt_v) / sum_ol_v)
                             : 0.0f;
 
+        /* 10b. Optional rotated-basis (g_rot, a_rot) Parseval solve when .inQ is active */
+        if (has_inq && rot_M > 0u && img_rot_ga.im != NULL)
+        {
+            uint32_t q_sl    = 0u;
+            uint64_t prev_q0 = rot_q_cnt0;
+            if (milk_shm_pingpong_try_acquire(imgq.im, &rot_q_cnt0, &q_sl))
+            {
+                size_t       mm  = (size_t) rot_M * rot_M;
+                const float *src = &imgq.im->array.F[milk_shm_pingpong_slice_offset(2u * mm, q_sl)];
+                memcpy(rot_A_tmp, src, sizeof(float) * mm);
+                if (!milk_shm_pingpong_verify_read(imgq.im, rot_q_cnt0))
+                {
+                    rot_q_cnt0 = prev_q0;
+                }
+                else
+                {
+                    int fin_ok = 1;
+                    for (size_t k = 0; k < mm; k++)
+                    {
+                        if (!isfinite(rot_A_tmp[k]))
+                        {
+                            fin_ok = 0;
+                            break;
+                        }
+                    }
+                    if (fin_ok)
+                    {
+                        memcpy(rot_A_in, rot_A_tmp, sizeof(float) * mm);
+                        memset(rot_pow_ema, 0, sizeof(float) * (size_t) nf_hi_all * rot_M);
+                        rot_n_upd = 0u;
+                    }
+                }
+            }
+
+            /* Project tmp_ol[0..ns_ol-1, 0..rot_M-1] -> rot_z_ol = tmp_ol * A_in^T */
+#ifdef HAVE_BLAS
+            cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) ns_ol, (int) rot_M,
+                        (int) rot_M, 1.0f, tmp_ol, (int) NBmode, rot_A_in, (int) rot_M, 0.0f,
+                        rot_z_ol, (int) rot_M);
+#else
+            for (uint32_t t = 0; t < ns_ol; t++)
+            {
+                const float *xo = &tmp_ol[(size_t) t * NBmode];
+                float       *zr = &rot_z_ol[(size_t) t * rot_M];
+                for (uint32_t j = 0; j < rot_M; j++)
+                {
+                    const float *ar = &rot_A_in[(size_t) j * rot_M];
+                    float        ac = 0.0f;
+                    for (uint32_t i = 0; i < rot_M; i++)
+                    {
+                        ac += ar[i] * xo[i];
+                    }
+                    zr[j] = ac;
+                }
+            }
+#endif
+            rot_n_upd++;
+            float r_ema_w = (rot_n_upd <= 4u) ? (1.0f / (float) rot_n_upd) : 0.20f;
+            float *r_fft  = (float *) malloc(sizeof(float) * 2u * nseg_hi);
+            if (r_fft != NULL)
+            {
+                for (uint32_t j = 0; j < rot_M; j++)
+                {
+                    double mu_j = 0.0;
+                    for (uint32_t t = 0; t < ns_ol; t++)
+                    {
+                        mu_j += (double) rot_z_ol[(size_t) t * rot_M + j];
+                    }
+                    mu_j /= (double) ns_ol;
+                    for (uint32_t k = 0; k < nf_hi_all; k++)
+                    {
+                        double p_k = 0.0;
+                        if (k == 0u)
+                        {
+                            p_k = mu_j * mu_j;
+                        }
+                        rot_pow_ema[(size_t) k * rot_M + j] =
+                            (1.0f - r_ema_w) * rot_pow_ema[(size_t) k * rot_M + j] +
+                            r_ema_w * (float) p_k;
+                    }
+                    for (uint32_t w = 0; w < nwin_hi; w++)
+                    {
+                        uint32_t off = w * step_hi;
+                        for (uint32_t i = 0; i < nseg_hi; i++)
+                        {
+                            uint32_t idx = (off + i < ns_ol) ? (off + i) : (ns_ol - 1u);
+                            double   v   = (double) rot_z_ol[(size_t) idx * rot_M + j] - mu_j;
+                            r_fft[2u * i]      = (float) (v * (double) hann_hi[i]);
+                            r_fft[2u * i + 1u] = 0.0f;
+                        }
+                        mopt_fft1d_c2c(r_fft, nseg_hi);
+                        for (uint32_t k = 1u; k < nf_hi_all; k++)
+                        {
+                            double f2  = (k < nf_hi_all - 1u) ? 2.0 : 1.0;
+                            double re  = (double) r_fft[2u * k];
+                            double im  = (double) r_fft[2u * k + 1u];
+                            double p_k = (re * re + im * im) * sc_hi * f2;
+                            rot_pow_ema[(size_t) k * rot_M + j] += r_ema_w * (float) p_k;
+                        }
+                    }
+
+                    /* Minimize Parseval cost over stable plant grid using matched frequency bins */
+                    uint32_t best_c = 0u;
+                    double   best_v = 1.0e38;
+                    for (uint32_t c = 0; c < nc; c++)
+                    {
+                        double cost = (double) grid.wt_mat[(size_t) c * nf_comb + 0u] *
+                                      (double) rot_pow_ema[j];
+                        for (uint32_t kb = 0; kb < n_hi_keep; kb++)
+                        {
+                            uint32_t kf = k_hi_start + kb;
+                            if (kf < nf_hi_all)
+                            {
+                                cost += (double) grid.wt_mat[(size_t) c * nf_comb + k_lo_end + kb] *
+                                        (double) rot_pow_ema[(size_t) kf * rot_M + j];
+                            }
+                        }
+                        if (cost < best_v)
+                        {
+                            best_v = cost;
+                            best_c = c;
+                        }
+                    }
+                    float g_r = grid.g_eff[best_c];
+                    if (g_r < g_min_c) g_r = g_min_c;
+                    if (g_r > g_max_c) g_r = g_max_c;
+                    float a_r = grid.alpha[best_c];
+                    if (a_r < cur_amin) a_r = cur_amin;
+                    if (a_r > cur_amax) a_r = cur_amax;
+                    rot_g_pub[j] = 0.70f * rot_g_pub[j] + 0.30f * g_r;
+                    rot_a_pub[j] = 0.70f * rot_a_pub[j] + 0.30f * a_r;
+                }
+                free(r_fft);
+
+                img_rot_ga.md[0].write = 1;
+                memcpy(img_rot_ga.im->array.F, rot_g_pub, sizeof(float) * rot_M);
+                memcpy(&img_rot_ga.im->array.F[rot_M], rot_a_pub, sizeof(float) * rot_M);
+                processinfo_update_output_stream(processinfo, img_rot_ga.im, NULL);
+            }
+        }
+
         clock_gettime(CLOCK_MONOTONIC, &ts1);
         o_solve_ms = (float) (((double) (ts1.tv_sec - ts0.tv_sec) * 1.0e3) +
                               ((double) (ts1.tv_nsec - ts0.tv_nsec) * 1.0e-6));
@@ -4283,6 +4484,12 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     free(eb_sm_a);
     free(eb_sm_b);
     free(eb_sm_d);
+    free(rot_A_in);
+    free(rot_A_tmp);
+    free(rot_z_ol);
+    free(rot_pow_ema);
+    free(rot_g_pub);
+    free(rot_a_pub);
     return RETURN_SUCCESS;
 }
 

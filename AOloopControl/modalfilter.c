@@ -23,6 +23,7 @@
 #endif
 
 #include "milk_runnable.h"
+#include "libmilkcommon/milk_shm_seqlock.h"
 #include "ImageStreamIO/ImageStruct.h"
 #include "COREMOD_iofits/COREMOD_iofits.h"
 #include "timeutils.h"
@@ -39,8 +40,12 @@
 #    define M_PI 3.14159265358979323846
 #endif
 
-#define MFILT_NBDMTSTEP    64
-#define MFILT_PFCBUFF_SIZE 32
+#define MFILT_NBDMTSTEP        64
+#define MFILT_PFCBUFF_SIZE     32
+#define MFILT_CMODES_MAX_M     256u
+#define MFILT_CMODES_MAX_NOTCH 32u
+#define MFILT_CMODES_MAX_P     128u
+#define MFILT_CMODES_PSTRIDE   (4u + MFILT_CMODES_MAX_P)
 
 /* ================================================================
  * 1.  LOCAL PARAMETER VARIABLES
@@ -132,6 +137,19 @@ static float    offloadlooplimit                             = 1.0f;
 static int64_t  recburst                                     = 0;
 static uint32_t recburst_mode                                = 5;
 static uint32_t recburst_nbsample                            = 1000;
+
+// Decoupled Inner CMODES (rotated integrator + selective AR(P) notch with history re-projection)
+static int64_t  cmodes_enable                                = 0;
+static int64_t  cmodes_rot_int                               = 1;
+static int64_t  cmodes_notch_enable                          = 0;
+static uint32_t cmodes_nbmode                                = 128;
+static uint32_t cmodes_nbnotch                               = 16;
+static uint32_t cmodes_notch_order                           = 48;
+static float    cmodes_max_notch                             = 0.15f;
+static uint64_t cmodes_swaps                                 = 0;
+static uint64_t cmodes_rejects                               = 0;
+static float    cmodes_orth_err                              = 0.0f;
+static float    cmodes_notch_rms                             = 0.0f;
 
 static uint64_t processinfo_change_cnt_local = 0;
 
@@ -298,6 +316,39 @@ typedef struct
     float    *dmclip_aw;
     uint32_t *dmclip_idx;
     float    *dmclip_du;
+
+    // Decoupled Inner CMODES (fixed outer streams; internal rotation + AR(P) notch on leading M)
+    IMGID    imgCmodesQ;
+    IMGID    imgCmodesParams;
+    char     cmodes_q_name[STRINGMAXLEN_STREAMNAME];
+    char     cmodes_p_name[STRINGMAXLEN_STREAMNAME];
+    uint64_t cmodes_probe_cnt;
+    uint64_t cmodes_q_cnt0;
+    uint64_t cmodes_p_cnt0;
+    uint32_t cmodes_M;
+    int      cmodes_ready;
+    int      cmodes_was_on;
+    int      cmodes_has_q;
+    int      cmodes_has_params;
+    float   *cmodes_A_in;
+    float   *cmodes_A_out;
+    float   *cmodes_A_in_tmp;
+    float   *cmodes_A_out_tmp;
+    float   *cmodes_T_tmp;
+    float   *cmodes_params;
+    float   *cmodes_p_tmp;
+    float   *cmodes_u_rot;
+    float   *cmodes_e_outer;
+    float   *cmodes_e_rot;
+    float   *cmodes_u_outer;
+    float   *cmodes_prev_u;
+    float   *cmodes_z_ol;
+    float   *cmodes_dn_rot;
+    float   *cmodes_dm_notch;
+    float   *cmodes_H_ol;
+    float   *cmodes_H_tmp;
+    uint32_t cmodes_hist_head;
+    uint32_t cmodes_hist_fill;
 
 } MFILT_STATE;
 
@@ -528,8 +579,59 @@ static MFILT_STATE *modal_filter_init(uint32_t NBmode)
 
     // External DMf
     WRITE_IMAGENAME(name, "aol%lu_modevalDMf", AOloopindex);
-    state->imgmodevalDMf      = stream_connect_create_2Df32(name, NBmode, 1);
+    state->imgmodevalDMf        = stream_connect_create_2Df32(name, NBmode, 1);
     state->imgmodevalDMfcnt0old = state->imgmodevalDMf.md[0].cnt0;
+
+    // Decoupled Inner CMODES state (allocated once; zero hot-path overhead when disabled)
+    state->imgCmodesQ.ID      = -1;
+    state->imgCmodesParams.ID = -1;
+    WRITE_IMAGENAME(state->cmodes_q_name, "aol%lu_cmodes_Q", AOloopindex);
+    WRITE_IMAGENAME(state->cmodes_p_name, "aol%lu_cmodes_params", AOloopindex);
+    uint32_t cm_M = (cmodes_nbmode > 0u) ? cmodes_nbmode : 128u;
+    if (cm_M > MFILT_CMODES_MAX_M)
+    {
+        cm_M = MFILT_CMODES_MAX_M;
+    }
+    if (cm_M > NBmode)
+    {
+        cm_M = NBmode;
+    }
+    state->cmodes_M = cm_M;
+    if (cm_M > 0u)
+    {
+        size_t mm_sz            = (size_t) cm_M * cm_M;
+        state->cmodes_A_in      = (float *) calloc(mm_sz, sizeof(float));
+        state->cmodes_A_out     = (float *) calloc(mm_sz, sizeof(float));
+        state->cmodes_A_in_tmp  = (float *) calloc(mm_sz, sizeof(float));
+        state->cmodes_A_out_tmp = (float *) calloc(mm_sz, sizeof(float));
+        state->cmodes_T_tmp     = (float *) calloc(mm_sz, sizeof(float));
+        state->cmodes_params    = (float *) calloc((size_t) cm_M * MFILT_CMODES_PSTRIDE, sizeof(float));
+        state->cmodes_p_tmp     = (float *) calloc((size_t) cm_M * MFILT_CMODES_PSTRIDE, sizeof(float));
+        state->cmodes_u_rot     = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_e_outer   = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_e_rot     = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_u_outer   = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_prev_u    = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_z_ol      = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_dn_rot    = (float *) calloc(MFILT_CMODES_MAX_NOTCH, sizeof(float));
+        state->cmodes_dm_notch  = (float *) calloc(cm_M, sizeof(float));
+        state->cmodes_H_ol      = (float *) calloc((size_t) MFILT_CMODES_MAX_P * cm_M, sizeof(float));
+        state->cmodes_H_tmp     = (float *) calloc((size_t) MFILT_CMODES_MAX_P * cm_M, sizeof(float));
+        if (state->cmodes_A_in && state->cmodes_A_out && state->cmodes_A_in_tmp &&
+            state->cmodes_A_out_tmp && state->cmodes_T_tmp && state->cmodes_params &&
+            state->cmodes_p_tmp && state->cmodes_u_rot && state->cmodes_e_outer &&
+            state->cmodes_e_rot && state->cmodes_u_outer && state->cmodes_prev_u &&
+            state->cmodes_z_ol && state->cmodes_dn_rot && state->cmodes_dm_notch &&
+            state->cmodes_H_ol && state->cmodes_H_tmp)
+        {
+            for (uint32_t i = 0; i < cm_M; i++)
+            {
+                state->cmodes_A_in[(size_t) i * cm_M + i]  = 1.0f;
+                state->cmodes_A_out[(size_t) i * cm_M + i] = 1.0f;
+            }
+            state->cmodes_ready = 1;
+        }
+    }
 
     return state;
 }
@@ -580,7 +682,247 @@ static void modal_filter_cleanup(MFILT_STATE *state)
     free(state->dmclip_aw);
     free(state->dmclip_idx);
     free(state->dmclip_du);
+    free(state->cmodes_A_in);
+    free(state->cmodes_A_out);
+    free(state->cmodes_A_in_tmp);
+    free(state->cmodes_A_out_tmp);
+    free(state->cmodes_T_tmp);
+    free(state->cmodes_params);
+    free(state->cmodes_p_tmp);
+    free(state->cmodes_u_rot);
+    free(state->cmodes_e_outer);
+    free(state->cmodes_e_rot);
+    free(state->cmodes_u_outer);
+    free(state->cmodes_prev_u);
+    free(state->cmodes_z_ol);
+    free(state->cmodes_dn_rot);
+    free(state->cmodes_dm_notch);
+    free(state->cmodes_H_ol);
+    free(state->cmodes_H_tmp);
     free(state);
+}
+
+static inline void mfilt_matvec_f32(uint32_t m, uint32_t n, const float *A, const float *x, float *y)
+{
+#ifdef HAVE_BLAS
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, (int) m, (int) n, 1.0f, A, (int) n, x, 1, 0.0f, y, 1);
+#else
+    for (uint32_t i = 0; i < m; i++)
+    {
+        const float *row = &A[(size_t) i * n];
+        float        acc = 0.0f;
+        for (uint32_t j = 0; j < n; j++)
+        {
+            acc += row[j] * x[j];
+        }
+        y[i] = acc;
+    }
+#endif
+}
+
+static inline void mfilt_matvec_add_f32(uint32_t m, uint32_t n, const float *A, const float *x, float *y)
+{
+#ifdef HAVE_BLAS
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, (int) m, (int) n, 1.0f, A, (int) n, x, 1, 1.0f, y, 1);
+#else
+    for (uint32_t i = 0; i < m; i++)
+    {
+        const float *row = &A[(size_t) i * n];
+        float        acc = 0.0f;
+        for (uint32_t j = 0; j < n; j++)
+        {
+            acc += row[j] * x[j];
+        }
+        y[i] += acc;
+    }
+#endif
+}
+
+static inline void mfilt_matmul_nn_f32(uint32_t M, const float *A, const float *B, float *C)
+{
+#ifdef HAVE_BLAS
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int) M, (int) M, (int) M, 1.0f, A,
+                (int) M, B, (int) M, 0.0f, C, (int) M);
+#else
+    for (uint32_t i = 0; i < M; i++)
+    {
+        float *ci = &C[(size_t) i * M];
+        memset(ci, 0, sizeof(float) * M);
+        for (uint32_t k = 0; k < M; k++)
+        {
+            float        aik = A[(size_t) i * M + k];
+            const float *bk  = &B[(size_t) k * M];
+            for (uint32_t j = 0; j < M; j++)
+            {
+                ci[j] += aik * bk[j];
+            }
+        }
+    }
+#endif
+}
+
+/**
+ * @brief Lock-free poll of `aolN_cmodes_Q` and `aolN_cmodes_params` with atomic basis swap,
+ *        bumpless integrator transfer `u_rot_new = T u_rot_old`, and mandatory AR(P) history
+ *        ring re-projection `H_new[k] = T H_old[k]` where `T = A_in_new * A_out_old`.
+ */
+static void mfilt_cmodes_poll_swap(PROCESSINFO *processinfo, MFILT_STATE *state)
+{
+    if (!state->cmodes_ready || state->cmodes_M == 0u)
+    {
+        return;
+    }
+    const uint32_t M = state->cmodes_M;
+
+    if ((state->imgCmodesQ.ID == -1 || state->imgCmodesParams.ID == -1) &&
+        (state->cmodes_probe_cnt++ % 20u) == 0u)
+    {
+        if (state->imgCmodesQ.ID == -1)
+        {
+            (void) mfilt_try_attach_shm(state->cmodes_q_name, &state->imgCmodesQ, dcimg, dcnimg);
+        }
+        if (state->imgCmodesParams.ID == -1)
+        {
+            (void) mfilt_try_attach_shm(state->cmodes_p_name, &state->imgCmodesParams, dcimg, dcnimg);
+        }
+    }
+
+    /* 1. Poll ping-pong params stream (committed AFTER cmodes_Q by mlt-cmodes) */
+    if (state->imgCmodesParams.ID != -1 && state->imgCmodesParams.im != NULL &&
+        state->imgCmodesParams.md[0].datatype == _DATATYPE_FLOAT &&
+        state->imgCmodesParams.md[0].naxis == 3 &&
+        state->imgCmodesParams.md[0].size[0] == MFILT_CMODES_PSTRIDE &&
+        state->imgCmodesParams.md[0].size[1] == M && state->imgCmodesParams.md[0].size[2] == 2)
+    {
+        uint32_t p_slice = 0u;
+        uint64_t prev_c0 = state->cmodes_p_cnt0;
+        if (milk_shm_pingpong_try_acquire(state->imgCmodesParams.im, &state->cmodes_p_cnt0, &p_slice))
+        {
+            size_t       pelems = (size_t) M * MFILT_CMODES_PSTRIDE;
+            const float *src    = &state->imgCmodesParams.im->array.F[
+                milk_shm_pingpong_slice_offset(pelems, p_slice)];
+            memcpy(state->cmodes_p_tmp, src, sizeof(float) * pelems);
+            if (!milk_shm_pingpong_verify_read(state->imgCmodesParams.im, state->cmodes_p_cnt0))
+            {
+                state->cmodes_p_cnt0 = prev_c0;
+            }
+            else
+            {
+                int all_fin = 1;
+                for (size_t k = 0; k < pelems; k++)
+                {
+                    if (!isfinite(state->cmodes_p_tmp[k]))
+                    {
+                        all_fin = 0;
+                        break;
+                    }
+                }
+                if (all_fin)
+                {
+                    memcpy(state->cmodes_params, state->cmodes_p_tmp, sizeof(float) * pelems);
+                    state->cmodes_has_params = 1;
+                }
+                else
+                {
+                    cmodes_rejects++;
+                }
+            }
+        }
+    }
+
+    /* 2. Poll ping-pong rotation stream [A_in; A_out] with invertibility gate & history re-proj */
+    if (state->imgCmodesQ.ID != -1 && state->imgCmodesQ.im != NULL &&
+        state->imgCmodesQ.md[0].datatype == _DATATYPE_FLOAT &&
+        state->imgCmodesQ.md[0].naxis == 3 && state->imgCmodesQ.md[0].size[0] == M &&
+        state->imgCmodesQ.md[0].size[1] == 2u * M && state->imgCmodesQ.md[0].size[2] == 2)
+    {
+        uint32_t q_slice = 0u;
+        uint64_t prev_c0 = state->cmodes_q_cnt0;
+        if (milk_shm_pingpong_try_acquire(state->imgCmodesQ.im, &state->cmodes_q_cnt0, &q_slice))
+        {
+            size_t       mm_sz  = (size_t) M * M;
+            const float *src    = &state->imgCmodesQ.im->array.F[
+                milk_shm_pingpong_slice_offset(2u * mm_sz, q_slice)];
+            memcpy(state->cmodes_A_in_tmp, src, sizeof(float) * mm_sz);
+            memcpy(state->cmodes_A_out_tmp, src + mm_sz, sizeof(float) * mm_sz);
+            if (!milk_shm_pingpong_verify_read(state->imgCmodesQ.im, state->cmodes_q_cnt0))
+            {
+                state->cmodes_q_cnt0 = prev_c0;
+                return;
+            }
+
+            int all_fin = 1;
+            for (size_t k = 0; k < mm_sz; k++)
+            {
+                if (!isfinite(state->cmodes_A_in_tmp[k]) || !isfinite(state->cmodes_A_out_tmp[k]))
+                {
+                    all_fin = 0;
+                    break;
+                }
+            }
+            if (!all_fin)
+            {
+                cmodes_rejects++;
+                return;
+            }
+
+            /* Validate ||A_in_new * A_out_new - I||_F / sqrt(M) < 1e-2 */
+            mfilt_matmul_nn_f32(M, state->cmodes_A_in_tmp, state->cmodes_A_out_tmp,
+                                state->cmodes_T_tmp);
+            double err2 = 0.0;
+            for (uint32_t i = 0; i < M; i++)
+            {
+                for (uint32_t j = 0; j < M; j++)
+                {
+                    double d = (double) state->cmodes_T_tmp[(size_t) i * M + j] -
+                               ((i == j) ? 1.0 : 0.0);
+                    err2 += d * d;
+                }
+            }
+            float orth_err = (float) sqrt(err2 / (double) M);
+            if (!isfinite(orth_err) || orth_err >= 1.0e-2f)
+            {
+                cmodes_rejects++;
+                processinfo_WriteMessage_fmt(processinfo, "cmodes: REJECT Q orth_err=%.2e",
+                                             (double) orth_err);
+                return;
+            }
+
+            /* Transition matrix T = A_in_new * A_out_old */
+            mfilt_matmul_nn_f32(M, state->cmodes_A_in_tmp, state->cmodes_A_out, state->cmodes_T_tmp);
+
+            /* Bumpless integrator state transfer: u_rot_new = T * u_rot_old */
+            mfilt_matvec_f32(M, M, state->cmodes_T_tmp, state->cmodes_u_rot, state->cmodes_e_rot);
+            memcpy(state->cmodes_u_rot, state->cmodes_e_rot, sizeof(float) * M);
+
+            /* Mandatory AR(P) history ring re-projection: H_new[k] = T * H_old[k] */
+            if (state->cmodes_hist_fill > 0u)
+            {
+#ifdef HAVE_BLAS
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) MFILT_CMODES_MAX_P,
+                            (int) M, (int) M, 1.0f, state->cmodes_H_ol, (int) M,
+                            state->cmodes_T_tmp, (int) M, 0.0f, state->cmodes_H_tmp, (int) M);
+#else
+                for (uint32_t k = 0; k < MFILT_CMODES_MAX_P; k++)
+                {
+                    mfilt_matvec_f32(M, M, state->cmodes_T_tmp,
+                                     &state->cmodes_H_ol[(size_t) k * M],
+                                     &state->cmodes_H_tmp[(size_t) k * M]);
+                }
+#endif
+                memcpy(state->cmodes_H_ol, state->cmodes_H_tmp,
+                       sizeof(float) * (size_t) MFILT_CMODES_MAX_P * M);
+            }
+
+            memcpy(state->cmodes_A_in, state->cmodes_A_in_tmp, sizeof(float) * mm_sz);
+            memcpy(state->cmodes_A_out, state->cmodes_A_out_tmp, sizeof(float) * mm_sz);
+            state->cmodes_has_q = 1;
+            cmodes_swaps++;
+            cmodes_orth_err = orth_err;
+            processinfo_WriteMessage_fmt(processinfo, "cmodes: swap #%lu M=%u err=%.1e",
+                                         (unsigned long) cmodes_swaps, M, (double) orth_err);
+        }
+    }
 }
 
 static void solve_and_apply_testOL(PROCESSINFO *processinfo, FPS *fps, MFILT_STATE *state,
@@ -1069,6 +1411,16 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         dmclip_clip_frames      = 0;
         dmclip_peak_um          = 0.0f;
         dmclip_peak_deficit_um  = 0.0f;
+        if (state->cmodes_ready && state->cmodes_M > 0u)
+        {
+            memset(state->cmodes_u_rot, 0, sizeof(float) * state->cmodes_M);
+            memset(state->cmodes_dm_notch, 0, sizeof(float) * state->cmodes_M);
+            memset(state->cmodes_H_ol, 0,
+                   sizeof(float) * (size_t) MFILT_CMODES_MAX_P * state->cmodes_M);
+            state->cmodes_hist_head = 0u;
+            state->cmodes_hist_fill = 0u;
+            cmodes_notch_rms        = 0.0f;
+        }
         imgout->md[0].write = 1;
         memset(imgout->array.F, 0, sizeof(float) * NBmode);
         processinfo_update_output_stream(processinfo, imgout, NULL);
@@ -1105,6 +1457,11 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         {
             state->imgmodevalDMfcnt0old = imgmodevalDMfcnt0;
             memcpy(state->mvalDMc, state->imgmodevalDMf.im->array.F, sizeof(float) * NBmode);
+            if (state->cmodes_ready && state->cmodes_was_on && state->cmodes_M > 0u)
+            {
+                mfilt_matvec_f32(state->cmodes_M, state->cmodes_M, state->cmodes_A_in,
+                                 state->mvalDMc, state->cmodes_u_rot);
+            }
         }
 
         // Refresh Gain / Mult / Limit streams when scalar or per-mode factors change
@@ -1469,7 +1826,146 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             }
         }
 
-        for (uint32_t mi = 0; mi < NBmode; mi++)
+        // Decoupled Inner CMODES: poll ping-pong updates and handle bumpless engage/disengage
+        int cm_active     = (cmodes_enable == 1 && state->cmodes_ready && state->cmodes_M > 0u);
+        int cm_rot_int_on = (cm_active && cmodes_rot_int == 1);
+        if (cm_active)
+        {
+            const uint32_t cm_M = state->cmodes_M;
+            if (!state->cmodes_was_on)
+            {
+                /* Bumpless engage: project current outer integrator state into active A_in */
+                mfilt_matvec_f32(cm_M, cm_M, state->cmodes_A_in, state->mvalDMc,
+                                 state->cmodes_u_rot);
+                state->cmodes_was_on = 1;
+            }
+            else if (cm_rot_int_on && dmclip_active)
+            {
+                /* Sync dmclip pullback into rotated integrator state */
+                mfilt_matvec_add_f32(cm_M, cm_M, state->cmodes_A_in, state->dmclip_aw,
+                                     state->cmodes_u_rot);
+            }
+            mfilt_cmodes_poll_swap(processinfo, state);
+
+            if (cm_rot_int_on)
+            {
+                /* Rotated integrator on leading cm_M modes */
+                for (uint32_t mi = 0; mi < cm_M; mi++)
+                {
+                    float rg_inv = 1.0f;
+                    if (integrator_use_recgain == 1 && recg != NULL)
+                    {
+                        float rg = recg[mi];
+                        if (!isfinite(rg) || rg < rg_floor) rg = rg_floor;
+                        else if (rg > 4.0f) rg = 4.0f;
+                        rg_inv = 1.0f / rg;
+                    }
+                    state->cmodes_e_outer[mi] = (zpo[mi] - wfs_in[mi]) * rg_inv;
+                }
+                mfilt_matvec_f32(cm_M, cm_M, state->cmodes_A_in, state->cmodes_e_outer,
+                                 state->cmodes_e_rot);
+
+                for (uint32_t j = 0; j < cm_M; j++)
+                {
+                    float gj = 0.0f;
+                    float aj = 0.0f;
+                    if (state->cmodes_has_params)
+                    {
+                        const float *prow = &state->cmodes_params[(size_t) j * MFILT_CMODES_PSTRIDE];
+                        gj                = prow[0];
+                        aj                = prow[1];
+                    }
+                    if (!(gj > 0.0f && isfinite(gj)))
+                    {
+                        /* Inherit outer mg via Rayleigh projection sum_i A_in[j,i]*A_out[i,j]*mg[i] */
+                        const float *ain_row = &state->cmodes_A_in[(size_t) j * cm_M];
+                        float        g_acc   = 0.0f;
+                        float        w_acc   = 0.0f;
+                        for (uint32_t i = 0; i < cm_M; i++)
+                        {
+                            float w = ain_row[i] * state->cmodes_A_out[(size_t) i * cm_M + j];
+                            if (w > 0.0f)
+                            {
+                                g_acc += w * mg[i];
+                                w_acc += w;
+                            }
+                        }
+                        gj = (w_acc > 1.0e-6f) ? (g_acc / w_acc) : mg[j];
+                    }
+                    if (!(aj > 0.0f && isfinite(aj)))
+                    {
+                        const float *ain_row = &state->cmodes_A_in[(size_t) j * cm_M];
+                        float        a_acc   = 0.0f;
+                        float        w_acc   = 0.0f;
+                        for (uint32_t i = 0; i < cm_M; i++)
+                        {
+                            float w = ain_row[i] * state->cmodes_A_out[(size_t) i * cm_M + j];
+                            if (w > 0.0f)
+                            {
+                                a_acc += w * mm[i];
+                                w_acc += w;
+                            }
+                        }
+                        aj = (w_acc > 1.0e-6f) ? (a_acc / w_acc) : mm[j];
+                    }
+                    if (gj > 0.95f) gj = 0.95f;
+                    if (gj < 0.0f) gj = 0.0f;
+                    if (aj > 0.9999f) aj = 0.9999f;
+                    if (aj < 0.50f) aj = 0.50f;
+                    state->cmodes_u_rot[j] = aj * state->cmodes_u_rot[j] + gj * state->cmodes_e_rot[j];
+                }
+
+                mfilt_matvec_f32(cm_M, cm_M, state->cmodes_A_out, state->cmodes_u_rot,
+                                 state->cmodes_u_outer);
+
+                int any_clip_cm = 0;
+                for (uint32_t mi = 0; mi < cm_M; mi++)
+                {
+                    float dmc   = state->cmodes_u_outer[mi];
+                    float limit = ml[mi];
+                    float du    = 0.0f;
+                    if (dmc > limit)
+                    {
+                        du  = limit - dmc;
+                        dmc = limit;
+                        state->mlimitcntarray[mi]++;
+                        any_clip_cm = 1;
+                    }
+                    else if (dmc < -limit)
+                    {
+                        du  = -limit - dmc;
+                        dmc = -limit;
+                        state->mlimitcntarray[mi]++;
+                        any_clip_cm = 1;
+                    }
+                    state->cmodes_e_outer[mi] = du;
+                    state->mvalDMc[mi]        = dmc;
+                    if (auxDMmvalenable == 1)
+                    {
+                        state->mvalout[mi] = dmc + auxDMfact * aux[mi];
+                    }
+                    else
+                    {
+                        state->mvalout[mi] = dmc;
+                    }
+                    state->mvaloutapply[mi] =
+                        state->mvalout[mi] + state->selfRMpokecmd[mi] + state->ogprobecmd[mi];
+                }
+                if (any_clip_cm)
+                {
+                    mfilt_matvec_add_f32(cm_M, cm_M, state->cmodes_A_in, state->cmodes_e_outer,
+                                         state->cmodes_u_rot);
+                }
+            }
+        }
+        else if (state->cmodes_was_on)
+        {
+            state->cmodes_was_on = 0;
+            cmodes_notch_rms     = 0.0f;
+        }
+
+        uint32_t mi_int_start = cm_rot_int_on ? state->cmodes_M : 0u;
+        for (uint32_t mi = mi_int_start; mi < NBmode; mi++)
         {
             float eff_mg = mg[mi];
             if (integrator_use_recgain == 1 && recg != NULL)
@@ -1512,8 +2008,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
         }
         state->modal_limit_counter++;
 
-        // Emit immediately on critical path when PF is disabled
-        if (!use_pf)
+        int defer_int_emit =
+            (!use_pf && cm_active && cmodes_notch_enable == 1 && compOL == 1 &&
+             state->cmodes_has_params);
+
+        // Emit immediately on critical path when PF is disabled (unless deferred for CMODES notch)
+        if (!use_pf && !defer_int_emit)
         {
             memset(state->mvalvelapply, 0, sizeof(float) * NBmode);
             if (PF_mr_enable == 1)
@@ -1701,8 +2201,133 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             }
             processinfo_update_output_stream(processinfo, state->imgOLmval.im, NULL);
 
+            // Decoupled Inner CMODES: push rotated PSOL into AR(P) ring & compute bounded notch
+            int cm_notch_on = 0;
+            if (cm_active)
+            {
+                const uint32_t cm_M = state->cmodes_M;
+                mfilt_matvec_f32(cm_M, cm_M, state->cmodes_A_in, ol_out, state->cmodes_z_ol);
+                state->cmodes_hist_head = (state->cmodes_hist_head + 1u) % MFILT_CMODES_MAX_P;
+                memcpy(&state->cmodes_H_ol[(size_t) state->cmodes_hist_head * cm_M],
+                       state->cmodes_z_ol, sizeof(float) * cm_M);
+                if (state->cmodes_hist_fill < MFILT_CMODES_MAX_P)
+                {
+                    state->cmodes_hist_fill++;
+                }
+
+                uint32_t p_ord = (cmodes_notch_order >= 1u && cmodes_notch_order <= MFILT_CMODES_MAX_P)
+                                     ? cmodes_notch_order
+                                     : 48u;
+                uint32_t nb_n = cmodes_nbnotch;
+                if (nb_n > MFILT_CMODES_MAX_NOTCH) nb_n = MFILT_CMODES_MAX_NOTCH;
+                if (nb_n > cm_M) nb_n = cm_M;
+
+                if (cmodes_notch_enable == 1 && state->cmodes_has_params && nb_n > 0u &&
+                    state->cmodes_hist_fill >= p_ord && cmodes_max_notch > 0.0f)
+                {
+                    float max_dn = cmodes_max_notch;
+                    float sum_dn2 = 0.0f;
+                    int   any_nz  = 0;
+                    for (uint32_t j = 0; j < nb_n; j++)
+                    {
+                        const float *prow  = &state->cmodes_params[(size_t) j * MFILT_CMODES_PSTRIDE];
+                        float        alpha = prow[2];
+                        if (!(alpha > 1.0e-6f && isfinite(alpha)))
+                        {
+                            state->cmodes_dn_rot[j] = 0.0f;
+                            continue;
+                        }
+                        if (alpha > 1.0f) alpha = 1.0f;
+                        const float *w_ar = prow + 4;
+                        float        pred = 0.0f;
+                        uint32_t     slot = state->cmodes_hist_head;
+                        for (uint32_t l = 0; l < p_ord; l++)
+                        {
+                            pred += w_ar[l] * state->cmodes_H_ol[(size_t) slot * cm_M + j];
+                            slot  = (slot == 0u) ? (MFILT_CMODES_MAX_P - 1u) : (slot - 1u);
+                        }
+                        float dn = alpha * pred;
+                        if (!isfinite(dn))
+                        {
+                            dn = 0.0f;
+                        }
+                        else if (dn > max_dn)
+                        {
+                            dn = max_dn;
+                        }
+                        else if (dn < -max_dn)
+                        {
+                            dn = -max_dn;
+                        }
+                        state->cmodes_dn_rot[j] = dn;
+                        sum_dn2 += dn * dn;
+                        if (dn != 0.0f) any_nz = 1;
+                    }
+                    cmodes_notch_rms = sqrtf(sum_dn2);
+                    if (any_nz)
+                    {
+                        for (uint32_t mi = 0; mi < cm_M; mi++)
+                        {
+                            const float *aout_row = &state->cmodes_A_out[(size_t) mi * cm_M];
+                            float        acc      = 0.0f;
+                            for (uint32_t j = 0; j < nb_n; j++)
+                            {
+                                acc += aout_row[j] * state->cmodes_dn_rot[j];
+                            }
+                            state->cmodes_dm_notch[mi] = isfinite(acc) ? acc : 0.0f;
+                        }
+                        cm_notch_on = 1;
+                    }
+                }
+                else
+                {
+                    cmodes_notch_rms = 0.0f;
+                }
+            }
+
+            if (defer_int_emit)
+            {
+                if (cm_notch_on)
+                {
+                    const uint32_t cm_M = state->cmodes_M;
+                    for (uint32_t mi = 0; mi < cm_M; mi++)
+                    {
+                        float dmc_n = state->mvalout[mi] - state->cmodes_dm_notch[mi];
+                        float limit = ml[mi];
+                        if (dmc_n > limit) dmc_n = limit;
+                        else if (dmc_n < -limit) dmc_n = -limit;
+                        state->mvalout[mi] = dmc_n;
+                        state->mvaloutapply[mi] =
+                            dmc_n + state->selfRMpokecmd[mi] + state->ogprobecmd[mi];
+                    }
+                    if (testOL == 1)
+                    {
+                        state->mvaloutapply[state->testOL_active_mode] += state->testOL_pokecmd;
+                    }
+                }
+                memset(state->mvalvelapply, 0, sizeof(float) * NBmode);
+                if (PF_mr_enable == 1)
+                {
+                    state->imgDMtraj.md[0].write = 1;
+                    memcpy(state->imgDMtraj.im->array.F, state->mvaloutapply,
+                           sizeof(float) * NBmode);
+                    memset(&state->imgDMtraj.im->array.F[NBmode], 0, sizeof(float) * NBmode);
+                    processinfo_update_output_stream(processinfo, state->imgDMtraj.im, NULL);
+                }
+                if (!(PF_mr_enable == 1 && PF_mr_pacer_out == 1))
+                {
+                    imgout->md[0].write = 1;
+                    memcpy(imgout->array.F, state->mvaloutapply, sizeof(float) * NBmode);
+                    processinfo_update_output_stream(processinfo, imgout, NULL);
+                }
+            }
+
             if (use_pf)
             {
+                if (cm_rot_int_on)
+                {
+                    memcpy(state->cmodes_prev_u, state->mvalDMc, sizeof(float) * state->cmodes_M);
+                }
                 if (PF_NBblock > 0 && PF_maxwaitus > 0)
                 {
                     struct timespec ts_dl;
@@ -1781,7 +2406,11 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                             else if (rg > 4.0f) rg = 4.0f;
                         }
                         float wfs_to_dm = (psol_WFSfact * mwfsf[mi]) / rg;
-                        float cmd_pf    = wfs_to_dm * zpo[mi] - mval_pf[mi];
+                        float pf_val    = mval_pf[mi] +
+                                          ((cm_notch_on && mi < state->cmodes_M)
+                                               ? state->cmodes_dm_notch[mi]
+                                               : 0.0f);
+                        float cmd_pf    = wfs_to_dm * zpo[mi] - pf_val;
                         if (PFleak > 0.0f && mi >= PFleak_start)
                         {
                             float pf_mm = 1.0f - PFleak * (1.0f - mm[mi]);
@@ -1870,7 +2499,11 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                             else if (rg > 4.0f) rg = 4.0f;
                         }
                         float wfs_to_dm = (psol_WFSfact * mwfsf[mi]) / rg;
-                        float cmd_pf    = wfs_to_dm * zpo[mi] - mval_pf[mi];
+                        float pf_val    = mval_pf[mi] +
+                                          ((cm_notch_on && mi < state->cmodes_M)
+                                               ? state->cmodes_dm_notch[mi]
+                                               : 0.0f);
+                        float cmd_pf    = wfs_to_dm * zpo[mi] - pf_val;
                         if (PFleak > 0.0f && mi >= PFleak_start)
                         {
                             float pf_mm = 1.0f - PFleak * (1.0f - mm[mi]);
@@ -1926,6 +2559,23 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
                             }
                             state->mvalvelapply[mi] = vr;
                         }
+                    }
+                }
+                if (cm_rot_int_on)
+                {
+                    /* Keep rotated integrator state locked to outer mvalDMc after PF mix/clip */
+                    const uint32_t cm_M   = state->cmodes_M;
+                    int            any_du = 0;
+                    for (uint32_t mi = 0; mi < cm_M; mi++)
+                    {
+                        float du                  = state->mvalDMc[mi] - state->cmodes_prev_u[mi];
+                        state->cmodes_e_outer[mi] = du;
+                        if (du != 0.0f) any_du = 1;
+                    }
+                    if (any_du)
+                    {
+                        mfilt_matvec_add_f32(cm_M, cm_M, state->cmodes_A_in,
+                                             state->cmodes_e_outer, state->cmodes_u_rot);
                     }
                 }
                 if (testOL == 1)
@@ -2534,7 +3184,30 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
     X(".rec.mode", &recburst_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,       \
       "mode index")                                                                                \
     X(".rec.nbstep", &recburst_nbsample, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, \
-      "number of steps recorded")
+      "number of steps recorded")                                                                  \
+    X(".cmodes.enable", &cmodes_enable, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
+      "enable decoupled inner CMODES rotation on leading modes (outer streams fixed)")             \
+    X(".cmodes.rot_int", &cmodes_rot_int, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, \
+      "rotate leaky integrator through Q (OFF = keep outer modalopt integrator, run AR notch)")    \
+    X(".cmodes.notch_enable", &cmodes_notch_enable, FPTYPE_ONOFF, 0,                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
+      "enable selective inner AR(P) narrowband vibration notch with history re-projection")        \
+    X(".cmodes.nbmode", &cmodes_nbmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT,                    \
+      "leading rotated subspace size M_rot (max 256)")                                             \
+    X(".cmodes.nbnotch", &cmodes_nbnotch, FPTYPE_UINT32, 0,                                        \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "leading rotated channels eligible for AR notch")    \
+    X(".cmodes.notch_order", &cmodes_notch_order, FPTYPE_UINT32, 0,                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "AR(P) notch tap depth P (1..128)")                  \
+    X(".cmodes.max_notch", &cmodes_max_notch, FPTYPE_FLOAT32, 0,                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "per-mode notch delta safety clamp [um DM]")         \
+    X(".cmodes.swaps", &cmodes_swaps, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                     \
+      "accepted atomic Q-rotation swaps")                                                          \
+    X(".cmodes.rejects", &cmodes_rejects, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                 \
+      "rejected invalid/non-invertible Q or params updates")                                       \
+    X(".cmodes.orth_err", &cmodes_orth_err, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "last accepted ||A_in A_out - I||_F / sqrt(M)")                                              \
+    X(".cmodes.notch_rms", &cmodes_notch_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "instantaneous RMS of active rotated AR(P) notch correction [um DM]")
 
 
 /* ================================================================
