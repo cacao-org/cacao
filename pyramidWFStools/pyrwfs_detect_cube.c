@@ -1771,7 +1771,9 @@ static int cube_fit_center_and_validate(const float      *mean_net,
             }
             double cx_r = cx, cy_r = cy, rout_r = rout, rin_r = rin;
             if (pyrwfs_fit_aligned_sum_circle(ref_net, nx, ny, cx, cy, del_x, del_y, sep_min, &cx_r,
-                                              &cy_r, &rout_r, &rin_r) == 0)
+                                              &cy_r, &rout_r, &rin_r) == 0 &&
+                rout_r >= 0.80 * rout && rout_r <= 1.25 * rout &&
+                hypot(cx_r - cx, cy_r - cy) <= 0.25 * sep_min)
             {
                 cx = cx_r;
                 cy = cy_r;
@@ -1780,13 +1782,14 @@ static int cube_fit_center_and_validate(const float      *mean_net,
         }
     }
 
-    /* Final geometric sanity guard: reject degenerate radius/separation collapse */
+    /* Final geometric sanity guard: reject degenerate radius/separation collapse or off-frame disks */
     int geom_ok = (rout >= 3.0 && rout <= 0.52 * sep_min);
     for (int q = 0; q < PYRWFS_NPUP && geom_ok; q++)
     {
         double xq = cx + del_x[q];
         double yq = cy + del_y[q];
-        if (xq < 1.0 || xq > (double) nx - 2.0 || yq < 1.0 || yq > (double) ny - 2.0)
+        if (xq - 0.85 * rout < -1.0 || xq + 0.85 * rout > (double) nx ||
+            yq - 0.85 * rout < -1.0 || yq + 0.85 * rout > (double) ny)
         {
             geom_ok = 0;
         }

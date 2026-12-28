@@ -790,4 +790,64 @@ def test_offaxis_open_loop_120x120_pupil_detection(tmp_path: Path):
             assert np.all(np.abs(geom[:, 2] - R) < 1.2), f"{tag}/{mode}: Rout {geom[:, 2]} vs {R}"
 
 
+def test_tight_margin_high_strehl_unmodulated_pupil_detection(tmp_path: Path):
+    """Regression test: closely packed (R/s = 96%) high-Strehl unmodulated 120x120 PyWFS.
 
+    When R = 28.8 pix inside s = 30.0 pix (leaving ~1.2 pix margin to Voronoi/sensor border),
+    bright outer diffraction halos reach the boundary. The aligned-sum circle fit must mask
+    boundary zero-cliffs (sm_cnt == 4) rather than shifting/shrinking onto interior features.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    N, R, s, T = 120, 28.8, 30.0, 64
+    rng = np.random.default_rng(2028)
+
+    y, x = np.mgrid[-N // 2 : N // 2, -N // 2 : N // 2].astype(np.float64)
+    r = np.hypot(x, y)
+    P = ((r <= R) & (r >= 0.307 * R)).astype(np.float64)
+    P[(np.abs((x + y) * 0.7071) < 0.8) | (np.abs((-x + y) * 0.7071) < 0.8)] = 0.0
+    fy, fx = np.mgrid[-N // 2 : N // 2, -N // 2 : N // 2] / float(N)
+    fr = np.hypot(fx * N, fy * N)
+    M = np.exp(-1j * 2.0 * np.pi * s * (np.abs(fx) + np.abs(fy)) + 1j * 2.0 * np.pi * (-0.5 * fx - 0.5 * fy))
+
+    F_flat = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(P)))
+    I_ref = np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(F_flat * M)))) ** 2
+    I_ref = (I_ref / I_ref.sum() * 1.5e5 + 100.0).astype(np.float32)
+
+    cube = np.empty((T, N, N), dtype=np.float32)
+    mask_f = (fr >= 6.0) & (fr <= 26.0)
+    pup = P > 0.5
+    for k in range(T):
+        r2 = np.random.default_rng(8000 + k)
+        amp_f = np.zeros_like(fr)
+        amp_f[mask_f] = fr[mask_f] ** (-0.8)
+        ph = np.real(np.fft.ifft2(np.fft.ifftshift(amp_f * np.exp(1j * r2.uniform(0, 2 * np.pi, (N, N))))))
+        ph = (ph - ph[pup].mean()) / (ph[pup].std() + 1e-12) * 0.22
+        F_p = np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(P * np.exp(1j * ph))))
+        I0 = np.abs(np.fft.fftshift(np.fft.fft2(np.fft.ifftshift(F_p * M)))) ** 2
+        cube[k] = (I0 / I0.sum() * 1.5e5 + 100.0 + rng.normal(0.0, 0.35, (N, N))).astype(np.float32)
+
+    fits.writeto(work / "ref_tight.fits", I_ref, overwrite=True)
+    fits.writeto(work / "cube_tight.fits", cube, overwrite=True)
+
+    cmd = """
+iofits.loadfits ref_tight.fits @S:rtight 1
+iofits.loadfits cube_tight.fits @S:ctight 1
+@calc 'S:gtight = pyrwfs_detect(ctight)'
+cacao-fpsexec-pyrwfstlm --no-procinfo -n cltight exec \
+    .inwfs=ctight .inref=rtight .outprefix=ptight .sub_bg=OFF .bg_const=100.0 \
+    .reg_stride=0 .pub_maps=OFF
+iofits.saveFITS gtight gtight.fits
+iofits.saveFITS ptight_pupgeom ptight_pupgeom.fits
+"""
+    run_cli(cmd, env, work)
+
+    exp_x = np.array([29.5, 29.5, 89.5, 89.5])
+    exp_y = np.array([29.5, 89.5, 29.5, 89.5])
+    for tag, fname in [("blind_tight", "gtight.fits"), ("tlm_ref_tight", "ptight_pupgeom.fits")]:
+        geom = fits.getdata(work / fname)
+        err_x = geom[:, 0] - exp_x
+        err_y = geom[:, 1] - exp_y
+        assert np.max(np.abs(err_x)) < 0.25, f"{tag}: abs X err {err_x}"
+        assert np.max(np.abs(err_y)) < 0.25, f"{tag}: abs Y err {err_y}"
+        assert np.all(np.abs(geom[:, 2] - R) < 1.5), f"{tag}: Rout {geom[:, 2]} vs {R}"
