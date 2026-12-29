@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 from astropy.io import fits
 
-INST = Path("/home/guyon/src/milk/_install/milk-1.03.00")
+INST = Path(os.environ.get("MILK_INSTALLDIR", "/home/guyon/src/milk/_install/milk-1.03.00"))
 BIN = INST / "bin"
 
 
@@ -729,34 +729,58 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
             np.asarray(fits.getdata(work / f"{tag}_fb.fits"), dtype=np.float64),
         )
 
-    # 1. Flat WF: static (mode=0), live coarse (mode=1), live fine (mode=2) vs FD
+    # 1. Flat WF (conditional mode): static (mode=0), live coarse (mode=1), live fine (mode=2) vs FD
     f_fd_flat = fd_fisher(caldir, np.zeros((n_wf, n_wf)), flux, 0.5, n_blk)
     _, _, _, fb_m0 = run_fish(
-        "fm0", caldir, wfsref, 1, f".ron_e=0.5 .fish_mode=0 .fish_nmode={n_blk}"
+        "fm0", caldir, wfsref, 1, f".ron_e=0.5 .fish_mode=0 .fish_marginal=OFF .fish_nmode={n_blk}"
     )
     _, _, _, fb_m1 = run_fish(
         "fm1",
         caldir,
         wfsref,
         2,
-        f".ron_e=0.5 .fish_mode=1 .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .fish_mode=1 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
     )
     _, _, _, fb_m2 = run_fish(
         "fm2",
         caldir,
         wfsref,
         2,
-        f".ron_e=0.5 .fish_mode=2 .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .fish_mode=2 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
     )
     assert np.linalg.norm(fb_m2 - f_fd_flat) / np.linalg.norm(f_fd_flat) < 1e-3
     assert np.linalg.norm(fb_m0 - f_fd_flat) / np.linalg.norm(f_fd_flat) < 1.5e-2
     assert float(np.corrcoef(fb_m1.ravel(), fb_m2.ravel())[0, 1]) > 0.96
 
+    # 1b. Exact Schur-complement marginal Fisher (fish_marginal=ON, default):
+    #     diag(F_marg_blk^-1) and 1/wfsFishDiag must match mode_nvar_m / fscale across modes 0,1,2!
+    cmarg_cal = np.asarray(fits.getdata(caldir / "mode_cov_marg_blk.fits"), dtype=np.float64)
+    nvar_m = np.asarray(fits.getdata(caldir / "mode_nvar.fits"), dtype=np.float64).ravel()
+    assert cmarg_cal.shape == (n_blk, n_blk)
+    assert np.allclose(cmarg_cal, cmarg_cal.T, atol=1e-7)
+    assert np.allclose(np.diag(cmarg_cal), nvar_m[:n_blk], rtol=1e-5)
+
+    for mtag, fmode in (("mm0", 0), ("mm1", 1), ("mm2", 2)):
+        _, _, fd_mm, fb_mm = run_fish(
+            mtag,
+            caldir,
+            wfsref,
+            2 if fmode > 0 else 1,
+            f".ron_e=0.0 .fish_mode={fmode} .fish_marginal=ON .fish_nmode={n_blk} "
+            f".fish_nthreads=2 .fish_nprobe=8",
+        )
+        cov_est = np.linalg.inv(fb_mm) * flux
+        rel_cov = float(np.linalg.norm(cov_est - cmarg_cal) / np.linalg.norm(cmarg_cal))
+        assert rel_cov < 2e-2, f"Marginal cov mismatch in fish_mode={fmode}: rel={rel_cov:.4e}"
+        # 1/wfsFishDiag[:n_blk] matches marginal variance mode_nvar_m[:n_blk]/flux
+        rel_diag = float(np.median(np.abs((1.0 / fd_mm[:n_blk]) * flux / nvar_m[:n_blk] - 1.0)))
+        assert rel_diag < 2e-2, f"Marginal diag mismatch in fish_mode={fmode}: rel={rel_diag:.4e}"
+
     # 2. Faint RON-dominated star (safety floor active): coarse RON 4x + unreg diag
     wfs_faint = (wfsref * (2000.0 / flux)).astype(np.float32)
     f_fd_faint = fd_fisher(caldir, np.zeros((n_wf, n_wf)), 2000.0, 2.0, n_blk)
     faint_base = (
-        f".ron_e=2.0 .faint_noise_max_rad=0.15 .fish_nmode={n_blk} "
+        f".ron_e=2.0 .faint_noise_max_rad=0.15 .fish_marginal=OFF .fish_nmode={n_blk} "
         f".fish_nthreads=2 .fish_nprobe=8"
     )
     _, rg_f, fd_f2, fb_f2 = run_fish(
@@ -785,7 +809,7 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
         caldir,
         wfs_ab,
         3,
-        f".ron_e=0.5 .fish_mode=2 .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .fish_mode=2 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
     )
     f_fd_ab = fd_fisher(caldir, phi_rec, flux, 0.5, n_blk)
     rel_live = float(np.linalg.norm(fb_ab - f_fd_ab) / np.linalg.norm(f_fd_ab))

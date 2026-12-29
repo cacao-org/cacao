@@ -38,6 +38,7 @@ void pywfs_cal_rnull_free(pywfs_cal_rnull_out_t *rn)
     free(rn->mode_nvar_m);
     free(rn->mode_fish_m);
     free(rn->mode_fish_blk);
+    free(rn->mode_cov_marg_blk);
     memset(rn, 0, sizeof(*rn));
 }
 
@@ -156,6 +157,28 @@ static void build_flat_fisher(pywfs_cal_fft_t       *fws,
                     double        s2 = 0.0;
                     for (int k = 0; k < n_mode; k++) s2 += xr[k] * xr[k];
                     rn->mode_nvar_m[m] = s2;
+                }
+                /* Exact marginal covariance block (F_full^-1)_lo,lo = X_lo X_lo^T */
+                if (fish_blk_nmode > 0u)
+                {
+                    int nb = ((int) fish_blk_nmode < n_mode) ? (int) fish_blk_nmode : n_mode;
+                    rn->mode_cov_marg_blk =
+                        (double *) calloc((size_t) nb * (size_t) nb, sizeof(double));
+                    if (rn->mode_cov_marg_blk != NULL)
+                    {
+                        cblas_dsyrk(CblasRowMajor, CblasUpper, CblasNoTrans, nb, n_mode, 1.0, A_pq,
+                                    n_mode, 0.0, rn->mode_cov_marg_blk, nb);
+                        for (int r = 0; r < nb; r++)
+                        {
+                            for (int c = r + 1; c < nb; c++)
+                            {
+                                size_t i_rc = (size_t) r * (size_t) nb + (size_t) c;
+                                size_t i_cr = (size_t) c * (size_t) nb + (size_t) r;
+                                rn->mode_cov_marg_blk[i_cr] = rn->mode_cov_marg_blk[i_rc];
+                            }
+                        }
+                        rn->n_fish_blk = nb;
+                    }
                 }
                 free(A_pq);
             }

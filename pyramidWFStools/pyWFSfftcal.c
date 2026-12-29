@@ -358,6 +358,12 @@ static int write_cal_fits_bundle(const char                  *outcaldir,
             snprintf(path, sizeof(path), "%s/mode_fish_blk.fits", outcaldir);
             err |= pywfs_cal_save_fits_f32(path, rn->mode_fish_blk, rn->n_fish_blk, rn->n_fish_blk);
         }
+        if (rn->mode_cov_marg_blk != NULL && rn->n_fish_blk > 0)
+        {
+            snprintf(path, sizeof(path), "%s/mode_cov_marg_blk.fits", outcaldir);
+            err |= pywfs_cal_save_fits_f32(path, rn->mode_cov_marg_blk, rn->n_fish_blk,
+                                           rn->n_fish_blk);
+        }
     }
     return err;
 }

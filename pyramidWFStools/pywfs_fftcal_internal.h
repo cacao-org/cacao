@@ -72,8 +72,9 @@ typedef struct
     double *rnull_diag;    /* [n_pup_f] exact diag(R_null) */
     double *mode_fish_tbl; /* [2 x n_mode]: row0=diag(H_Q), row1=diag(H_Q^-1) */
     double *mode_nvar_m;   /* [n_mode]: exact unit-flux noise var of output DM modes */
-    double *mode_fish_m;   /* [n_mode]: exact unit-flux Fisher diag in output DM basis */
-    double *mode_fish_blk; /* [n_fish_blk x n_fish_blk]: leading output-DM Fisher block */
+    double *mode_fish_m;       /* [n_mode]: exact unit-flux Fisher diag in output DM basis */
+    double *mode_fish_blk;     /* [n_fish_blk x n_fish_blk]: leading output-DM Fisher block */
+    double *mode_cov_marg_blk; /* [n_fish_blk x n_fish_blk]: exact marginal (F^-1)_lo,lo */
 } pywfs_cal_rnull_out_t;
 
 /* ================================================================

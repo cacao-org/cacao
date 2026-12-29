@@ -18,6 +18,7 @@ include_directories("${PROJECT_SOURCE_DIR}/..")
 
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milklinoptimtools_static
                          milkstatistic_static)
+set_source_files_properties(modalfilter.c PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
 # Keep IEEE finiteness checks on SHM-sanitizing modalopt units intact under -Ofast
 set_source_files_properties(

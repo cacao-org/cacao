@@ -84,23 +84,32 @@ typedef struct
 {
     int active;
     int mode;       /* 0=static, 1=async live coarse, 2=async live fine */
+    int marginal;   /* 1=Schur-complement marginal Fisher (B_perp + S_cal), 0=conditional m2p */
     int eff_coarse; /* 1 if live block runs on ctx->coarse, 0 if on ctx->fine */
     int n_mode;
     int n_blk;      /* M_lo: coupled Fisher block dimension */
     int n_probe;    /* number of fine-grid radial optical-gain probes for m >= n_blk */
     int n_threads;
     int base_cpu;
-    int has_cal_m;   /* 1 if unit-flux mode_fish_m loaded */
-    int has_cal_blk; /* 1 if unit-flux mode_fish_blk loaded */
+    int has_cal_m;       /* 1 if unit-flux output diagonal cal_fish_m loaded */
+    int has_cal_probe_m; /* 1 if unit-flux conditional m2p diagonal for radial probes loaded */
+    int has_cal_blk;     /* 1 if unit-flux static Fisher block loaded */
+    int has_scal;        /* 1 if lower-triangular marginal congruence S_cal is active */
     int cal_blk_dim;
 
     const pywfs_fft_ctx_t *ctx;
     IMAGE                 *img_blk; /* optional async target SHM for aolN_wfsFishBlk */
 
     /* Static unit-flux flat-WF calibration tables (output DM modal basis) */
-    float *cal_fish_m;   /* [n_mode] */
-    float *cal_fish_blk; /* [n_blk * n_blk] */
-    float  n_det_lit;
+    float  *cal_fish_m;       /* [n_mode] output-basis diag (marginal 1/nvar if marginal=1) */
+    float  *cal_fish_probe_m; /* [n_mode] conditional m2p diag for normalizing radial OG probes */
+    float  *cal_fish_blk;     /* [n_blk * n_blk] */
+    float  *S_cal;            /* [n_blk * n_blk] lower-tri congruence L_marg L_flat^-1 */
+    float  *F_tmp;            /* [n_blk * n_blk] scratch for S_cal @ F_blk @ S_cal^T */
+    double *work_d1;          /* [n_blk * n_blk] FP64 scratch for marginal diag 1/(F_blk^-1)_mm */
+    double *work_d2;          /* [n_blk * n_blk] */
+    double *work_d3;          /* [n_blk * n_blk] */
+    float   n_det_lit;
 
     /* Modal synthesis rows for live JVP */
     float *m2p_blk;   /* [n_blk * blk_lv->n_pup_pad] */
@@ -158,6 +167,7 @@ typedef struct
 int  pywfs_fisher_init(pywfs_fisher_t        *f,
                        const pywfs_fft_ctx_t *ctx,
                        int                    mode,
+                       int                    marginal,
                        int                    n_blk_req,
                        int                    n_probe_req,
                        int                    n_threads_req,
@@ -166,6 +176,8 @@ int  pywfs_fisher_init(pywfs_fisher_t        *f,
                        int                    has_cal_m,
                        const float           *cal_fish_blk_raw,
                        int                    cal_blk_dim,
+                       const float           *cal_cov_marg_raw,
+                       int                    cal_cov_dim,
                        const float           *m2p_all_raw,
                        IMAGE                 *img_blk);
 void pywfs_fisher_drain(pywfs_fisher_t *f,
@@ -245,7 +257,15 @@ static inline void pywfs_fisher_eval_rt(const pywfs_fisher_t *f,
         {
             for (int m = 0; m < f->n_mode; m++)
             {
-                out_diag[m] = f->cal_fish_m[m] * fc2;
+                if (!f->marginal && m < f->n_blk && f->has_cal_blk)
+                {
+                    out_diag[m] =
+                        f->cal_fish_blk[(size_t) m * (size_t) f->n_blk + (size_t) m] * fc2;
+                }
+                else
+                {
+                    out_diag[m] = f->cal_fish_m[m] * fc2;
+                }
             }
         }
     }

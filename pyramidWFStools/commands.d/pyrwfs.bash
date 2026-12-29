@@ -588,6 +588,7 @@ pyrwfs.fft_start() {
           'outfishdiag:str=:optional unregularized live Fisher diagonal stream (empty=off)' \
           'outfishblk:str=:optional unregularized Fisher block stream (empty=off)' \
           'fish_mode:int=0:Fisher mode (0=static flat-WF, 1=async live coarse, 2=async live fine)' \
+          'fish_marginal:bool=1:Schur-complement marginal Fisher (B_perp + S_cal)' \
           'fish_nmode:int=64:coupled leading modes M_lo for Fisher block stream' \
           'fish_nthreads:int=4:background threads for async live Fisher (fish_mode=1 or 2)' \
           'fish_nprobe:int=16:fine-grid radial OG probe modes for m >= fish_nmode (0=off)' \
@@ -626,12 +627,13 @@ pyrwfs.fft_start() {
     local _pf="${inpf:-aol${loop}_modevalPF}"
     local _ps="${inpfstat:-aol${loop}_outPFstat}"
     local _fps="${fpsname:-wfs2cmodeval-${loop}}"
-    local _ua_s="OFF" _sa_s="OFF" _pp_s="OFF" _pa_s="OFF" _fc_s="OFF"
+    local _ua_s="OFF" _sa_s="OFF" _pp_s="OFF" _pa_s="OFF" _fc_s="OFF" _fm_s="OFF"
     (( use_alpha ))     && _ua_s="ON"
     (( solve_amp ))     && _sa_s="ON"
     (( pub_phi ))       && _pp_s="ON"
     (( pub_amp ))       && _pa_s="ON"
     (( flux_conserve )) && _fc_s="ON"
+    (( fish_marginal )) && _fm_s="ON"
 
     local _trig="${trigger}"
     if [[ -z "${_trig}" ]]; then
@@ -657,6 +659,7 @@ pyrwfs.fft_start() {
         ".outfishdiag=${outfishdiag}"
         ".outfishblk=${outfishblk}"
         ".fish_mode=${fish_mode}"
+        ".fish_marginal=${_fm_s}"
         ".fish_nmode=${fish_nmode}"
         ".fish_nthreads=${fish_nthreads}"
         ".fish_nprobe=${fish_nprobe}"
