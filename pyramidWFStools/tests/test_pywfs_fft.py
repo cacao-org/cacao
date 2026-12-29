@@ -239,10 +239,11 @@ def test_generic_unsegmented_circular_no_pupil_camera(tmp_path: Path):
     assert err_rms < 0.14, f"Expected phase err < 0.14 rad, got {err_rms:.4f}"
 
     # Verify FP16 (default .gemv_prec=1) and BF16 (.gemv_prec=2) vs FP32 (.gemv_prec=0) parity
+    # (Under default reg_mode=1, R_null uses FP16 B_f16 when gemv_prec=1, giving ~2e-4 phase tol.)
     c_fp32, phi_fp32 = run_fft_recon_single_frame(
         env, work, caldir, [wfs_ab], fps_name="fft_circ_f32", extra_args=".gemv_prec=0"
     )
-    assert np.allclose(phi_rec, phi_fp32, atol=1e-4), (
+    assert np.allclose(phi_rec, phi_fp32, atol=1e-3), (
         "Phase must closely match for FP16 vs FP32"
     )
     corr_f16 = float(np.corrcoef(c_rec, c_fp32)[0, 1])
@@ -898,6 +899,223 @@ def test_rnull_4island_no_branch_cut_blister(tmp_path: Path):
     n_blister = int(np.sum(np.abs(diff) > 3.5))
     assert n_blister < 10, f"Detected 2*pi branch-cut blister under R_null: {n_blister} pixels with |err|>3.5 rad"
     assert float(np.std(diff)) < 0.60, f"Unexpectedly large phase residual under R_null: {float(np.std(diff)):.3f} rad"
+
+
+def test_richardson_iv_alpha_faint_unbiased(tmp_path: Path):
+    """Verify two-point Richardson IV alpha estimator stays unbiased at faint photon flux.
+
+    At low photon flux (~1 ph/pix), single-frame phase reconstruction noise smears I_coh(phi_hat),
+    causing naive WLS alpha estimation to go negative and clamp to 0 (coh_sr=1.0). The
+    instrumental-variable Richardson extrapolation (Delta0 = i_inc - I_coh(0), D_true = Da^2/D1)
+    must recover both alpha_true=0.00 and alpha_true=0.15 accurately under Poisson+RON noise.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 32
+    pup_sep = 0.50
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    c = 0.5 * (n_wf - 1)
+    rr = np.hypot(xx - c, yy - c)
+    pup = ((rr <= 0.44 * n_wf) & (rr >= 0.14 * n_wf)).astype(np.float64)
+    wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=1e6)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+
+    fits.writeto(work / "wfsref_a.fits", wfsref, overwrite=True)
+    fits.writeto(work / "cmdm_a.fits", cm_dm, overwrite=True)
+    fits.writeto(work / "pup_a.fits", pup.astype(np.float32), overwrite=True)
+
+    caldir = work / "cal_alpha96"
+    run_cmd(
+        [
+            str(BIN / "cacao-fpsexec-pywfsfftcal"),
+            "-n",
+            "fftcal_a",
+            "exec",
+            ".inwfsref=wfsref_a.fits",
+            ".indmmodes=cmdm_a.fits",
+            ".inpup=pup_a.fits",
+            ".outcaldir=cal_alpha96",
+            ".lambda_um=1.22",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=OFF",
+        ],
+        env,
+        work,
+    )
+
+    # Synthesize 48 noisy faint-flux frames for alpha_true=0.00 and alpha_true=0.15
+    act = pup > 0.5
+    u = (xx - c) / (0.44 * n_wf)
+    v = (yy - c) / (0.44 * n_wf)
+    phi_true = 0.4 * np.cos(2.0 * u + 1.3 * v) + 0.3 * np.sin(2.7 * u - 1.8 * v)
+    phi_true = np.where(act, phi_true - np.mean(phi_true[act]), 0.0)
+    phi_true *= 0.25 / float(np.std(phi_true[act]))
+
+    i_coh_unit = sim_pywfs_exact(pup, phi_true, n_fft, pup_sep, flux=1.0).astype(np.float64)
+    i_inc_unit = np.asarray(fits.getdata(caldir / "i_inc_f.fits"), dtype=np.float64)
+    i_inc_unit /= max(float(np.sum(i_inc_unit)), 1e-18)
+
+    flux = 8000.0
+    ron_e = 0.8
+    n_frames = 48
+    rng = np.random.default_rng(2026)
+
+    for tag, alpha_true in (("a00", 0.00), ("a15", 0.15)):
+        mean_img = flux * ((1.0 - alpha_true) * i_coh_unit + alpha_true * i_inc_unit)
+        cube = (
+            rng.poisson(np.maximum(mean_img[None, :, :], 0.0), size=(n_frames, n_fft, n_fft))
+            + rng.normal(0.0, ron_e, size=(n_frames, n_fft, n_fft))
+        ).astype(np.float32)
+        fits.writeto(work / f"cube_{tag}.fits", cube, overwrite=True)
+
+    # Compile a tiny C harness linking libcacaopyramidWFStools to drive pywfs_fft_solve_frame_ex
+    src_c = work / "test_alpha_drv.c"
+    exe_c = work / "test_alpha_drv"
+    src_c.write_text(
+        """
+#define _GNU_SOURCE
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pywfs_fft_core.h"
+
+static float *ld_f32(const char *p, long *n1, long *n2, long *n3) {
+    fitsfile *fp = NULL; int st = 0, na = 0; long ax[4] = {1,1,1,1};
+    if (fits_open_file(&fp, p, READONLY, &st)) return NULL;
+    fits_get_img_dim(fp, &na, &st); fits_get_img_size(fp, 4, ax, &st);
+    size_t ne = (size_t)ax[0]*(na>=2?ax[1]:1)*(na>=3?ax[2]:1);
+    float *b = calloc(ne, sizeof(float)); int an = 0;
+    fits_read_img(fp, TFLOAT, 1, (LONGLONG)ne, NULL, b, &an, &st);
+    fits_close_file(fp, &st);
+    if (n1) *n1 = ax[0]; if (n2) *n2 = na>=2?ax[1]:1; if (n3) *n3 = na>=3?ax[2]:1;
+    return b;
+}
+static uint8_t *ld_u8(const char *p) {
+    fitsfile *fp = NULL; int st = 0, na = 0; long ax[4] = {1,1,1,1};
+    if (fits_open_file(&fp, p, READONLY, &st)) return NULL;
+    fits_get_img_dim(fp, &na, &st); fits_get_img_size(fp, 4, ax, &st);
+    size_t ne = (size_t)ax[0]*(na>=2?ax[1]:1);
+    uint8_t *b = calloc(ne, sizeof(uint8_t)); int an = 0;
+    fits_read_img(fp, TBYTE, 1, (LONGLONG)ne, NULL, b, &an, &st);
+    fits_close_file(fp, &st);
+    return b;
+}
+int main(int argc, char **argv) {
+    const char *cal = argv[1];
+    pywfs_fft_ctx_t ctx; memset(&ctx, 0, sizeof(ctx));
+    char path[512]; long nf=0, nc=0, pp=0, pm=0, bx=0, by=0, fy=0;
+    snprintf(path, sizeof(path), "%s/pup_amp_f.fits", cal); float *pf = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pup_mask_f.fits", cal); uint8_t *mf = ld_u8(path);
+    snprintf(path, sizeof(path), "%s/mfoc_re_f.fits", cal); float *mrf = ld_f32(path, &nf, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/mfoc_im_f.fits", cal); float *mif = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pg_f.fits", cal); float *pgf = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/i_inc_f.fits", cal); float *iif = ld_f32(path, NULL, NULL, NULL);
+    pywfs_level_init(&ctx.fine, (int)nf, pf, mf, mrf, mif, pgf, iif);
+    snprintf(path, sizeof(path), "%s/pup_amp_c.fits", cal); float *pc = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pup_mask_c.fits", cal); uint8_t *mc = ld_u8(path);
+    snprintf(path, sizeof(path), "%s/mfoc_re_c.fits", cal); float *mrc = ld_f32(path, &nc, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/mfoc_im_c.fits", cal); float *mic = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/pg_c.fits", cal); float *pgc = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/i_inc_c.fits", cal); float *iic = ld_f32(path, NULL, NULL, NULL);
+    pywfs_level_init(&ctx.coarse, (int)nc, pc, mc, mrc, mic, pgc, iic);
+    ctx.has_coarse = 1;
+    snprintf(path, sizeof(path), "%s/p2m.fits", cal); float *p2mr = ld_f32(path, &pp, &pm, NULL);
+    snprintf(path, sizeof(path), "%s/m2p.fits", cal); float *m2pr = ld_f32(path, NULL, NULL, NULL);
+    int nm = (int)pm, np = ctx.fine.n_pup, npp = ctx.fine.n_pup_pad;
+    ctx.n_mode = nm; ctx.n_mode_hot = nm;
+    ctx.p2m = pywfs_aligned_calloc((size_t)nm * npp, sizeof(float));
+    ctx.m2p = pywfs_aligned_calloc((size_t)nm * npp, sizeof(float));
+    for (int m = 0; m < nm; m++) {
+        memcpy(ctx.p2m + (size_t)m*npp, p2mr + (size_t)m*np, (size_t)np*sizeof(float));
+        memcpy(ctx.m2p + (size_t)m*npp, m2pr + (size_t)m*np, (size_t)np*sizeof(float));
+    }
+    snprintf(path, sizeof(path), "%s/b_null.fits", cal); float *br = ld_f32(path, &bx, &by, NULL);
+    snprintf(path, sizeof(path), "%s/rnull_diag.fits", cal); float *rd = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/q_dm.fits", cal); float *qr = ld_f32(path, NULL, NULL, NULL);
+    snprintf(path, sizeof(path), "%s/mode_fish.fits", cal); float *mfsh = ld_f32(path, NULL, &fy, NULL);
+    snprintf(path, sizeof(path), "%s/mode_nvar.fits", cal); float *mnv = ld_f32(path, NULL, NULL, NULL);
+    pywfs_ctx_init_rnull(&ctx, br, (int)by, qr, rd, mfsh, (fy>=2)?(mfsh+nm):NULL, mnv, 2);
+    pywfs_ctx_init_prolong_table(&ctx);
+    pywfs_ctx_init_lowprec(&ctx);
+    pywfs_pool_init(&ctx.pool, 2, -2);
+    ctx.phi_prev = pywfs_aligned_calloc(npp, sizeof(float));
+    ctx.chi_prev = pywfs_aligned_calloc(npp, sizeof(float));
+    ctx.dm_ring  = pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN * nm, sizeof(float));
+    ctx.pf_ring  = pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN * nm, sizeof(float));
+    ctx.dm_del_cur = pywfs_aligned_calloc(nm, sizeof(float));
+    ctx.dm_del_prev = pywfs_aligned_calloc(nm, sizeof(float));
+    ctx.pf_del_cur = pywfs_aligned_calloc(nm, sizeof(float));
+    ctx.pf_del_prev = pywfs_aligned_calloc(nm, sizeof(float));
+    ctx.delta_c = pywfs_aligned_calloc(nm, sizeof(float));
+    float *out_m = pywfs_aligned_calloc(nm, sizeof(float));
+
+    printf("has_i_coh0=%d\\n", ctx.fine.has_i_coh0);
+    for (int ci = 2; ci < argc; ci++) {
+        long wx=0, wy=0, wz=0;
+        float *cube = ld_f32(argv[ci], &wx, &wy, &wz);
+        ctx.has_prev = 0; ctx.alpha_ema = 0.0f; ctx.flux_trans_ema = 1.0f;
+        pywfs_solve_cfg_t cfg; memset(&cfg, 0, sizeof(cfg));
+        cfg.hotstart_mode = 0; cfg.reg_mode = 1; cfg.use_alpha = 1; cfg.flux_conserve = 1;
+        cfg.gemv_prec = 1; cfg.alpha_ema_rate = 0.06f;
+        cfg.n_gn_c = 2; cfg.n_cg_c = 3; cfg.n_gn_f_cold = 2; cfg.n_cg_f_cold = 3;
+        cfg.lam_lap = 2.2f; cfg.lam_null = 0.55f; cfg.lam_l2 = 0.002f;
+        cfg.ws_jacobi = 2; cfg.ron_e = 0.8f; cfg.gamma = 0.96f; cfg.chi2_cold_thr = 2.0f;
+        pywfs_solve_stats_t st;
+        for (long f = 0; f < wz; f++) {
+            pywfs_fft_solve_frame_ex(&ctx, cube + (size_t)f*wx*wy, NULL, NULL, NULL, &cfg, out_m, NULL, NULL, &st);
+        }
+        printf("alpha=%.5f coh=%.5f\\n", ctx.alpha_ema, st.coh_sr);
+        free(cube);
+    }
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_cacao = Path(__file__).resolve().parent.parent
+    inc_env = Path(sys.executable).resolve().parent.parent / "include"
+    lib_env = Path(sys.executable).resolve().parent.parent / "lib"
+    lib_inst = INST / "lib"
+    run_cmd(
+        [
+            "gcc",
+            "-O2",
+            "-march=native",
+            f"-I{inc_cacao}",
+            f"-I{inc_env}",
+            str(src_c),
+            f"-L{lib_inst}",
+            f"-L{lib_env}",
+            f"-Wl,-rpath,{lib_inst}:{lib_env}",
+            "-lcacaopyramidWFStools",
+            "-lcfitsio",
+            "-lfftw3f",
+            "-lm",
+            "-lpthread",
+            "-o",
+            str(exe_c),
+        ],
+        env,
+        work,
+    )
+    out = run_cmd(
+        [str(exe_c), str(caldir), str(work / "cube_a00.fits"), str(work / "cube_a15.fits")],
+        env,
+        work,
+    ).stdout
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    assert lines[0] == "has_i_coh0=1", f"Expected precomputed flat I_coh(0): {out}"
+    a00 = float(lines[1].split()[0].split("=")[1])
+    a15 = float(lines[2].split()[0].split("=")[1])
+    assert a00 < 0.06, f"False positive halo at alpha_true=0.00: got {a00:.4f}"
+    assert 0.10 <= a15 <= 0.22, f"Expected Richardson IV alpha near 0.15 at faint flux, got {a15:.4f}"
+    assert (a15 - a00) > 0.10, f"Expected clear alpha separation (a15={a15:.4f}, a00={a00:.4f})"
 
 
 def test_cli_wrappers_and_help(tmp_path: Path):

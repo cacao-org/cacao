@@ -50,6 +50,14 @@ static inline void pywfs_level_run_fused5_2d(
 }
 #endif /* __AVX512F__ */
 
+void pywfs_level_iv_proj(
+    const pywfs_fft_level_t *lv,
+    float                    flux,
+    float                    ron2,
+    double                  *num_out,
+    double                  *d1_out,
+    double                  *d0_out);
+
 /* ============================================================================
  * Unwrap, Laplacian & 2D pupil tasks (pywfs_fft_solve_lap.c)
  * ============================================================================ */

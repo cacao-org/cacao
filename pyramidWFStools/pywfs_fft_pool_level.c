@@ -518,6 +518,7 @@ int pywfs_level_init(
     lv->M_row_im   = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->pg_col     = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->i_inc_col  = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
+    lv->I_coh0_col = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->tmp_row_re = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->tmp_row_im = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->tmp_col_re = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
@@ -607,6 +608,20 @@ int pywfs_level_init(
             }
         }
     }
+
+    /* Precompute exact flat-WF coherent intensity I_coh(phi=0) for IV halo debiasing */
+    if (lv->has_i_inc && lv->n_pup > 0 && lv->I_coh0_col != NULL)
+    {
+        memset(lv->phi, 0, (size_t) lv->n_pup_pad * sizeof(float));
+        lv->ep_use_chi = 0;
+        pywfs_level_build_ep(lv);
+        pywfs_fft_pool_t p1;
+        memset(&p1, 0, sizeof(p1));
+        p1.nthreads = 1;
+        pywfs_level_run_prop(&p1, 1, lv, 0, 1.0f, 0.0f, 1.0f, 0.25f, NULL, NULL);
+        memcpy(lv->I_coh0_col, lv->I_coh, sz_soa * sizeof(float));
+        lv->has_i_coh0 = 1;
+    }
     return 0;
 }
 
@@ -667,6 +682,7 @@ void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->M_row_im);
     free(lv->pg_col);
     free(lv->i_inc_col);
+    free(lv->I_coh0_col);
     free(lv->tmp_row_re);
     free(lv->tmp_row_im);
     free(lv->tmp_col_re);

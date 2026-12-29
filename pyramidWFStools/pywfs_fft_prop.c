@@ -967,6 +967,93 @@ float pywfs_level_est_alpha(const pywfs_fft_level_t *lv, float flux, float alpha
     return a;
 }
 
+/* Deterministic instrumental-variable projections onto Delta0 = i_inc - I_coh(0) with
+ * fixed weights w0 = 1 / (max(flux * i_inc, 0.25) + ron2), eliminating single-frame
+ * noise-product attenuation in incoherent-halo alpha estimation. */
+void pywfs_level_iv_proj(
+    const pywfs_fft_level_t *lv,
+    float                    flux,
+    float                    ron2,
+    double                  *num_out,
+    double                  *d1_out,
+    double                  *d0_out)
+{
+    double num = 0.0, d1 = 0.0, d0s = 0.0;
+    if (lv->has_i_inc && lv->has_i_coh0)
+    {
+        const int N = lv->N;
+        const int S = lv->n_strips;
+#if defined(__AVX512F__)
+        const __m512 vflux  = _mm512_set1_ps(flux);
+        const __m512 vfloor = _mm512_set1_ps(0.25f);
+        const __m512 vron2  = _mm512_set1_ps(ron2);
+        for (int sx = 0; sx < S; sx++)
+        {
+            int       nval  = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
+            __mmask16 lmask = (nval == 16) ? (__mmask16) 0xFFFFu : (__mmask16) ((1u << nval) - 1u);
+            __m512    vnum  = _mm512_setzero_ps();
+            __m512    vd1   = _mm512_setzero_ps();
+            __m512    vd0s  = _mm512_setzero_ps();
+            const int base  = sx * N * 16;
+            for (int y = 0; y < N; y++)
+            {
+                int    off  = base + y * 16;
+                __m512 ii   = _mm512_load_ps(lv->i_inc_col + off);
+                __m512 ic0  = _mm512_load_ps(lv->I_coh0_col + off);
+                __m512 ic   = _mm512_load_ps(lv->I_coh + off);
+                __m512 fii  = _mm512_mul_ps(vflux, ii);
+                __m512 w0   = pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(fii, vfloor), vron2));
+                __m512 d0   = _mm512_sub_ps(ii, ic0);
+                __m512 wd0  = _mm512_mul_ps(w0, d0);
+                if (num_out != NULL)
+                {
+                    __m512 yv = _mm512_load_ps(lv->Y_col + off);
+                    vnum      = _mm512_mask_add_ps(vnum, lmask, vnum,
+                                                   _mm512_mul_ps(wd0, _mm512_sub_ps(fii, yv)));
+                }
+                if (d1_out != NULL)
+                {
+                    __m512 dc = _mm512_mul_ps(vflux, _mm512_sub_ps(ii, ic));
+                    vd1       = _mm512_mask_add_ps(vd1, lmask, vd1, _mm512_mul_ps(wd0, dc));
+                }
+                if (d0_out != NULL)
+                {
+                    vd0s = _mm512_mask_add_ps(vd0s, lmask, vd0s,
+                                              _mm512_mul_ps(wd0, _mm512_mul_ps(vflux, d0)));
+                }
+            }
+            if (num_out != NULL) num += (double) _mm512_reduce_add_ps(vnum);
+            if (d1_out != NULL)  d1  += (double) _mm512_reduce_add_ps(vd1);
+            if (d0_out != NULL)  d0s += (double) _mm512_reduce_add_ps(vd0s);
+        }
+#else
+        for (int sx = 0; sx < S; sx++)
+        {
+            int       nval = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
+            const int base = sx * N * 16;
+            for (int y = 0; y < N; y++)
+            {
+                int off = base + y * 16;
+                for (int l = 0; l < nval; l++)
+                {
+                    float  ii  = lv->i_inc_col[off + l];
+                    float  ic0 = lv->I_coh0_col[off + l];
+                    float  fii = flux * ii;
+                    double d0  = (double) (ii - ic0);
+                    double wd0 = d0 / ((double) (fii > 0.25f ? fii : 0.25f) + (double) ron2);
+                    if (num_out != NULL) num += wd0 * ((double) fii - (double) lv->Y_col[off + l]);
+                    if (d1_out != NULL)  d1  += wd0 * (double) (flux * (ii - lv->I_coh[off + l]));
+                    if (d0_out != NULL)  d0s += wd0 * (double) flux * d0;
+                }
+            }
+        }
+#endif
+    }
+    if (num_out != NULL) *num_out = num;
+    if (d1_out != NULL)  *d1_out  = d1;
+    if (d0_out != NULL)  *d0_out  = d0s;
+}
+
 void pywfs_level_update_alpha(
     pywfs_fft_level_t *lv,
     float              flux,

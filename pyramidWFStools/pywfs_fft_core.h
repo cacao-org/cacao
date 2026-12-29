@@ -218,10 +218,12 @@ typedef struct
     float *M_row_re;
     float *M_row_im;
 
-    /* Pre-packed pixel gain pg_unit and optional incoherent halo template I_inc [S * N * 16] */
+    /* Pre-packed pixel gain pg_unit, incoherent halo template I_inc, and flat-WF I_coh(0) [S*N*16] */
     float *pg_col;
     float *i_inc_col;
+    float *I_coh0_col;
     int    has_i_inc;
+    int    has_i_coh0;
 
     /* Backend selector: 0 = 16-lane AVX-512 Stockham, 1 = portable single-precision FFTW3F */
     int            use_fftw;
@@ -546,6 +548,10 @@ typedef struct
     int      has_prev;
     float    alpha_ema;
     float    flux_trans_ema;
+    double   alpha_num_ema; /* Dimensionless Richardson IV EMA: <w0*d0, F*i_inc - Y> / D0 */
+    double   alpha_d1_ema;  /* Dimensionless Richardson IV EMA: <w0*d0, F*(i_inc - I_coh(phi_t))> / D0 */
+    double   alpha_da_ema;  /* Dimensionless Richardson IV EMA: <w0*d0, F*(i_inc - I_coh(phi_avg))> / D0 */
+    uint64_t alpha_cnt;
     float   *phi_prev;
     float   *chi_prev; /* [n_pup_pad] previous log-amplitude for joint RTI hot-start */
     float   *dm_ring;

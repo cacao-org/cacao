@@ -558,6 +558,13 @@ void pywfs_fft_solve_frame_ex(
     pywfs_level_pack_y_mt(&ctx->pool, nth_fft, &ctx->fine, Y_fine_2d, &flux_f);
 
     /* Causal detector-flux conservation (compensates ~3-4% aberrated spill outside M_foc) */
+    if (!ctx->has_prev)
+    {
+        ctx->alpha_cnt     = 0u;
+        ctx->alpha_num_ema = 0.0;
+        ctx->alpha_d1_ema  = 0.0;
+        ctx->alpha_da_ema  = 0.0;
+    }
     if (!ctx->has_prev || ctx->flux_trans_ema < 0.80f || ctx->flux_trans_ema > 1.10f)
     {
         ctx->flux_trans_ema = 1.0f;
@@ -642,6 +649,7 @@ void pywfs_fft_solve_frame_ex(
     float chi2_final      = 0.0f;
     float alpha_cur       = (cfg->use_alpha && ctx->has_prev) ? ctx->alpha_ema : 0.0f;
     int   alpha_est_valid = 0;
+    int   has_fresh_fwd   = 0;
 
     /* Compute optional faint-star modal safety floor + live wfsRecGain / wfsRecVar */
     const float *lam_mod_ptr = NULL;
@@ -885,6 +893,7 @@ void pywfs_fft_solve_frame_ex(
             {
                 chi2_final = chi2_pred;
             }
+            has_fresh_fwd         = check_post;
             alpha_est_valid       = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_c));
             float post_rescue_thr = 0.85f * c2_cold_eff;
             if (post_rescue_thr < 2.2f) post_rescue_thr = 2.2f;
@@ -926,7 +935,9 @@ void pywfs_fft_solve_frame_ex(
             float ph_per_pup_c =
                 flux_c / (float) (ctx->coarse.n_pup > 0 ? ctx->coarse.n_pup : 1);
             float fscale_c = (ph_per_pup_c > 22.0f) ? (ph_per_pup_c / 22.0f) : 1.0f;
-            float lam_c    = (use_rnull ? 1.5f : (cfg->lam_lap * 1.5f)) * fscale_c;
+            /* Keep coarse grid strictly as a smooth low-order multigrid preconditioner so
+             * narrow 1-2 px pupil corners cannot alias/wrap onto a false coarse branch. */
+            float lam_c    = (use_rnull ? 8.0f : (cfg->lam_lap * 3.5f)) * fscale_c;
             memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
             pywfs_level_solve_ex(&ctx->pool, nth_c, &ctx->coarse, flux_c, 2.0f * cfg->ron_e,
                                  lam_c, cfg->lam_l2 * fscale_c, cfg->n_gn_c, cfg->n_cg_c, 0,
@@ -956,6 +967,7 @@ void pywfs_fft_solve_frame_ex(
                                  cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final, solve_amp,
                                  skip_amp0, lam_lap_amp, lam_l2_amp);
         }
+        has_fresh_fwd   = 1;
         alpha_est_valid = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol));
     }
 
@@ -983,7 +995,7 @@ void pywfs_fft_solve_frame_ex(
             float c2_inst_max = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol);
             ctx->alpha_ema    = (chi2_final < c2_inst_max) ? alpha_cur : 0.0f;
         }
-        else if (alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
+        else if (!ctx->fine.has_i_coh0 && alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
         {
             float a_inst = pywfs_level_est_alpha(&ctx->fine, flux_sol, 0.80f);
             ctx->alpha_ema += cfg->alpha_ema_rate * (a_inst - ctx->alpha_ema);
@@ -1025,6 +1037,74 @@ void pywfs_fft_solve_frame_ex(
     {
         pywfs_gemv_arg_t ga = { ctx->p2m, ctx->fine.phi, out_mval_wfs, nm, ctx->fine.n_pup_pad };
         pywfs_pool_run(&ctx->pool, nth, pywfs_gemv_task, &ga);
+    }
+
+    /* Noise-debiased causal incoherent halo alpha via two-point Richardson IV extrapolation:
+     * Uses deterministic Delta0 = i_inc - I_coh(0) as instrumental variable and extrapolates
+     * D(phi_t) vs D(0.5*(phi_t + phi_{t-1})) -> D_true = D_avg^2 / D_1 bounded in [D_1, D_0].
+     * Runs every 8th valid frame (~0.2 forward props/frame amortized; zero bias across flux). */
+    if (cfg->use_alpha && ctx->fine.has_i_inc && ctx->fine.has_i_coh0 && !instant_alpha &&
+        alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
+    {
+        const uint64_t k_stride = 8u;
+        if ((ctx->alpha_cnt % k_stride) == 0u)
+        {
+            const int n_pup = ctx->fine.n_pup;
+            if (!has_fresh_fwd)
+            {
+                pywfs_level_build_ep(&ctx->fine);
+                pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, flux_sol, alpha_cur,
+                                     ron2_phys, 0.25f, NULL, NULL);
+            }
+            double num_iv = 0.0, d1_iv = 0.0, d0_iv = 0.0, da_iv = 0.0;
+            pywfs_level_iv_proj(&ctx->fine, flux_sol, ron2_phys, &num_iv, &d1_iv, &d0_iv);
+
+            memcpy(ctx->fine.d_vec, ctx->fine.phi, (size_t) n_pup * sizeof(float));
+            for (int p = 0; p < n_pup; p++)
+            {
+                ctx->fine.phi[p] = 0.5f * (ctx->fine.d_vec[p] + ctx->phi_prev[p]);
+            }
+            for (int p = n_pup; p < ctx->fine.n_pup_pad; p++)
+            {
+                ctx->fine.phi[p] = 0.0f;
+            }
+            pywfs_level_build_ep(&ctx->fine);
+            pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, flux_sol, alpha_cur,
+                                 ron2_phys, 0.25f, NULL, NULL);
+            pywfs_level_iv_proj(&ctx->fine, flux_sol, ron2_phys, NULL, &da_iv, NULL);
+            memcpy(ctx->fine.phi, ctx->fine.d_vec, (size_t) n_pup * sizeof(float));
+
+            if (d0_iv > 1e-9 && d1_iv > 0.05 * d0_iv && da_iv > 0.05 * d0_iv)
+            {
+                double rn = num_iv / d0_iv;
+                double r1 = d1_iv / d0_iv;
+                double ra = da_iv / d0_iv;
+                if (ctx->alpha_cnt == 0u)
+                {
+                    ctx->alpha_num_ema = rn;
+                    ctx->alpha_d1_ema  = r1;
+                    ctx->alpha_da_ema  = ra;
+                }
+                else
+                {
+                    double rate_k =
+                        1.0 - pow(1.0 - (double) cfg->alpha_ema_rate, (double) k_stride);
+                    if (rate_k > 0.5) rate_k = 0.5;
+                    ctx->alpha_num_ema += rate_k * (rn - ctx->alpha_num_ema);
+                    ctx->alpha_d1_ema += rate_k * (r1 - ctx->alpha_d1_ema);
+                    ctx->alpha_da_ema += rate_k * (ra - ctx->alpha_da_ema);
+                }
+                double r_true = (ctx->alpha_da_ema * ctx->alpha_da_ema) / ctx->alpha_d1_ema;
+                if (r_true < ctx->alpha_d1_ema) r_true = ctx->alpha_d1_ema;
+                if (r_true > 1.0) r_true = 1.0;
+                double a_est = 1.0 - (ctx->alpha_num_ema / r_true);
+                if (!isfinite(a_est) || a_est < 0.0) a_est = 0.0;
+                if (a_est > 0.80) a_est = 0.80;
+                ctx->alpha_ema = (float) a_est;
+                alpha_cur      = ctx->alpha_ema;
+            }
+        }
+        ctx->alpha_cnt++;
     }
 
     pywfs_pool_end_frame(&ctx->pool);
