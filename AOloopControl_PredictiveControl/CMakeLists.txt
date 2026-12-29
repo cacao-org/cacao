@@ -6,7 +6,7 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
 file(GLOB SOURCEFILES "*.c" "*.cpp")
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
-list(REMOVE_ITEM INCLUDEFILES "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_internal.h")
+list(FILTER INCLUDEFILES EXCLUDE REGEX "_internal\\.h$")
 file(GLOB SCRIPTS "scripts/*")
 
 project(lib_${LIBNAME}_project)
