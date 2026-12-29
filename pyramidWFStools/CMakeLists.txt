@@ -19,6 +19,12 @@ set(PYWFS_FFT_SOURCES
     pywfs_fft_rnull.c
     pywfs_fft_ctx.c)
 
+set(PYWFS_FFTCAL_SOURCES
+    pywfs_fftcal_io.c
+    pywfs_fftcal_optics.c
+    pywfs_fftcal_dm.c
+    pywfs_fftcal_rnull.c)
+
 set(SOURCEFILES
     pyramidWFStools.c
     pyWFSgridmatch.c
@@ -26,7 +32,8 @@ set(SOURCEFILES
     pyWFSfft.c
     pyWFSfftcal.c
     ${PYRWFS_CORE_SOURCES}
-    ${PYWFS_FFT_SOURCES})
+    ${PYWFS_FFT_SOURCES}
+    ${PYWFS_FFTCAL_SOURCES})
 set(INCLUDEFILES
     pyramidWFStools.h
     pyrwfs_tlm_core.h
@@ -51,7 +58,7 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}/..")
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milkinfo_static cacaoAOloopControl_static)
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
 set_source_files_properties(pyWFSfft.c ${PYWFS_FFT_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-march=native;-fno-finite-math-only")
-set_source_files_properties(pyWFSfftcal.c PROPERTIES COMPILE_OPTIONS "-O3;-fno-finite-math-only")
+set_source_files_properties(pyWFSfftcal.c ${PYWFS_FFTCAL_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-fno-finite-math-only")
 milk_add_fpsexec_stubs(${LIBNAME})
 
 # CUSTOM ===========
