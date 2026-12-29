@@ -3150,7 +3150,7 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       "number of mode poked")                                                                      \
     X(".selfRM.pokeampl", &selfRMpokeampl, FPTYPE_FLOAT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "poke amplitude")                                    \
-    X(".selfRM.zsize", &selfRMzsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT,                       \
+    X(".selfRM.zsize", &selfRMzsize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
       "nb time steps recorded")                                                                    \
     X(".selfRM.nbiter", &selfRMnbiter, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
       "nb iterations averaged")                                                                    \
