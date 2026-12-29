@@ -7,6 +7,7 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
 file(GLOB SOURCEFILES "*.c" "*.cpp")
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
+list(FILTER INCLUDEFILES EXCLUDE REGEX "_internal\\.h$")
 file(GLOB SCRIPTS "scripts/*")
 
 project(lib_${LIBNAME}_project)
