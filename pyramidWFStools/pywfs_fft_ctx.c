@@ -1,0 +1,1146 @@
+// SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+//
+// SPDX-License-Identifier: LGPL-3.0-or-later
+
+#ifndef _GNU_SOURCE
+#    define _GNU_SOURCE
+#endif
+
+/**
+ * @file    pywfs_fft_ctx.c
+ * @brief   Two-level solver context, prolongation, low-precision modal GEMV and per-frame RTI driver
+ */
+
+#include "pywfs_fft_internal.h"
+
+void pywfs_ctx_init_prolong_table(pywfs_fft_ctx_t *ctx)
+{
+    if (!ctx->has_coarse || ctx->fine.n_pup <= 0 || ctx->coarse.n_pup <= 0)
+    {
+        return;
+    }
+    const pywfs_fft_level_t *lc  = &ctx->coarse;
+    const pywfs_fft_level_t *lf  = &ctx->fine;
+    const int                n_c = lc->n_wf;
+    const int                n_f = lf->n_wf;
+    ctx->prol_i = (int32_t *) pywfs_aligned_calloc((size_t) lf->n_pup * 4u, sizeof(int32_t));
+    ctx->prol_w = (float *) pywfs_aligned_calloc((size_t) lf->n_pup * 4u, sizeof(float));
+
+    for (int p = 0; p < lf->n_pup; p++)
+    {
+        int   yx  = lf->pup_yx[p];
+        int   yf  = yx / n_f;
+        int   xf  = yx % n_f;
+        float yc  = 0.5f * ((float) yf + 0.5f) - 0.5f;
+        float xc  = 0.5f * ((float) xf + 0.5f) - 0.5f;
+        int   y0  = (int) floorf(yc);
+        int   x0  = (int) floorf(xc);
+        float fy  = yc - (float) y0;
+        float fx  = xc - (float) x0;
+        if (y0 < 0) { y0 = 0; fy = 0.0f; }
+        if (x0 < 0) { x0 = 0; fx = 0.0f; }
+        int   y1   = (y0 + 1 < n_c) ? (y0 + 1) : (n_c - 1);
+        int   x1   = (x0 + 1 < n_c) ? (x0 + 1) : (n_c - 1);
+        float w[4] = { (1.0f - fy) * (1.0f - fx), (1.0f - fy) * fx, fy * (1.0f - fx), fy * fx };
+        int   c[4] = { y0 * n_c + x0, y0 * n_c + x1, y1 * n_c + x0, y1 * n_c + x1 };
+        uint8_t qf = lf->wf_quad[yx];
+        float   den = 0.0f;
+        float   wt[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        int32_t id[4] = { 0, 0, 0, 0 };
+
+        for (int k = 0; k < 4; k++)
+        {
+            int cp = lc->wf_to_p[c[k]];
+            if (cp >= 0 && (qf == 0u || lc->wf_quad[c[k]] == qf))
+            {
+                id[k] = cp;
+                wt[k] = w[k];
+                den += w[k];
+            }
+        }
+        if (den <= 1e-6f && qf > 0u)
+        {
+            for (int k = 0; k < 4; k++)
+            {
+                int cp = lc->wf_to_p[c[k]];
+                if (cp >= 0)
+                {
+                    id[k] = cp;
+                    wt[k] = w[k];
+                    den += w[k];
+                }
+            }
+        }
+        float inv_d = (den > 1e-6f) ? (1.0f / den) : 0.0f;
+        for (int k = 0; k < 4; k++)
+        {
+            ctx->prol_i[p * 4 + k] = id[k];
+            ctx->prol_w[p * 4 + k] = wt[k] * inv_d;
+        }
+    }
+    ctx->has_prol_tbl = 1;
+}
+
+static void pywfs_prolong_c2f(const pywfs_fft_ctx_t *ctx, pywfs_fft_level_t *lf)
+{
+    const pywfs_fft_level_t *lc = &ctx->coarse;
+    if (ctx->has_prol_tbl)
+    {
+        const float   *cphi = lc->phi;
+        const int32_t *pi   = ctx->prol_i;
+        const float   *pw   = ctx->prol_w;
+        double         msum = 0.0;
+        for (int p = 0; p < lf->n_pup; p++)
+        {
+            int   k  = p * 4;
+            float v  = pw[k] * cphi[pi[k]] + pw[k + 1] * cphi[pi[k + 1]] +
+                       pw[k + 2] * cphi[pi[k + 2]] + pw[k + 3] * cphi[pi[k + 3]];
+            lf->phi[p] = v;
+            msum += (double) v;
+        }
+        float mp = (float) (msum / (double) (lf->n_pup > 0 ? lf->n_pup : 1));
+        for (int p = 0; p < lf->n_pup; p++)
+        {
+            lf->phi[p] -= mp;
+        }
+        return;
+    }
+
+    const int n_c = lc->n_wf;
+    const int n_f = lf->n_wf;
+    float    *c2d = lc->prolong_c2d;
+    memset(c2d, 0, (size_t) (n_c * n_c) * sizeof(float));
+    for (int p = 0; p < lc->n_pup; p++)
+    {
+        c2d[lc->pup_yx[p]] = lc->phi[p];
+    }
+    double msum = 0.0;
+    for (int p = 0; p < lf->n_pup; p++)
+    {
+        int   yx  = lf->pup_yx[p];
+        int   yf  = yx / n_f;
+        int   xf  = yx % n_f;
+        float yc  = 0.5f * ((float) yf + 0.5f) - 0.5f;
+        float xc  = 0.5f * ((float) xf + 0.5f) - 0.5f;
+        int   y0  = (int) floorf(yc);
+        int   x0  = (int) floorf(xc);
+        float fy  = yc - (float) y0;
+        float fx  = xc - (float) x0;
+        if (y0 < 0) { y0 = 0; fy = 0.0f; }
+        if (x0 < 0) { x0 = 0; fx = 0.0f; }
+        int     y1  = (y0 + 1 < n_c) ? (y0 + 1) : (n_c - 1);
+        int     x1  = (x0 + 1 < n_c) ? (x0 + 1) : (n_c - 1);
+        float   w00 = (1.0f - fy) * (1.0f - fx);
+        float   w01 = (1.0f - fy) * fx;
+        float   w10 = fy * (1.0f - fx);
+        float   w11 = fy * fx;
+        uint8_t qf  = lf->wf_quad[yx];
+        float   num = 0.0f, den = 0.0f;
+        int     i00 = y0 * n_c + x0, i01 = y0 * n_c + x1;
+        int     i10 = y1 * n_c + x0, i11 = y1 * n_c + x1;
+        if (lc->wf_to_p[i00] >= 0 && (qf == 0u || lc->wf_quad[i00] == qf)) { num += w00 * c2d[i00]; den += w00; }
+        if (lc->wf_to_p[i01] >= 0 && (qf == 0u || lc->wf_quad[i01] == qf)) { num += w01 * c2d[i01]; den += w01; }
+        if (lc->wf_to_p[i10] >= 0 && (qf == 0u || lc->wf_quad[i10] == qf)) { num += w10 * c2d[i10]; den += w10; }
+        if (lc->wf_to_p[i11] >= 0 && (qf == 0u || lc->wf_quad[i11] == qf)) { num += w11 * c2d[i11]; den += w11; }
+        if (den <= 1e-6f && qf > 0u)
+        {
+            if (lc->wf_to_p[i00] >= 0) { num += w00 * c2d[i00]; den += w00; }
+            if (lc->wf_to_p[i01] >= 0) { num += w01 * c2d[i01]; den += w01; }
+            if (lc->wf_to_p[i10] >= 0) { num += w10 * c2d[i10]; den += w10; }
+            if (lc->wf_to_p[i11] >= 0) { num += w11 * c2d[i11]; den += w11; }
+        }
+        float v    = (den > 1e-6f) ? (num / den) : 0.0f;
+        lf->phi[p] = v;
+        msum += (double) v;
+    }
+    float mp = (float) (msum / (double) (lf->n_pup > 0 ? lf->n_pup : 1));
+    for (int p = 0; p < lf->n_pup; p++)
+    {
+        lf->phi[p] -= mp;
+    }
+}
+
+void pywfs_ctx_init_lowprec(pywfs_fft_ctx_t *ctx)
+{
+#if defined(__AVX512F__)
+    if (ctx->p2m == NULL || ctx->n_mode <= 0 || ctx->fine.n_pup_pad <= 0)
+    {
+        return;
+    }
+    const int nm     = ctx->n_mode;
+    const int np     = ctx->fine.n_pup;
+    const int np_pad = ctx->fine.n_pup_pad; /* multiple of 32 */
+
+    /* Build row-scaled IEEE FP16 p2m table (10-bit mantissa, 2x smaller L3/DRAM footprint,
+     * works on every AVX-512F CPU via vcvtph2ps + FP32 FMA with ~0.02% wavefront error) */
+    ctx->p2m_f16 = (uint16_t *) pywfs_aligned_calloc((size_t) nm * (size_t) np_pad,
+                                                     sizeof(uint16_t));
+    ctx->p2m_f16_scale = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
+    if (ctx->p2m_f16 != NULL && ctx->p2m_f16_scale != NULL)
+    {
+        for (int r = 0; r < nm; r++)
+        {
+            const float *src  = ctx->p2m + (size_t) r * (size_t) np_pad;
+            uint16_t    *dst  = ctx->p2m_f16 + (size_t) r * (size_t) np_pad;
+            float        amax = 0.0f;
+            for (int c = 0; c < np; c++)
+            {
+                float a = fabsf(src[c]);
+                if (a > amax) amax = a;
+            }
+            /* Scale row so max abs maps to 1024 (well inside normal FP16 range [6e-5..65504]) */
+            float  s   = (amax > 1e-30f) ? (amax * (1.0f / 1024.0f)) : 1.0f;
+            __m512 vis = _mm512_set1_ps(1.0f / s);
+            ctx->p2m_f16_scale[r] = s;
+            for (int c = 0; c < np_pad; c += 16)
+            {
+                __m512  v = _mm512_mul_ps(_mm512_load_ps(src + c), vis);
+                __m256i h = _mm512_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+                _mm256_store_si256((__m256i *) (dst + c), h);
+            }
+        }
+        ctx->has_f16 = 1;
+    }
+    else
+    {
+        free(ctx->p2m_f16);
+        free(ctx->p2m_f16_scale);
+        ctx->p2m_f16       = NULL;
+        ctx->p2m_f16_scale = NULL;
+    }
+
+#if defined(__AVX512BF16__)
+    /* Optional native BF16 table (vdpbf16ps, slightly faster on Zen 4/5 & SPR+) */
+    ctx->p2m_bf16 = (uint16_t *) pywfs_aligned_calloc((size_t) nm * (size_t) np_pad,
+                                                      sizeof(uint16_t));
+    ctx->phi_bf16 = (uint16_t *) pywfs_aligned_calloc((size_t) np_pad, sizeof(uint16_t));
+    if (ctx->p2m_bf16 != NULL && ctx->phi_bf16 != NULL)
+    {
+        for (int r = 0; r < nm; r++)
+        {
+            const float *src = ctx->p2m + (size_t) r * (size_t) np_pad;
+            uint16_t    *dst = ctx->p2m_bf16 + (size_t) r * (size_t) np_pad;
+            for (int c = 0; c < np_pad; c += 32)
+            {
+                __m512   v0 = _mm512_load_ps(src + c);
+                __m512   v1 = _mm512_load_ps(src + c + 16);
+                __m512bh b  = _mm512_cvtne2ps_pbh(v1, v0);
+                _mm512_store_si512((void *) (dst + c), (__m512i) b);
+            }
+        }
+        ctx->has_bf16 = 1;
+    }
+    else
+    {
+        free(ctx->p2m_bf16);
+        free(ctx->phi_bf16);
+        ctx->p2m_bf16 = NULL;
+        ctx->phi_bf16 = NULL;
+    }
+#endif /* __AVX512BF16__ */
+#else
+    (void) ctx;
+#endif /* __AVX512F__ */
+}
+
+typedef struct
+{
+    const float *mat;
+    const float *x;
+    float       *y;
+    int          n_rows;
+    int          n_cols_pad;
+} pywfs_gemv_arg_t;
+
+static void pywfs_gemv_task(int tid, int nth, void *varg)
+{
+    pywfs_gemv_arg_t *ga = (pywfs_gemv_arg_t *) varg;
+    const int         r0 = (tid * ga->n_rows) / nth;
+    const int         r1 = ((tid + 1) * ga->n_rows) / nth;
+    const int         nc = ga->n_cols_pad;
+    const float      *xv = ga->x;
+#if defined(__AVX512F__)
+    int r = r0;
+    for (; r + 4 <= r1; r += 4)
+    {
+        const float *m0 = ga->mat + (size_t) (r + 0) * (size_t) nc;
+        const float *m1 = ga->mat + (size_t) (r + 1) * (size_t) nc;
+        const float *m2 = ga->mat + (size_t) (r + 2) * (size_t) nc;
+        const float *m3 = ga->mat + (size_t) (r + 3) * (size_t) nc;
+        __m512       s0 = _mm512_setzero_ps();
+        __m512       s1 = _mm512_setzero_ps();
+        __m512       s2 = _mm512_setzero_ps();
+        __m512       s3 = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 16)
+        {
+            __m512 x0 = _mm512_load_ps(xv + c);
+            s0        = _mm512_fmadd_ps(_mm512_load_ps(m0 + c), x0, s0);
+            s1        = _mm512_fmadd_ps(_mm512_load_ps(m1 + c), x0, s1);
+            s2        = _mm512_fmadd_ps(_mm512_load_ps(m2 + c), x0, s2);
+            s3        = _mm512_fmadd_ps(_mm512_load_ps(m3 + c), x0, s3);
+        }
+        ga->y[r + 0] = _mm512_reduce_add_ps(s0);
+        ga->y[r + 1] = _mm512_reduce_add_ps(s1);
+        ga->y[r + 2] = _mm512_reduce_add_ps(s2);
+        ga->y[r + 3] = _mm512_reduce_add_ps(s3);
+    }
+    for (; r < r1; r++)
+    {
+        const float *row = ga->mat + (size_t) r * (size_t) nc;
+        __m512       s0  = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 16)
+        {
+            s0 = _mm512_fmadd_ps(_mm512_load_ps(row + c), _mm512_load_ps(xv + c), s0);
+        }
+        ga->y[r] = _mm512_reduce_add_ps(s0);
+    }
+#else
+    for (int r = r0; r < r1; r++)
+    {
+        const float *row = ga->mat + (size_t) r * (size_t) nc;
+        float        acc = 0.0f;
+        for (int c = 0; c < nc; c++)
+        {
+            acc += row[c] * xv[c];
+        }
+        ga->y[r] = acc;
+    }
+#endif
+}
+
+#if defined(__AVX512F__)
+void pywfs_gemv_f16_task(int tid, int nth, void *varg)
+{
+    pywfs_gemv_f16_arg_t *ga = (pywfs_gemv_f16_arg_t *) varg;
+    const int             r0 = (tid * ga->n_rows) / nth;
+    const int             r1 = ((tid + 1) * ga->n_rows) / nth;
+    const int             nc = ga->n_cols_pad;
+    const float          *xv = ga->x;
+    int                   r  = r0;
+    for (; r + 4 <= r1; r += 4)
+    {
+        const uint16_t *m0 = ga->mat_f16 + (size_t) (r + 0) * (size_t) nc;
+        const uint16_t *m1 = ga->mat_f16 + (size_t) (r + 1) * (size_t) nc;
+        const uint16_t *m2 = ga->mat_f16 + (size_t) (r + 2) * (size_t) nc;
+        const uint16_t *m3 = ga->mat_f16 + (size_t) (r + 3) * (size_t) nc;
+        __m512          s0 = _mm512_setzero_ps();
+        __m512          s1 = _mm512_setzero_ps();
+        __m512          s2 = _mm512_setzero_ps();
+        __m512          s3 = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 16)
+        {
+            __m512 x0 = _mm512_load_ps(xv + c);
+            s0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i *) (m0 + c))),
+                                 x0, s0);
+            s1 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i *) (m1 + c))),
+                                 x0, s1);
+            s2 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i *) (m2 + c))),
+                                 x0, s2);
+            s3 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i *) (m3 + c))),
+                                 x0, s3);
+        }
+        ga->y[r + 0] = ga->row_scale[r + 0] * _mm512_reduce_add_ps(s0);
+        ga->y[r + 1] = ga->row_scale[r + 1] * _mm512_reduce_add_ps(s1);
+        ga->y[r + 2] = ga->row_scale[r + 2] * _mm512_reduce_add_ps(s2);
+        ga->y[r + 3] = ga->row_scale[r + 3] * _mm512_reduce_add_ps(s3);
+    }
+    for (; r < r1; r++)
+    {
+        const uint16_t *row = ga->mat_f16 + (size_t) r * (size_t) nc;
+        __m512          s0  = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 16)
+        {
+            s0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i *) (row + c))),
+                                 _mm512_load_ps(xv + c), s0);
+        }
+        ga->y[r] = ga->row_scale[r] * _mm512_reduce_add_ps(s0);
+    }
+}
+#endif /* __AVX512F__ */
+
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+typedef struct
+{
+    const uint16_t *mat_bf16;
+    const uint16_t *x_bf16;
+    float          *y;
+    int             n_rows;
+    int             n_cols_pad;
+} pywfs_gemv_bf16_arg_t;
+
+static void pywfs_gemv_bf16_task(int tid, int nth, void *varg)
+{
+    pywfs_gemv_bf16_arg_t *ga = (pywfs_gemv_bf16_arg_t *) varg;
+    const int              r0 = (tid * ga->n_rows) / nth;
+    const int              r1 = ((tid + 1) * ga->n_rows) / nth;
+    const int              nc = ga->n_cols_pad;
+    const uint16_t        *xv = ga->x_bf16;
+    int                    r  = r0;
+    for (; r + 4 <= r1; r += 4)
+    {
+        const uint16_t *m0 = ga->mat_bf16 + (size_t) (r + 0) * (size_t) nc;
+        const uint16_t *m1 = ga->mat_bf16 + (size_t) (r + 1) * (size_t) nc;
+        const uint16_t *m2 = ga->mat_bf16 + (size_t) (r + 2) * (size_t) nc;
+        const uint16_t *m3 = ga->mat_bf16 + (size_t) (r + 3) * (size_t) nc;
+        __m512          s0 = _mm512_setzero_ps();
+        __m512          s1 = _mm512_setzero_ps();
+        __m512          s2 = _mm512_setzero_ps();
+        __m512          s3 = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 32)
+        {
+            __m512bh x0 = (__m512bh) _mm512_load_si512((const void *) (xv + c));
+            s0 = _mm512_dpbf16_ps(s0, (__m512bh) _mm512_load_si512((const void *) (m0 + c)), x0);
+            s1 = _mm512_dpbf16_ps(s1, (__m512bh) _mm512_load_si512((const void *) (m1 + c)), x0);
+            s2 = _mm512_dpbf16_ps(s2, (__m512bh) _mm512_load_si512((const void *) (m2 + c)), x0);
+            s3 = _mm512_dpbf16_ps(s3, (__m512bh) _mm512_load_si512((const void *) (m3 + c)), x0);
+        }
+        ga->y[r + 0] = _mm512_reduce_add_ps(s0);
+        ga->y[r + 1] = _mm512_reduce_add_ps(s1);
+        ga->y[r + 2] = _mm512_reduce_add_ps(s2);
+        ga->y[r + 3] = _mm512_reduce_add_ps(s3);
+    }
+    for (; r < r1; r++)
+    {
+        const uint16_t *row = ga->mat_bf16 + (size_t) r * (size_t) nc;
+        __m512          s0  = _mm512_setzero_ps();
+        for (int c = 0; c < nc; c += 32)
+        {
+            __m512bh a0 = (__m512bh) _mm512_load_si512((const void *) (row + c));
+            __m512bh x0 = (__m512bh) _mm512_load_si512((const void *) (xv + c));
+            s0          = _mm512_dpbf16_ps(s0, a0, x0);
+        }
+        ga->y[r] = _mm512_reduce_add_ps(s0);
+    }
+}
+#endif /* __AVX512F__ && __AVX512BF16__ */
+
+typedef struct
+{
+    const float *m2p;
+    const float *dc;
+    const float *phi_prev;
+    float       *phi_out;
+    float        gamma;
+    int          n_modes;
+    int          n_pup;
+    int          n_pup_pad;
+} pywfs_hot_arg_t;
+
+static void pywfs_hot_synth_task(int tid, int nth, void *varg)
+{
+    pywfs_hot_arg_t *ha    = (pywfs_hot_arg_t *) varg;
+    const int        n_vec = ha->n_pup_pad / 16;
+    const int        v0    = (tid * n_vec) / nth;
+    const int        v1    = ((tid + 1) * n_vec) / nth;
+    const int        c0    = v0 * 16;
+    const int        c1    = v1 * 16;
+    if (c0 >= c1)
+    {
+        return;
+    }
+#if defined(__AVX512F__)
+    /* Register-tiled 64-float blocks: load phi_prev once, accumulate all active modes in ZMM,
+     * store phi_out once (eliminates repeated phi_out load/store round-trips). */
+    const __m512 vg = _mm512_set1_ps(ha->gamma);
+    int          c  = c0;
+    for (; c + 64 <= c1; c += 64)
+    {
+        __m512 a0 = _mm512_mul_ps(vg, _mm512_load_ps(ha->phi_prev + c + 0));
+        __m512 a1 = _mm512_mul_ps(vg, _mm512_load_ps(ha->phi_prev + c + 16));
+        __m512 a2 = _mm512_mul_ps(vg, _mm512_load_ps(ha->phi_prev + c + 32));
+        __m512 a3 = _mm512_mul_ps(vg, _mm512_load_ps(ha->phi_prev + c + 48));
+        for (int m = 0; m < ha->n_modes; m++)
+        {
+            float dcm = ha->dc[m];
+            if (fabsf(dcm) < 1e-7f)
+            {
+                continue;
+            }
+            const __m512 vc  = _mm512_set1_ps(dcm);
+            const float *row = ha->m2p + (size_t) m * (size_t) ha->n_pup_pad + c;
+            a0               = _mm512_fmadd_ps(vc, _mm512_load_ps(row + 0), a0);
+            a1               = _mm512_fmadd_ps(vc, _mm512_load_ps(row + 16), a1);
+            a2               = _mm512_fmadd_ps(vc, _mm512_load_ps(row + 32), a2);
+            a3               = _mm512_fmadd_ps(vc, _mm512_load_ps(row + 48), a3);
+        }
+        _mm512_store_ps(ha->phi_out + c + 0, a0);
+        _mm512_store_ps(ha->phi_out + c + 16, a1);
+        _mm512_store_ps(ha->phi_out + c + 32, a2);
+        _mm512_store_ps(ha->phi_out + c + 48, a3);
+    }
+    for (; c < c1; c += 16)
+    {
+        __m512 a0 = _mm512_mul_ps(vg, _mm512_load_ps(ha->phi_prev + c));
+        for (int m = 0; m < ha->n_modes; m++)
+        {
+            float dcm = ha->dc[m];
+            if (fabsf(dcm) < 1e-7f)
+            {
+                continue;
+            }
+            const float *row = ha->m2p + (size_t) m * (size_t) ha->n_pup_pad + c;
+            a0               = _mm512_fmadd_ps(_mm512_set1_ps(dcm), _mm512_load_ps(row), a0);
+        }
+        _mm512_store_ps(ha->phi_out + c, a0);
+    }
+#else
+    for (int c = c0; c < c1; c++)
+    {
+        ha->phi_out[c] = ha->gamma * ha->phi_prev[c];
+    }
+    for (int m = 0; m < ha->n_modes; m++)
+    {
+        float dcm = ha->dc[m];
+        if (fabsf(dcm) < 1e-7f)
+        {
+            continue;
+        }
+        const float *row = ha->m2p + (size_t) m * (size_t) ha->n_pup_pad;
+        for (int c = c0; c < c1; c++)
+        {
+            ha->phi_out[c] += dcm * row[c];
+        }
+    }
+#endif
+}
+
+static inline void pywfs_ring_interp(
+    const float *ring,
+    uint64_t     cnt,
+    int          n_mode,
+    float        lat_fr,
+    float       *out)
+{
+    if (cnt == 0u)
+    {
+        memset(out, 0, (size_t) n_mode * sizeof(float));
+        return;
+    }
+    float d = lat_fr;
+    if (d < 0.0f) d = 0.0f;
+    if (d > (float) (PYWFS_FFT_RING_LEN - 2)) d = (float) (PYWFS_FFT_RING_LEN - 2);
+    int          d0    = (int) floorf(d);
+    float        frac  = d - (float) d0;
+    int          max_d = (cnt > (uint64_t) PYWFS_FFT_RING_LEN) ? (PYWFS_FFT_RING_LEN - 1)
+                                                               : (int) (cnt - 1u);
+    int          i0    = (d0 <= max_d) ? d0 : max_d;
+    int          i1    = (d0 + 1 <= max_d) ? (d0 + 1) : max_d;
+    int          s0    = (int) ((cnt - 1u - (uint64_t) i0) % PYWFS_FFT_RING_LEN);
+    int          s1    = (int) ((cnt - 1u - (uint64_t) i1) % PYWFS_FFT_RING_LEN);
+    const float *r0    = ring + (size_t) s0 * (size_t) n_mode;
+    const float *r1    = ring + (size_t) s1 * (size_t) n_mode;
+    float        w0    = 1.0f - frac;
+    for (int m = 0; m < n_mode; m++)
+    {
+        out[m] = w0 * r0[m] + frac * r1[m];
+    }
+}
+
+void pywfs_fft_solve_frame_ex(
+    pywfs_fft_ctx_t         *ctx,
+    const float             *Y_fine_2d,
+    const float             *dm_modes_cur, /* NULL or [n_mode] */
+    const float             *pf_modes_cur, /* NULL or [n_mode] */
+    const float             *pf_stat_cur,  /* NULL or [n_mode] */
+    const pywfs_solve_cfg_t *cfg,
+    float                   *out_mval_wfs, /* [n_mode] */
+    float                   *out_recgain,  /* NULL or [n_mode] */
+    float                   *out_recvar,   /* NULL or [n_mode] */
+    pywfs_solve_stats_t     *stats_out)
+{
+    const int nth     = ctx->pool.nthreads;
+    /* Keep 2D FFT transposes within a single 8-core CCD (avoids cross-CCD coherence traffic on
+     * 16-thread ELT grids while letting GEMV/R_null span all `nth` threads across 2 CCDs' L3). */
+    const int nth_fft = (nth > 8) ? 8 : nth;
+    const int nm      = ctx->n_mode;
+    const int use_rnull = (cfg->reg_mode == 1 && ctx->rnull.active) ? 1 : 0;
+    float     flux_f;
+    pywfs_level_pack_y_mt(&ctx->pool, nth_fft, &ctx->fine, Y_fine_2d, &flux_f);
+
+    /* Causal detector-flux conservation (compensates ~3-4% aberrated spill outside M_foc) */
+    if (!ctx->has_prev || ctx->flux_trans_ema < 0.80f || ctx->flux_trans_ema > 1.10f)
+    {
+        ctx->flux_trans_ema = 1.0f;
+    }
+    float flux_eff = (cfg->flux_conserve != 0) ? (flux_f / ctx->flux_trans_ema) : flux_f;
+
+    /* Record DM & EOF snapshots in circular history ring */
+    int slot = (int) (ctx->ring_cnt % PYWFS_FFT_RING_LEN);
+    if (dm_modes_cur != NULL)
+    {
+        memcpy(ctx->dm_ring + (size_t) slot * (size_t) nm, dm_modes_cur, (size_t) nm * sizeof(float));
+    }
+    else
+    {
+        memset(ctx->dm_ring + (size_t) slot * (size_t) nm, 0, (size_t) nm * sizeof(float));
+    }
+    if (pf_modes_cur != NULL)
+    {
+        memcpy(ctx->pf_ring + (size_t) slot * (size_t) nm, pf_modes_cur, (size_t) nm * sizeof(float));
+    }
+    else
+    {
+        memset(ctx->pf_ring + (size_t) slot * (size_t) nm, 0, (size_t) nm * sizeof(float));
+    }
+    ctx->ring_cnt++;
+
+    float ring_lag = cfg->lat_fr - 1.0f;
+    if (ring_lag < 0.0f)
+    {
+        ring_lag = 0.0f;
+    }
+    pywfs_ring_interp(ctx->dm_ring, ctx->ring_cnt, nm, ring_lag, ctx->dm_del_cur);
+    pywfs_ring_interp(ctx->pf_ring, ctx->ring_cnt, nm, ring_lag, ctx->pf_del_cur);
+    const float *dm_del = ctx->dm_del_cur;
+    const float *pf_del = ctx->pf_del_cur;
+
+    pywfs_pool_begin_frame(&ctx->pool);
+    ctx->fine.do_unwrap = 1;
+    if (ctx->has_coarse)
+    {
+        ctx->coarse.do_unwrap = 1;
+    }
+
+    float n_lit_w         = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                                ? ctx->rnull.n_det_lit
+                                : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+    float i_bar_w         = flux_f / n_lit_w;
+    int   do_cold         = (cfg->hotstart_mode == 0 || !ctx->has_prev || i_bar_w < 0.5f);
+    int   instant_alpha   = (!ctx->has_prev || cfg->alpha_ema_rate >= 0.999f);
+    int   solve_amp       = (cfg->solve_amp != 0) ? 1 : 0;
+    float lam_lap_amp     = (cfg->lam_lap_amp > 0.0f) ? cfg->lam_lap_amp : 30.0f;
+    float lam_l2_amp      = (cfg->lam_l2_amp > 0.0f) ? cfg->lam_l2_amp : 8.0f;
+    float gamma_amp       = (cfg->gamma_amp > 0.0f) ? cfg->gamma_amp : 0.95f;
+    float ph_per_pup_f    = flux_eff / (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1);
+    float ron2_phys       = cfg->ron_e * cfg->ron_e;
+    /* Exact bright-star flux normalization for GN solver conditioning:
+     * The PyWFS forward model is strictly homogeneous of degree 1 in flux. Once the mean
+     * illuminated pixel flux exceeds 2 * max(1, ron^2 + 0.25) (fully photon-noise-dominated
+     * on any detector), rescaling the packed detector frames (fine.Y_col, coarse.Y_col) and
+     * solver flux down to that dimensionless ceiling preserves full realized photon SNR while
+     * keeping pixel weighting, coarse/fine regularization, halo alpha estimation, and phase
+     * unwrapping strictly flux-scale-invariant across arbitrary bright magnitudes.
+     * True physical flux_f and cfg->ron_e remain untouched for wfsRecVar / wfsRecGain. */
+    float i_bar_cap       = 2.0f * ((ron2_phys + 0.25f > 1.0f) ? (ron2_phys + 0.25f) : 1.0f);
+    float bright_sc       = (i_bar_w > i_bar_cap) ? (i_bar_cap / i_bar_w) : 1.0f;
+    float flux_sol        = flux_eff * bright_sc;
+    float ph_per_pup_sol  = ph_per_pup_f * bright_sc;
+    float i_bar_sol       = i_bar_w * bright_sc;
+    if (bright_sc < 1.0f)
+    {
+        const int n_y_fine = ctx->fine.n_strips * ctx->fine.N * 16;
+        for (int p = 0; p < n_y_fine; p++)
+        {
+            ctx->fine.Y_col[p] *= bright_sc;
+        }
+    }
+    float fscale_f        = (ph_per_pup_sol > 6.0f) ? sqrtf(ph_per_pup_sol / 6.0f) : 1.0f;
+    float lam_null        = ((cfg->lam_null >= 0.0f) ? cfg->lam_null : 0.35f) * fscale_f;
+    float lam_l2_base     = (cfg->lam_l2 > 0.0f && cfg->lam_l2 < 0.005f) ? cfg->lam_l2 : 0.002f;
+    float lam_l2_rnull    = lam_l2_base * fscale_f;
+    float chi2_pred       = 0.0f;
+    float chi2_final      = 0.0f;
+    float alpha_cur       = (cfg->use_alpha && ctx->has_prev) ? ctx->alpha_ema : 0.0f;
+    int   alpha_est_valid = 0;
+
+    /* Compute optional faint-star modal safety floor + live wfsRecGain / wfsRecVar */
+    const float *lam_mod_ptr = NULL;
+    if (use_rnull)
+    {
+        int floor_on = pywfs_rnull_compute_modal_floor(&ctx->rnull, flux_f, 1.0f - alpha_cur,
+                                                       cfg->ron_e, lam_l2_rnull / bright_sc,
+                                                       cfg->faint_noise_max_rad);
+        if (floor_on) lam_mod_ptr = ctx->rnull.lam_mod;
+    }
+
+    if (!solve_amp)
+    {
+        if (ctx->fine.ep_use_chi)
+        {
+            memset(ctx->fine.chi, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+            if (ctx->chi_prev != NULL)
+            {
+                memset(ctx->chi_prev, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+            }
+            ctx->fine.ep_use_chi = 0;
+        }
+    }
+
+    if (!do_cold)
+    {
+        int n_hot = (ctx->n_mode_hot < nm) ? ctx->n_mode_hot : nm;
+        int use_modal_delta = 0;
+        if (cfg->hotstart_mode == 1 && dm_modes_cur != NULL)
+        {
+            for (int m = 0; m < n_hot; m++)
+            {
+                ctx->delta_c[m] = dm_del[m] - ctx->dm_del_prev[m];
+            }
+            use_modal_delta = 1;
+        }
+        else if (cfg->hotstart_mode == 2 && dm_modes_cur != NULL && pf_modes_cur != NULL &&
+                 cfg->eof_beta > 0.0f)
+        {
+            /* Only apply DM + EOF step on modes where EOF is active (st > 0); otherwise fall
+             * back cleanly to pure temporal warm-start (avoids naked uncancelled d_dm shock). */
+            for (int m = 0; m < n_hot; m++)
+            {
+                float st = (pf_stat_cur != NULL) ? pf_stat_cur[m] : 1.0f;
+                if (st < 0.0f) st = 0.0f;
+                if (st > 1.0f) st = 1.0f;
+                float d_dm = dm_del[m] - ctx->dm_del_prev[m];
+                float d_pf = cfg->eof_beta * (pf_del[m] - ctx->pf_del_prev[m]);
+                ctx->delta_c[m] = st * (d_dm + d_pf);
+            }
+            use_modal_delta = 1;
+        }
+        const float *ws_src = ctx->phi_prev;
+        if (use_rnull && cfg->ws_ema > 0.0f && ctx->rnull.phi_ema != NULL)
+        {
+            float a = cfg->ws_ema;
+            if (a > 1.0f) a = 1.0f;
+            for (int p = 0; p < ctx->fine.n_pup; p++)
+            {
+                ctx->rnull.ws_tmp[p] = (1.0f - a) * ctx->phi_prev[p] + a * ctx->rnull.phi_ema[p];
+            }
+            for (int p = ctx->fine.n_pup; p < ctx->fine.n_pup_pad; p++) ctx->rnull.ws_tmp[p] = 0.0f;
+            ws_src = ctx->rnull.ws_tmp;
+        }
+        if (use_modal_delta)
+        {
+            pywfs_hot_arg_t ha;
+            ha.m2p       = ctx->m2p;
+            ha.dc        = ctx->delta_c;
+            ha.phi_prev  = ws_src;
+            ha.phi_out   = ctx->fine.phi;
+            ha.gamma     = cfg->gamma;
+            ha.n_modes   = n_hot;
+            ha.n_pup     = ctx->fine.n_pup;
+            ha.n_pup_pad = ctx->fine.n_pup_pad;
+            pywfs_pool_run(&ctx->pool, nth_fft, pywfs_hot_synth_task, &ha);
+        }
+        else
+        {
+            for (int p = 0; p < ctx->fine.n_pup; p++)
+            {
+                ctx->fine.phi[p] = cfg->gamma * ws_src[p];
+            }
+            for (int p = ctx->fine.n_pup; p < ctx->fine.n_pup_pad; p++)
+            {
+                ctx->fine.phi[p] = 0.0f;
+            }
+        }
+
+        /* Branch-safe warm-start conditioning on phi_init ONLY (eliminates +-2pi wrap ratchet) */
+        if (use_rnull && ctx->rnull.ws_tmp != NULL)
+        {
+            int n_jac = (cfg->ws_jacobi >= 0) ? cfg->ws_jacobi : 2;
+            pywfs_branch_safe_warmstart(&ctx->fine, ctx->fine.phi, ctx->rnull.ws_tmp, n_jac);
+        }
+
+        double msum = 0.0;
+        for (int p = 0; p < ctx->fine.n_pup; p++)
+        {
+            msum += (double) ctx->fine.phi[p];
+        }
+        float mp = (float) (msum / (double) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+        for (int p = 0; p < ctx->fine.n_pup; p++)
+        {
+            float v = ctx->fine.phi[p] - mp;
+            if (v > 12.0f) v = 12.0f;
+            if (v < -12.0f) v = -12.0f;
+            ctx->fine.phi[p] = v;
+        }
+
+        /* Temporal hot-start of log-amplitude chi (gentle decay + beam-power conservation) */
+        ctx->fine.ep_use_chi = solve_amp;
+        if (solve_amp)
+        {
+            if (ctx->chi_prev != NULL)
+            {
+                const int n_pup = ctx->fine.n_pup;
+                double    e1    = 0.0;
+#if defined(__AVX512F__)
+                const __m512 vga  = _mm512_set1_ps(gamma_amp);
+                const __m512 vhi  = _mm512_set1_ps(1.2f);
+                const __m512 vlo  = _mm512_set1_ps(-1.2f);
+                const __m512 vtwo = _mm512_set1_ps(2.0f);
+                __m512       ve1  = _mm512_setzero_ps();
+                for (int p = 0; p < ctx->fine.n_pup_pad; p += 16)
+                {
+                    __m512 cv = _mm512_min_ps(
+                        vhi, _mm512_max_ps(vlo, _mm512_mul_ps(vga, _mm512_load_ps(ctx->chi_prev + p))));
+                    _mm512_store_ps(ctx->fine.chi + p, cv);
+                    ve1 = _mm512_fmadd_ps(_mm512_load_ps(ctx->fine.pup_amp2 + p),
+                                          pywfs_avx512_exp_ps(_mm512_mul_ps(vtwo, cv)), ve1);
+                }
+                e1 = (double) _mm512_reduce_add_ps(ve1);
+                float  dchi = (e1 > 1e-12) ? (-0.5f * (float) log(e1 / ctx->fine.pup_amp2_sum)) : 0.0f;
+                __m512 vdc  = _mm512_set1_ps(dchi);
+                for (int p = 0; p < ctx->fine.n_pup_pad; p += 16)
+                {
+                    __m512 cv = _mm512_min_ps(
+                        vhi, _mm512_max_ps(vlo, _mm512_add_ps(_mm512_load_ps(ctx->fine.chi + p), vdc)));
+                    _mm512_store_ps(ctx->fine.chi + p, cv);
+                }
+                for (int p = n_pup; p < ctx->fine.n_pup_pad; p++)
+                {
+                    ctx->fine.chi[p] = 0.0f;
+                }
+#else
+                for (int p = 0; p < n_pup; p++)
+                {
+                    float c = gamma_amp * ctx->chi_prev[p];
+                    if (c > 1.2f) c = 1.2f;
+                    if (c < -1.2f) c = -1.2f;
+                    ctx->fine.chi[p] = c;
+                    e1 += (double) ctx->fine.pup_amp2[p] * exp(2.0 * (double) c);
+                }
+                float dchi =
+                    (e1 > 1e-12) ? (-0.5f * (float) log(e1 / ctx->fine.pup_amp2_sum)) : 0.0f;
+                for (int p = 0; p < n_pup; p++)
+                {
+                    float c = ctx->fine.chi[p] + dchi;
+                    if (c > 1.2f) c = 1.2f;
+                    if (c < -1.2f) c = -1.2f;
+                    ctx->fine.chi[p] = c;
+                }
+#endif
+            }
+            else
+            {
+                memset(ctx->fine.chi, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+            }
+        }
+
+        int reuse_tag = 1;
+#if defined(__AVX512F__)
+        if (!ctx->fine.use_fftw && ctx->fine.lap_is_4nbr)
+        {
+            memset(ctx->fine.phi_2d, 0, (size_t) ctx->fine.wf_size * sizeof(float));
+            for (int p = 0; p < ctx->fine.n_pup; p++)
+            {
+                ctx->fine.phi_2d[ctx->fine.pup_2d_i[p]] = ctx->fine.phi[p];
+            }
+            if (solve_amp)
+            {
+                memset(ctx->fine.chi_2d, 0, (size_t) ctx->fine.wf_size * sizeof(float));
+                for (int p = 0; p < ctx->fine.n_pup; p++)
+                {
+                    ctx->fine.chi_2d[ctx->fine.pup_2d_i[p]] = ctx->fine.chi[p];
+                }
+            }
+            pywfs_pool_run(&ctx->pool, nth_fft, pywfs_build_ep_2d_task, &ctx->fine);
+            pywfs_level_run_prop_ex(&ctx->pool, nth_fft, &ctx->fine, 0, 1, flux_sol, alpha_cur,
+                                    ron2_phys, 0.25f, NULL, NULL);
+            reuse_tag = 2;
+        }
+        else
+#endif
+        {
+            pywfs_level_build_ep(&ctx->fine);
+            pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, flux_sol, alpha_cur,
+                                 ron2_phys, 0.25f, NULL, NULL);
+        }
+        if (cfg->use_alpha && instant_alpha && ctx->fine.has_i_inc)
+        {
+            pywfs_level_update_alpha(&ctx->fine, flux_sol, ron2_phys, 0.25f, 0.85f,
+                                     &alpha_cur);
+        }
+        chi2_pred = pywfs_level_compute_chi2(&ctx->fine, ron2_phys, 0.25f);
+
+        float n_lit_c = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                            ? ctx->rnull.n_det_lit
+                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+        float i_bar_c     = (flux_f * bright_sc) / n_lit_c;
+        float c2_cold_eff = (cfg->chi2_cold_thr > 1.0f)
+                                ? (1.0f + (cfg->chi2_cold_thr - 1.0f) * (1.0f + 0.55f * i_bar_c))
+                                : cfg->chi2_cold_thr;
+
+        if (cfg->chi2_cold_thr > 0.0f && chi2_pred > c2_cold_eff)
+        {
+            do_cold = 1;
+        }
+        else
+        {
+            int check_post = (cfg->chi2_cold_thr > 0.0f && chi2_pred > 0.7f * c2_cold_eff);
+            if (use_rnull)
+            {
+                pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine,
+                                     &ctx->rnull, flux_sol, cfg->ron_e, lam_null, lam_l2_rnull,
+                                     lam_mod_ptr, cfg->n_gn_rti, cfg->n_cg_rti, reuse_tag,
+                                     cfg->use_alpha, instant_alpha, &alpha_cur,
+                                     check_post ? &chi2_final : NULL, solve_amp, 0, lam_lap_amp,
+                                     lam_l2_amp);
+            }
+            else
+            {
+                pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
+                                     cfg->lam_lap, cfg->lam_l2, cfg->n_gn_rti, cfg->n_cg_rti,
+                                     reuse_tag, cfg->use_alpha, instant_alpha, &alpha_cur,
+                                     check_post ? &chi2_final : NULL, solve_amp, 0, lam_lap_amp,
+                                     lam_l2_amp);
+            }
+            if (!check_post)
+            {
+                chi2_final = chi2_pred;
+            }
+            alpha_est_valid       = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_c));
+            float post_rescue_thr = 0.85f * c2_cold_eff;
+            if (post_rescue_thr < 2.2f) post_rescue_thr = 2.2f;
+            if (check_post && chi2_final > post_rescue_thr)
+            {
+                do_cold = 1;
+            }
+        }
+    }
+
+    if (do_cold)
+    {
+        if (instant_alpha)
+        {
+            alpha_cur = 0.0f;
+        }
+        if (ctx->has_coarse && cfg->n_gn_c > 0)
+        {
+            int nth_c = (nth_fft > ctx->coarse.n_strips) ? ctx->coarse.n_strips : nth_fft;
+            if (ctx->coarse.N <= 80 && nth_c > 4)
+            {
+                nth_c = 4;
+            }
+            if (nth_c < 1) nth_c = 1;
+
+            float flux_c;
+            float alpha_c = (cfg->use_alpha && ctx->coarse.has_i_inc) ? alpha_cur : 0.0f;
+            pywfs_level_pack_y_bin2_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d, ctx->fine.N,
+                                       &flux_c);
+            if (bright_sc < 1.0f)
+            {
+                const int n_y_c = ctx->coarse.n_strips * ctx->coarse.N * 16;
+                for (int p = 0; p < n_y_c; p++)
+                {
+                    ctx->coarse.Y_col[p] *= bright_sc;
+                }
+                flux_c *= bright_sc;
+            }
+            float ph_per_pup_c =
+                flux_c / (float) (ctx->coarse.n_pup > 0 ? ctx->coarse.n_pup : 1);
+            float fscale_c = (ph_per_pup_c > 22.0f) ? (ph_per_pup_c / 22.0f) : 1.0f;
+            float lam_c    = (use_rnull ? 1.5f : (cfg->lam_lap * 1.5f)) * fscale_c;
+            memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
+            pywfs_level_solve_ex(&ctx->pool, nth_c, &ctx->coarse, flux_c, 2.0f * cfg->ron_e,
+                                 lam_c, cfg->lam_l2 * fscale_c, cfg->n_gn_c, cfg->n_cg_c, 0,
+                                 cfg->use_alpha, instant_alpha, &alpha_c, NULL, 0, 0, lam_lap_amp,
+                                 lam_l2_amp);
+            pywfs_prolong_c2f(ctx, &ctx->fine);
+            pywfs_level_unwrap_compact(&ctx->fine, ctx->fine.phi);
+        }
+        else
+        {
+            memset(ctx->fine.phi, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+        }
+        memset(ctx->fine.chi, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+        int skip_amp0 = (solve_amp && cfg->n_gn_f_cold >= 2) ? 1 : 0;
+        if (use_rnull)
+        {
+            pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine, &ctx->rnull,
+                                 flux_sol, cfg->ron_e, lam_null, lam_l2_rnull, lam_mod_ptr,
+                                 cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0, cfg->use_alpha,
+                                 instant_alpha, &alpha_cur, &chi2_final, solve_amp, skip_amp0,
+                                 lam_lap_amp, lam_l2_amp);
+        }
+        else
+        {
+            pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
+                                 cfg->lam_lap, cfg->lam_l2, cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0,
+                                 cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final, solve_amp,
+                                 skip_amp0, lam_lap_amp, lam_l2_amp);
+        }
+        alpha_est_valid = (chi2_final < 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol));
+    }
+
+    /* Update causal detector-flux transmission EMA (zero extra FFTs!) */
+    if (cfg->flux_conserve != 0 && flux_sol > 10.0f)
+    {
+        float ih_sum = pywfs_level_ihat_sum(&ctx->fine);
+        float t_inst = ih_sum / flux_sol;
+        if (isfinite(t_inst) && t_inst >= 0.85f && t_inst <= 1.05f)
+        {
+            ctx->flux_trans_ema =
+                (!ctx->has_prev || do_cold) ? t_inst : (0.90f * ctx->flux_trans_ema + 0.10f * t_inst);
+        }
+    }
+    else
+    {
+        ctx->flux_trans_ema = 1.0f;
+    }
+
+    /* Causal temporal EMA update of incoherent super-Nyquist halo alpha */
+    if (cfg->use_alpha && ctx->fine.has_i_inc)
+    {
+        if (instant_alpha)
+        {
+            float c2_inst_max = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol);
+            ctx->alpha_ema    = (chi2_final < c2_inst_max) ? alpha_cur : 0.0f;
+        }
+        else if (alpha_est_valid && cfg->alpha_ema_rate > 0.0f)
+        {
+            float a_inst = pywfs_level_est_alpha(&ctx->fine, flux_sol, 0.80f);
+            ctx->alpha_ema += cfg->alpha_ema_rate * (a_inst - ctx->alpha_ema);
+            alpha_cur = ctx->alpha_ema;
+        }
+    }
+    else
+    {
+        ctx->alpha_ema = 0.0f;
+        alpha_cur      = 0.0f;
+    }
+
+    /* Project fine pupil phase -> DM control modes: out_mval_wfs = p2m @ phi */
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+    if (cfg->gemv_prec == 2 && ctx->has_bf16)
+    {
+        const int np_pad = ctx->fine.n_pup_pad;
+        for (int p = 0; p < np_pad; p += 32)
+        {
+            __m512   v0 = _mm512_load_ps(ctx->fine.phi + p);
+            __m512   v1 = _mm512_load_ps(ctx->fine.phi + p + 16);
+            __m512bh b  = _mm512_cvtne2ps_pbh(v1, v0);
+            _mm512_store_si512((void *) (ctx->phi_bf16 + p), (__m512i) b);
+        }
+        pywfs_gemv_bf16_arg_t gba = { ctx->p2m_bf16, ctx->phi_bf16, out_mval_wfs, nm, np_pad };
+        pywfs_pool_run(&ctx->pool, nth, pywfs_gemv_bf16_task, &gba);
+    }
+    else
+#endif
+#if defined(__AVX512F__)
+    if (cfg->gemv_prec >= 1 && ctx->has_f16)
+    {
+        pywfs_gemv_f16_arg_t gfa = { ctx->p2m_f16, ctx->p2m_f16_scale, ctx->fine.phi, out_mval_wfs,
+                                     nm, ctx->fine.n_pup_pad };
+        pywfs_pool_run(&ctx->pool, nth, pywfs_gemv_f16_task, &gfa);
+    }
+    else
+#endif
+    {
+        pywfs_gemv_arg_t ga = { ctx->p2m, ctx->fine.phi, out_mval_wfs, nm, ctx->fine.n_pup_pad };
+        pywfs_pool_run(&ctx->pool, nth, pywfs_gemv_task, &ga);
+    }
+
+    pywfs_pool_end_frame(&ctx->pool);
+
+    /* Publish optional live wfsRecGain & wfsRecVar telemetry vectors */
+    float rg_med = 1.0f;
+    if (use_rnull)
+    {
+        if (out_recgain != NULL)
+        {
+            memcpy(out_recgain, ctx->rnull.recgain, (size_t) nm * sizeof(float));
+        }
+        if (out_recvar != NULL)
+        {
+            memcpy(out_recvar, ctx->rnull.recvar, (size_t) nm * sizeof(float));
+        }
+        rg_med = ctx->rnull.recgain[nm / 2];
+    }
+    else
+    {
+        if (out_recgain != NULL)
+        {
+            for (int m = 0; m < nm; m++) out_recgain[m] = 1.0f;
+        }
+        if (out_recvar != NULL)
+        {
+            memset(out_recvar, 0, (size_t) nm * sizeof(float));
+        }
+    }
+
+    /* Open-loop / severe-shock acquisition guard (flux- and RMS-gated so bright stars
+     * never silently blind high-order PSOL/EOF feedback during closed-loop gusts). */
+    if (do_cold && chi2_final > 6.0f)
+    {
+        double s2_g = 0.0;
+        for (int p = 0; p < ctx->fine.n_pup; p++)
+        {
+            double v = (double) ctx->fine.phi[p];
+            s2_g += v * v;
+        }
+        float phi_rms_g =
+            (ctx->fine.n_pup > 0) ? (float) sqrt(s2_g / (double) ctx->fine.n_pup) : 0.0f;
+        float n_lit_g = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                            ? ctx->rnull.n_det_lit
+                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+        float i_bar_g = flux_f / n_lit_g;
+        float c2_thr  = 1.0f + 5.0f * (1.0f + 0.35f * i_bar_g);
+        if (chi2_final > c2_thr && phi_rms_g > 1.5f)
+        {
+            float severity = (chi2_final - c2_thr) * 0.20f;
+            if (severity > 0.70f)
+            {
+                severity = 0.70f;
+            }
+            for (int m = 0; m < nm; m++)
+            {
+                float rm = (float) m * (1.0f / 64.0f);
+                float lp = 1.0f / (1.0f + rm * rm);
+                out_mval_wfs[m] *= (1.0f - severity) + severity * lp;
+            }
+        }
+    }
+
+    /* Update temporal state */
+    memcpy(ctx->phi_prev, ctx->fine.phi, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+    if (use_rnull && ctx->rnull.phi_ema != NULL)
+    {
+        if (!ctx->has_prev || do_cold)
+        {
+            memcpy(ctx->rnull.phi_ema, ctx->fine.phi, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+        }
+        else
+        {
+            for (int p = 0; p < ctx->fine.n_pup; p++)
+            {
+                ctx->rnull.phi_ema[p] = 0.5f * ctx->rnull.phi_ema[p] + 0.5f * ctx->fine.phi[p];
+            }
+        }
+    }
+    if (ctx->chi_prev != NULL)
+    {
+        if (solve_amp)
+        {
+            memcpy(ctx->chi_prev, ctx->fine.chi, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+        }
+        else
+        {
+            memset(ctx->chi_prev, 0, (size_t) ctx->fine.n_pup_pad * sizeof(float));
+        }
+    }
+    memcpy(ctx->dm_del_prev, dm_del, (size_t) nm * sizeof(float));
+    memcpy(ctx->pf_del_prev, pf_del, (size_t) nm * sizeof(float));
+    ctx->has_prev = 1;
+
+    if (stats_out != NULL)
+    {
+        double s2 = 0.0;
+        double c2 = 0.0;
+        for (int p = 0; p < ctx->fine.n_pup; p++)
+        {
+            double v = (double) ctx->fine.phi[p];
+            s2 += v * v;
+            if (solve_amp)
+            {
+                double c = (double) ctx->fine.chi[p];
+                c2 += c * c;
+            }
+        }
+        double inv_n           = 1.0 / (double) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1);
+        stats_out->used_cold   = do_cold;
+        stats_out->chi2_pred   = chi2_pred;
+        stats_out->chi2_final  = chi2_final;
+        stats_out->rms_rad     = (float) sqrt(s2 * inv_n);
+        stats_out->scint_rms   = solve_amp ? (float) sqrt(c2 * inv_n) : 0.0f;
+        stats_out->flux_ph     = flux_f;
+        stats_out->coh_sr      = 1.0f - alpha_cur;
+        stats_out->recgain_med = rg_med;
+    }
+}
