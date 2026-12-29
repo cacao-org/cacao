@@ -9,6 +9,8 @@ set(PYRWFS_CORE_SOURCES
     pyrwfs_detect_align.c
     pyrwfs_detect_xcov.c
     pyrwfs_detect_cube.c
+    pyrwfs_detect_cube_coarse.c
+    pyrwfs_detect_cube_refine.c
     pyrwfs_pupreg.c
     pyrwfs_tlm_engine.c)
 
