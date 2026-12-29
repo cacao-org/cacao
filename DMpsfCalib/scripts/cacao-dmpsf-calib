@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# End-to-end Phase-1 DM calibration from synchronized DM & PSF telemetry.
+# Supports re-running with --refine (or existing --outcaldir) to iteratively refine the solution.
+
+set -euo pipefail
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") --dm <stream> --psf <stream> --lambda <um> --out <caldir> [options]
+
+Required:
+  --dm <stream>         Target additive DM command SHM stream (e.g. dm01disp05)
+  --psf <stream>        Focal-plane PSF camera SHM stream (e.g. csim_fpcam)
+  --lambda <um>         Camera effective wavelength [um] (e.g. 1.65)
+  --out <caldir>        Output calibration bundle directory
+
+Options:
+  --tlmdir <dir>        Telemetry output dir (default: <caldir>/tlm_pass_N)
+  --dmtot <stream>      Optional combined DM readback stream
+  --dark <fits>         Optional 2D camera dark FITS
+  --wait-ms <ms>        Settling wait time per DM probe [ms] (default: 50)
+  --n-discard <N>       Transition frames discarded after wait (default: 2)
+  --n-avg <N>           Settled PSF frames averaged per probe (default: 4)
+  --bw-frac <f>         Fractional camera bandpass dlambda/lambda (default: 0.0)
+  --refl-factor <r>     OPD-to-mechanical stroke ratio (default: 2.0)
+  --dm-sign <+-1>       DM phase polarity sign (default: -1.0)
+  --os-per-act <K>      Oversampled WF pixels per DM actuator (0=auto >=4)
+  --if-model <0..3>     IF model: 0=aniso-Gauss, 1=super-Gauss, 2=biharm, 3=nonparam
+  --refine              Warm-start and refine existing bundle in --out (in-place)
+  --refine-mode <0|1>   0=cumulative multi-session (default), 1=Fisher-prior warm-start
+  --flatten-ncpa        Opt-in: pre-flatten static NCPA on DM during refinement pass
+  --target-err          Add targeted extra probes on highest-uncertainty actuators
+  --sat-thresh <val>    Camera saturation warning threshold (0 = disabled)
+  --solve-only <dir>    Skip acquisition; solve directly from existing telemetry dir
+  -h, --help            Show this help message
+EOF
+}
+
+STREAM_DM=""
+STREAM_DMTOT=""
+STREAM_PSF=""
+DARK_FITS=""
+LAMBDA_UM=""
+OUT_CALDIR=""
+TLM_DIR=""
+SOLVE_ONLY=""
+WAIT_MS="50.0"
+N_DISCARD="2"
+N_AVG="4"
+BW_FRAC="0.0"
+REFL_FAC="2.0"
+DM_SIGN="-1.0"
+OS_PER_ACT="0"
+IF_MODEL="0"
+DO_REFINE=0
+REFINE_MODE="0"
+FLATTEN_NCPA="OFF"
+TARGET_ERR="OFF"
+SAT_THRESH="0.0"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dm)           STREAM_DM="$2"; shift 2 ;;
+        --dmtot)        STREAM_DMTOT="$2"; shift 2 ;;
+        --psf)          STREAM_PSF="$2"; shift 2 ;;
+        --dark)         DARK_FITS="$2"; shift 2 ;;
+        --lambda)       LAMBDA_UM="$2"; shift 2 ;;
+        --out)          OUT_CALDIR="$2"; shift 2 ;;
+        --tlmdir)       TLM_DIR="$2"; shift 2 ;;
+        --solve-only)   SOLVE_ONLY="$2"; shift 2 ;;
+        --wait-ms)      WAIT_MS="$2"; shift 2 ;;
+        --n-discard)    N_DISCARD="$2"; shift 2 ;;
+        --n-avg)        N_AVG="$2"; shift 2 ;;
+        --bw-frac)      BW_FRAC="$2"; shift 2 ;;
+        --refl-factor)  REFL_FAC="$2"; shift 2 ;;
+        --dm-sign)      DM_SIGN="$2"; shift 2 ;;
+        --os-per-act)   OS_PER_ACT="$2"; shift 2 ;;
+        --if-model)     IF_MODEL="$2"; shift 2 ;;
+        --refine)       DO_REFINE=1; shift ;;
+        --refine-mode)  REFINE_MODE="$2"; shift 2 ;;
+        --flatten-ncpa) FLATTEN_NCPA="ON"; shift ;;
+        --target-err)   TARGET_ERR="ON"; shift ;;
+        --sat-thresh)   SAT_THRESH="$2"; shift 2 ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    esac
+done
+
+if [[ -z "${LAMBDA_UM}" || -z "${OUT_CALDIR}" ]]; then
+    echo "ERROR: --lambda and --out are required" >&2
+    usage
+    exit 1
+fi
+
+# Locate dmpsf.bash helper for transparent short-path symlink handling
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../share/milk/commands.d/dmpsf.bash" ]]; then
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/../share/milk/commands.d/dmpsf.bash"
+elif [[ -n "${MILK_INSTALLDIR:-}" && -f "${MILK_INSTALLDIR}/share/milk/commands.d/dmpsf.bash" ]]; then
+    # shellcheck source=/dev/null
+    source "${MILK_INSTALLDIR}/share/milk/commands.d/dmpsf.bash"
+fi
+
+mkdir -p "${OUT_CALDIR}"
+
+IN_CALDIR=""
+PASS_NUM=1
+if [[ -f "${OUT_CALDIR}/cal_meta.json" ]]; then
+    if (( DO_REFINE == 1 )); then
+        IN_CALDIR="${OUT_CALDIR}"
+        PASS_NUM="$(grep -o '"pass_id":[[:space:]]*[0-9]*' "${OUT_CALDIR}/cal_meta.json" | awk -F: '{print $2+1}' || echo 2)"
+    fi
+fi
+
+if [[ -n "${SOLVE_ONLY}" ]]; then
+    TLM_DIR="${SOLVE_ONLY}"
+else
+    if [[ -z "${STREAM_DM}" || -z "${STREAM_PSF}" ]]; then
+        echo "ERROR: --dm and --psf are required unless --solve-only is given" >&2
+        exit 1
+    fi
+    if [[ -z "${TLM_DIR}" ]]; then
+        TLM_DIR="${OUT_CALDIR}/tlm_pass_$(printf '%04d' "${PASS_NUM}")"
+    fi
+    acq_args=(
+        ".streamdm=${STREAM_DM}"
+        ".streampsf=${STREAM_PSF}"
+        ".outdir=${TLM_DIR}"
+        ".lambda_um=${LAMBDA_UM}"
+        ".wait_ms=${WAIT_MS}"
+        ".n_discard=${N_DISCARD}"
+        ".n_avg=${N_AVG}"
+        ".flatten_ncpa=${FLATTEN_NCPA}"
+        ".target_err=${TARGET_ERR}"
+        ".sat_thresh=${SAT_THRESH}"
+    )
+    [[ -n "${STREAM_DMTOT}" ]] && acq_args+=(".streamdm_tot=${STREAM_DMTOT}")
+    [[ -n "${DARK_FITS}" ]]    && acq_args+=(".darkfits=${DARK_FITS}")
+    [[ -n "${IN_CALDIR}" ]]    && acq_args+=(".incaldir=${IN_CALDIR}")
+    dmpsf.acq "${acq_args[@]}"
+fi
+
+cal_args=(
+    ".tlmdir=${TLM_DIR}"
+    ".outcaldir=${OUT_CALDIR}"
+    ".lambda_um=${LAMBDA_UM}"
+    ".bw_frac=${BW_FRAC}"
+    ".refl_factor=${REFL_FAC}"
+    ".dm_sign=${DM_SIGN}"
+    ".os_per_act=${OS_PER_ACT}"
+    ".if_model=${IF_MODEL}"
+    ".refine_mode=${REFINE_MODE}"
+)
+[[ -n "${IN_CALDIR}" ]] && cal_args+=(".incaldir=${IN_CALDIR}")
+dmpsf.cal "${cal_args[@]}"

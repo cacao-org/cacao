@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# End-to-end Phase-2 stroboscopic DM vibration mapping from synchronized DM & PSF telemetry.
+# Supports Mode 2B (harmonic beat-frequency lock-in / incoherent speckle-excess via dmpsfstrobharm)
+# and Mode 2A (sub-frame step response reusing cacao-fpsexec-cacaoac-measdynresp), plus
+# coarse-to-fine resonance zoom refinement via --refine.
+
+set -euo pipefail
+
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") --caldir <dir> --dm <stream> --psf <stream> --out <vibdir> [options]
+
+Required:
+  --caldir <dir>        Phase-1 DMpsfCalib bundle directory
+  --dm <stream>         Target DM command SHM stream (e.g. dm00disp)
+  --psf <stream>        Focal-plane PSF camera SHM stream (e.g. csim_fpcam)
+  --out <vibdir>        Output Phase-2 vibration bundle directory
+
+Options:
+  --mode <harm|step>    Acquisition mode: harm (default, 2B lock-in) or step (2A measdynresp)
+  --trig <stream>       Optional fast clock SHM stream for deterministic lockstep timing
+  --inmodes <fits>      Optional 3D DM excitation modes FITS [dmx, dmy, N_m]
+  --dark <fits>         Optional 2D camera dark FITS
+  --cam-hz <Hz>         Known camera rate [Hz] (0 = auto-measure)
+  --dm-hz <Hz>          DM update / trigger rate [Hz] (default: 4000)
+  --texp-us <us>        Camera exposure width [us] (0 = 1e6 / cam_hz)
+  --fmin <Hz>           Minimum sweep frequency [Hz] (default: 100)
+  --fmax <Hz>           Maximum sweep frequency [Hz] (default: 2000)
+  --nfreq <N>           Frequencies per mode (default: 24)
+  --nwin <N>            Camera frames per (mode, freq) window (0=auto, default: 32)
+  --settle-fr <N>       Min settling frames discarded per freq step (default: 1)
+  --settle-ms <ms>      Physical DM ringdown settle time [ms] (default: 25)
+  --max-jitter-rad <r>  Auto-fallback to incoherent above this phase jitter [rad] (default: 0.5)
+  --no-atime            Disable hardware ImageStreamIO md->atime timestamp preference
+  --cam-sub <N>         Camera frame decimation stride >= 1 (default: 1)
+  --amp <val>           Excitation amplitude [DM cmd units] (default: 0.05)
+  --bias-mode <0|1|2>   0=auto(heterodyne/defoc), 1=defoc, 2=zero(incoherent)
+  --bias-defoc <val>    Defocus diversity coeff [cmd/act^2] (default: 0.025)
+  --n-automodes <N>     Auto Fourier spatial-frequency modes when --inmodes empty (default: 4)
+  --act-pitch-mm <mm>   Physical DM actuator pitch [mm] for thin-plate dispersion (default: 1.5)
+  --refine              Coarse-to-fine resonance zoom refining existing bundle in --out
+  --fit-only <dir>      Skip acquisition; fit directly from existing sweep dir
+  -h, --help            Show this help message
+EOF
+}
+
+CALDIR=""
+STREAM_DM=""
+STREAM_PSF=""
+TRIG_STREAM=""
+OUT_VIBDIR=""
+MODE="harm"
+INMODES=""
+DARK_FITS=""
+FIT_ONLY=""
+CAM_HZ="0.0"
+DM_HZ="4000.0"
+TEXP_US="0.0"
+FMIN_HZ="100.0"
+FMAX_HZ="2000.0"
+NFREQ="24"
+NWIN="32"
+SETTLE_FR="1"
+SETTLE_MS="25.0"
+MAX_JITTER_RAD="0.5"
+USE_ATIME="ON"
+CAM_SUB="1"
+AMP="0.05"
+BIAS_MODE="0"
+BIAS_DEFOC="0.025"
+N_AUTOMODES="4"
+ACT_PITCH_MM="1.5"
+DO_REFINE=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --caldir)       CALDIR="$2"; shift 2 ;;
+        --dm)           STREAM_DM="$2"; shift 2 ;;
+        --psf)          STREAM_PSF="$2"; shift 2 ;;
+        --trig)         TRIG_STREAM="$2"; shift 2 ;;
+        --out)          OUT_VIBDIR="$2"; shift 2 ;;
+        --mode)         MODE="$2"; shift 2 ;;
+        --inmodes)      INMODES="$2"; shift 2 ;;
+        --dark)         DARK_FITS="$2"; shift 2 ;;
+        --fit-only)     FIT_ONLY="$2"; shift 2 ;;
+        --cam-hz)       CAM_HZ="$2"; shift 2 ;;
+        --dm-hz)        DM_HZ="$2"; shift 2 ;;
+        --texp-us)      TEXP_US="$2"; shift 2 ;;
+        --fmin)         FMIN_HZ="$2"; shift 2 ;;
+        --fmax)         FMAX_HZ="$2"; shift 2 ;;
+        --nfreq)        NFREQ="$2"; shift 2 ;;
+        --nwin)           NWIN="$2"; shift 2 ;;
+        --settle-fr)      SETTLE_FR="$2"; shift 2 ;;
+        --settle-ms)      SETTLE_MS="$2"; shift 2 ;;
+        --max-jitter-rad) MAX_JITTER_RAD="$2"; shift 2 ;;
+        --no-atime)       USE_ATIME="OFF"; shift ;;
+        --cam-sub)        CAM_SUB="$2"; shift 2 ;;
+        --amp)          AMP="$2"; shift 2 ;;
+        --bias-mode)    BIAS_MODE="$2"; shift 2 ;;
+        --bias-defoc)   BIAS_DEFOC="$2"; shift 2 ;;
+        --n-automodes)  N_AUTOMODES="$2"; shift 2 ;;
+        --act-pitch-mm) ACT_PITCH_MM="$2"; shift 2 ;;
+        --refine)       DO_REFINE=1; shift ;;
+        -h|--help)      usage; exit 0 ;;
+        *)              echo "Unknown option: $1" >&2; usage; exit 1 ;;
+    esac
+done
+
+if [[ -z "${CALDIR}" || -z "${OUT_VIBDIR}" ]]; then
+    echo "ERROR: --caldir and --out are required" >&2
+    usage
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../share/milk/commands.d/dmpsf.bash" ]]; then
+    # shellcheck source=/dev/null
+    source "${SCRIPT_DIR}/../share/milk/commands.d/dmpsf.bash"
+elif [[ -n "${MILK_INSTALLDIR:-}" && -f "${MILK_INSTALLDIR}/share/milk/commands.d/dmpsf.bash" ]]; then
+    # shellcheck source=/dev/null
+    source "${MILK_INSTALLDIR}/share/milk/commands.d/dmpsf.bash"
+fi
+
+mkdir -p "${OUT_VIBDIR}"
+
+IN_VIBDIR=""
+PASS_NUM=1
+if [[ -f "${OUT_VIBDIR}/vib_summary.json" && ${DO_REFINE} -eq 1 ]]; then
+    IN_VIBDIR="${OUT_VIBDIR}"
+    PASS_NUM="$(grep -o '"pass_id":[[:space:]]*[0-9]*' "${OUT_VIBDIR}/vib_summary.json" | head -n1 | awk -F: '{print $2+1}' || echo 2)"
+fi
+
+if [[ "${MODE}" == "step" ]]; then
+    if [[ -z "${STREAM_DM}" || -z "${STREAM_PSF}" || -z "${INMODES}" ]]; then
+        echo "ERROR: --mode step requires --dm, --psf, and --inmodes" >&2
+        exit 1
+    fi
+    extra_args=(".ampl=${AMP}")
+    [[ -n "${TRIG_STREAM}" ]] && extra_args+=(".trigstream=${TRIG_STREAM}")
+    dmpsf.vib_step "${CALDIR}" "${STREAM_DM}" "${STREAM_PSF}" "${INMODES}" "${OUT_VIBDIR}" "${extra_args[@]}"
+    exit 0
+fi
+
+SWEEP_DIR="${FIT_ONLY}"
+if [[ -z "${SWEEP_DIR}" ]]; then
+    if [[ -z "${STREAM_DM}" || -z "${STREAM_PSF}" ]]; then
+        echo "ERROR: --dm and --psf are required unless --fit-only is given" >&2
+        exit 1
+    fi
+    SWEEP_DIR="${OUT_VIBDIR}/sweep_pass_$(printf '%04d' "${PASS_NUM}")"
+    harm_args=(
+        ".caldir=${CALDIR}"
+        ".streamdm=${STREAM_DM}"
+        ".streampsf=${STREAM_PSF}"
+        ".outdir=${SWEEP_DIR}"
+        ".cam_hz=${CAM_HZ}"
+        ".dm_hz=${DM_HZ}"
+        ".texp_us=${TEXP_US}"
+        ".fmin_hz=${FMIN_HZ}"
+        ".fmax_hz=${FMAX_HZ}"
+        ".nfreq=${NFREQ}"
+        ".nwin_fr=${NWIN}"
+        ".settle_fr=${SETTLE_FR}"
+        ".settle_ms=${SETTLE_MS}"
+        ".max_jitter_rad=${MAX_JITTER_RAD}"
+        ".use_atime=${USE_ATIME}"
+        ".cam_sub=${CAM_SUB}"
+        ".amp=${AMP}"
+        ".bias_mode=${BIAS_MODE}"
+        ".bias_defoc=${BIAS_DEFOC}"
+        ".n_automodes=${N_AUTOMODES}"
+    )
+    [[ -n "${TRIG_STREAM}" ]] && harm_args+=(".trigstream=${TRIG_STREAM}")
+    [[ -n "${INMODES}" ]]     && harm_args+=(".modecube=${INMODES}")
+    [[ -n "${DARK_FITS}" ]]   && harm_args+=(".darkfits=${DARK_FITS}")
+    [[ -n "${IN_VIBDIR}" ]]   && harm_args+=(".invibdir=${IN_VIBDIR}")
+    dmpsf.vib_harm "${harm_args[@]}"
+fi
+
+fit_args=(
+    ".caldir=${CALDIR}"
+    ".sweptdir=${SWEEP_DIR}"
+    ".outvibdir=${OUT_VIBDIR}"
+    ".dm_hz=${DM_HZ}"
+    ".act_pitch_mm=${ACT_PITCH_MM}"
+)
+[[ -n "${IN_VIBDIR}" ]] && fit_args+=(".invibdir=${IN_VIBDIR}")
+dmpsf.vib_fit "${fit_args[@]}"
