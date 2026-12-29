@@ -695,6 +695,22 @@ int mopt_eval_recvar_anomaly(MOPT_STATE     *st,
     int any_d_lam = 0;
     if (use_rv && NBmode >= 16u)
     {
+        /* Basis-order-invariant well-conditioned reference variance (10th percentile of positive wfsRecVar) */
+        double   rv_lo_ref = 0.0;
+        uint32_t l_cnt     = 0u;
+        for (uint32_t j = 0; j < NBmode; j++)
+        {
+            if (st->rv_ol_vec[j] > 0.0f)
+            {
+                st->med_buf[l_cnt++] = (double) st->rv_ol_vec[j];
+            }
+        }
+        if (l_cnt >= 4u)
+        {
+            qsort(st->med_buf, l_cnt, sizeof(double), mopt_cmp_f64);
+            rv_lo_ref = st->med_buf[l_cnt / 10u];
+        }
+
         uint32_t hw = NBmode / 16u;
         if (hw < 4u)
         {
@@ -714,6 +730,12 @@ int mopt_eval_recvar_anomaly(MOPT_STATE     *st,
             double dl = 0.0;
             if (m >= m_anom0)
             {
+                /* Fisher-scaled Tikhonov DM-effort term: scales total DM regularization
+                 * from lam_dm to lam_dm * (rv_m / rv_lo_ref) on ill-conditioned modes. */
+                if (rv_lo_ref > 1.0e-24 && (double) st->rv_ol_vec[m] > rv_lo_ref)
+                {
+                    dl += (double) cfg->lam_dm * ((double) st->rv_ol_vec[m] / rv_lo_ref - 1.0);
+                }
                 uint32_t w0   = (m > hw) ? (m - hw) : 0u;
                 uint32_t w1   = (m + hw + 1u < NBmode) ? (m + hw + 1u) : NBmode;
                 double   wbuf[81];
@@ -886,7 +908,6 @@ void mopt_update_psd_ema(MOPT_STATE           *st,
     {
         memcpy(st->pow_ema, st->pow_sl, sizeof(float) * (size_t) nf_comb * NBmode);
         memcpy(st->nvar_ema, st->nvar_sl, sizeof(float) * NBmode);
-        memcpy(st->wfs_var_ema, st->wfs_ms_sl, sizeof(float) * NBmode);
         for (uint32_t m = 0; m < NBmode; m++)
         {
             st->n_eff_m[m] = (float) ns_ol;
@@ -931,10 +952,8 @@ void mopt_update_psd_ema(MOPT_STATE           *st,
             {
                 lam_lo = 0.80;
             }
-            st->n_eff_m[m]     = (float) ne_new;
-            st->nvar_ema[m]    = (float) ((1.0 - lam_hi) * nv_cur + lam_hi * (double) st->nvar_sl[m]);
-            st->wfs_var_ema[m] = (float) ((1.0 - lam_hi) * (double) st->wfs_var_ema[m] +
-                                          lam_hi * (double) st->wfs_ms_sl[m]);
+            st->n_eff_m[m]  = (float) ne_new;
+            st->nvar_ema[m] = (float) ((1.0 - lam_hi) * nv_cur + lam_hi * (double) st->nvar_sl[m]);
             for (uint32_t k = 0; k < k_lo_end; k++)
             {
                 size_t idx       = (size_t) k * NBmode + m;

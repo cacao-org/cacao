@@ -399,13 +399,29 @@ void mopt_rot_solve_step(MOPT_ROT_STATE       *rot,
             }
         }
 
-        /* Minimize Parseval cost over stable plant grid using matched frequency bins */
+        /* Minimize Parseval cost over stable plant grid using ALL matched frequency bins
+         * (DC k=0, low-f 1..k_hi_start-1 mapped onto combined grid, and high-f k_hi_start..). */
         uint32_t best_c = 0u;
         double   best_v = 1.0e38;
         for (uint32_t c = 0; c < nc; c++)
         {
             double cost =
                 (double) grid->wt_mat[(size_t) c * nf_comb + 0u] * (double) rot->pow_ema[j];
+            for (uint32_t kf = 1u; kf < k_hi_start && kf < nf_hi_all; kf++)
+            {
+                double   fk = (double) kf * fg->df_hi;
+                uint32_t kt = (uint32_t) lround(fk / fg->df_lo);
+                if (kt < 1u)
+                {
+                    kt = 1u;
+                }
+                if (kt >= k_lo_end)
+                {
+                    kt = k_lo_end - 1u;
+                }
+                cost += (double) grid->wt_mat[(size_t) c * nf_comb + kt] *
+                        (double) rot->pow_ema[(size_t) kf * rot_M + j];
+            }
             for (uint32_t kb = 0; kb < n_hi_keep; kb++)
             {
                 uint32_t kf = k_hi_start + kb;

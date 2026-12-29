@@ -848,7 +848,6 @@ void mopt_state_free(MOPT_STATE *st)
     free(st->ol_ms_sl);
     free(st->ol_tot_vec);
     free(st->wfs_ms_sl);
-    free(st->wfs_var_ema);
     free(st->gdc_cap_vec);
     free(st->n_eff_m);
     free(st->n_eff_pf);
@@ -943,7 +942,6 @@ int mopt_state_alloc(MOPT_STATE *st,
     st->ol_ms_sl     = (float *) calloc(NBmode, sizeof(float));
     st->ol_tot_vec   = (float *) calloc(NBmode, sizeof(float));
     st->wfs_ms_sl    = (float *) calloc(NBmode, sizeof(float));
-    st->wfs_var_ema  = (float *) calloc(NBmode, sizeof(float));
     st->gdc_cap_vec  = (float *) calloc(NBmode, sizeof(float));
     st->n_eff_m      = (float *) calloc(NBmode, sizeof(float));
     st->n_eff_pf     = (float *) calloc(NBmode, sizeof(float));
@@ -993,7 +991,7 @@ int mopt_state_alloc(MOPT_STATE *st,
     if (!st->tmp_ol || (has_wfs && !st->tmp_wfs) || !st->dec_ring || !st->pow_sl || !st->pow_ema ||
         !st->cost_mat || !st->cost_ctf || !st->cost_eb || !st->nvar_sl || !st->nvar_ema ||
         !st->rv_ol_vec || !st->rv_anom || !st->d_lam_m || !st->pf_hf_var || !st->ol_ms_sl ||
-        !st->ol_tot_vec || !st->wfs_ms_sl || !st->wfs_var_ema || !st->gdc_cap_vec || !st->n_eff_m ||
+        !st->ol_tot_vec || !st->wfs_ms_sl || !st->gdc_cap_vec || !st->n_eff_m ||
         !st->n_eff_pf || !st->pf_dec_valid || !st->pf_active || !st->pf_was_act || !st->mode_snr ||
         !st->tau_mem_m || !st->g_pub || !st->a_pub || !st->mu_pub || !st->g_tgt || !st->a_tgt ||
         !st->mu_tgt || !st->og_vec || !st->pf_dc_vec || !st->ring_scl || !st->pf_ring_scl ||

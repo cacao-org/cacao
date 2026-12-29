@@ -53,7 +53,6 @@ extern "C"
         float    g_max;
         float    alpha_max_hi;
         float    rv_gdc_scale;
-        float    gdc_base;
         uint32_t pf_mode;
         float    pf_mix_max;
         float    pf_prior_w;
@@ -205,7 +204,6 @@ extern "C"
         float    *ol_ms_sl;
         float    *ol_tot_vec;
         float    *wfs_ms_sl;
-        float    *wfs_var_ema;
         float    *gdc_cap_vec;
         float    *n_eff_m;
         float    *n_eff_pf;
@@ -254,7 +252,6 @@ extern "C"
         double   ref_tot;
         double   ref_noise;
         double   ref_recvar;
-        double   prev_opt_v;
         uint32_t chg_streak;
     } MOPT_STATE;
 

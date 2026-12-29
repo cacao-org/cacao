@@ -16,7 +16,7 @@
 
 #include "AOloopControl/modalopt_internal.h"
 
-/* Populate og_vec, reference noise floor rv_lo_ref, optical residual bar_opt2, and pf_dc_vec */
+/* Populate og_vec, reference noise floor rv_lo_ref, and pf_dc_vec */
 static void prepare_selection_inputs(MOPT_STATE     *st,
                                      const MOPT_CFG *cfg,
                                      int             use_rv,
@@ -27,8 +27,7 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
                                      const float    *pfmat_arr,
                                      uint32_t        pfmat_stride,
                                      int             pfmat_live,
-                                     double         *rv_lo_ref_out,
-                                     double         *bar_opt2_out)
+                                     double         *rv_lo_ref_out)
 {
     uint32_t NBmode = st->NBmode;
     float    og_fb  = (cfg->og_scalar > 0.10f && cfg->og_scalar < 5.0f) ? cfg->og_scalar : 1.0f;
@@ -82,30 +81,6 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
         }
     }
 
-    /* Robust median per-mode non-photon optical residual variance (basis- & stage-agnostic).
-     * Subtracts only analytic Fisher photon+RON variance rv_ol_vec (never empirical HF
-     * turbulence nvar_ema) so faint-star photon noise does not inflate the optical floor. */
-    double bar_opt2 = 0.0;
-    if (cfg->gdc_base > 0.0f)
-    {
-        if (st->has_wfs)
-        {
-            for (uint32_t m = 0; m < NBmode; m++)
-            {
-                double w2      = (double) st->wfs_var_ema[m];
-                double rv      = use_rv ? (double) st->rv_ol_vec[m] : 0.0;
-                double ex2     = w2 - rv;
-                double fl2     = 0.25 * w2;
-                st->med_buf[m] = (ex2 > fl2) ? ex2 : fl2;
-            }
-            bar_opt2 = (double) mopt_median_f64(st->med_buf, NBmode);
-        }
-        else if (st->prev_opt_v > 0.0)
-        {
-            bar_opt2 = st->prev_opt_v / (double) NBmode;
-        }
-    }
-
     /* Populate per-mode EOF self-DC gain from live eofPFmat for parallel-PSOL stability bounds */
     for (uint32_t m = 0; m < NBmode; m++)
     {
@@ -155,7 +130,6 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
     }
 
     *rv_lo_ref_out = rv_lo_ref;
-    *bar_opt2_out  = bar_opt2;
 }
 
 /* Stage 8: Pick optimal (g_tgt, a_tgt, mu_tgt) per mode */
@@ -167,7 +141,6 @@ static double select_optimal_targets(MOPT_STATE            *st,
                                      int                    any_pf_active,
                                      int                    use_rv,
                                      double                 rv_lo_ref,
-                                     double                 bar_opt2,
                                      const float           *lim_arr)
 {
     uint32_t NBmode   = st->NBmode;
@@ -180,50 +153,53 @@ static double select_optimal_targets(MOPT_STATE            *st,
     float    mu_max_c = (cfg->pf_mix_max < 0.0f)
                             ? 0.0f
                             : ((cfg->pf_mix_max > 1.0f) ? 1.0f : cfg->pf_mix_max);
-    double   sum_opt_v = 0.0;
+    uint32_t k_lf_end = (fg->df_lo > 1.0e-6) ? ((uint32_t) floor(1.0 / fg->df_lo) + 1u) : 1u;
+    if (k_lf_end < 1u)
+    {
+        k_lf_end = 1u;
+    }
+    if (k_lf_end > fg->k_lo_end)
+    {
+        k_lf_end = fg->k_lo_end;
+    }
+    double sum_opt_v = 0.0;
 
     for (uint32_t m = 0; m < NBmode; m++)
     {
-        uint32_t best_c   = 0;
-        double   best_mu  = 0.0;
-        double   kappa2_m = (use_rv && rv_lo_ref > 1.0e-24 && (double) st->rv_ol_vec[m] > rv_lo_ref)
-                                ? ((double) st->rv_ol_vec[m] / rv_lo_ref)
-                                : 1.0;
-        double   kappa_m  = sqrt(kappa2_m);
+        uint32_t best_c  = 0;
+        double   best_mu = 0.0;
+        double   snr_dc  = ((double) st->mode_snr[m] > 0.25) ? (double) st->mode_snr[m] : 0.25;
+        double   cond_dc = (use_rv && m >= n_free && rv_lo_ref > 1.0e-24 &&
+                            (double) st->rv_ol_vec[m] > rv_lo_ref)
+                               ? ((double) cfg->lam_dm *
+                                  ((double) st->rv_ol_vec[m] / rv_lo_ref - 1.0))
+                               : 0.0;
+        double   w_dc_scale = 1.0 / snr_dc + cond_dc;
         double   gdc_max_m =
-            (m >= n_free && rv_lo_ref > 1.0e-24)
+            (use_rv && m >= n_free && rv_lo_ref > 1.0e-24)
                 ? mopt_rv_gdc_max((double) cfg->rv_gdc_scale, (double) st->rv_ol_vec[m], rv_lo_ref)
                 : 1.0e9;
-
-        /* Universal Wiener minimum-MSE static windup bound (basis- & stage-agnostic):
-         * Minimizing sig^2/(1+G)^2 + (G/(1+G))^2 * bias^2 with 3-sigma non-photon optical
-         * systematic bias^2 = (3 * bar_opt * kappa_m)^2 gives G* = sig^2 / bias^2,
-         * plus baseline budget G0 / kappa_m for small well-sensed modes. */
-        if (cfg->gdc_base > 0.0f && bar_opt2 > 1.0e-24)
-        {
-            double nv     = (double) st->nvar_ema[m];
-            double nveff  = (nv > (double) st->rv_ol_vec[m]) ? nv : (double) st->rv_ol_vec[m];
-            double sig_v  = ((double) st->ol_tot_vec[m] > nveff)
-                                ? ((double) st->ol_tot_vec[m] - nveff)
-                                : 0.0;
-            double bias2  = 9.0 * bar_opt2 * kappa2_m;
-            double g_phys = ((double) cfg->gdc_base / kappa_m) + (sig_v / bias2);
-            if (g_phys < 2.0)
-            {
-                g_phys = 2.0;
-            }
-            if (g_phys < gdc_max_m)
-            {
-                gdc_max_m = g_phys;
-            }
-        }
         st->gdc_cap_vec[m] = (float) ((gdc_max_m > 1.0e8) ? 1.0e8 : gdc_max_m);
         float a_max_m =
             mopt_alpha_max_for_mode(cfg->cur_amin, cfg->cur_amax, cfg->alpha_max_hi, m);
 
         if (any_pf_active && st->pf_active[m] && mu_max_c > 1.0e-4f)
         {
-            /* Exact OLS Stein-shrunk mu*(c,m) + HF PF jitter penalty + parallel DC prior */
+            /* Exact OLS Stein-shrunk mu*(c,m) + HF PF jitter penalty + Wiener DC cost */
+            double lf_pf  = 0.0;
+            double tot_pf = 0.0;
+            for (uint32_t k = 0; k < nf_comb; k++)
+            {
+                double po = (double) st->pow_ol_pf_ema[(size_t) k * NBmode + m];
+                tot_pf   += po;
+                if (k < k_lf_end)
+                {
+                    lf_pf += po;
+                }
+            }
+            double f_lf_pf     = (tot_pf > 1.0e-24) ? (lf_pf / tot_pf) : 0.0;
+            double w_wiener_dc = f_lf_pf * w_dc_scale;
+
             double mu_cap   = (cfg->pf_mode == 1u)
                                   ? (double) mu_max_c
                                   : ((mu_max_c < 0.90f) ? (double) mu_max_c : 0.90);
@@ -260,14 +236,14 @@ static double select_optimal_targets(MOPT_STATE            *st,
                     continue;
                 }
                 double mu_cap_c = mu_cap_m;
+                double leak_c   = 1.0 - (double) grid->alpha[c];
+                if (leak_c < 1.0e-5)
+                {
+                    leak_c = 1.0e-5;
+                }
+                double g_int_c = (double) grid->g_eff[c] / leak_c;
                 if (gdc_max_m < 1.0e6)
                 {
-                    double leak_c = 1.0 - (double) grid->alpha[c];
-                    if (leak_c < 1.0e-5)
-                    {
-                        leak_c = 1.0e-5;
-                    }
-                    double g_int_c = (double) grid->g_eff[c] / leak_c;
                     if (g_int_c > gdc_max_m + 1.0e-6)
                     {
                         continue;
@@ -284,14 +260,17 @@ static double select_optimal_targets(MOPT_STATE            *st,
                         {
                             mu_cap_c = mu_gdc_c;
                         }
-                        /* Downward plant-attenuation passivity margin: guarantees closed-loop
-                         * DC denominator D_CL(gamma) = 1 + gamma*G_int - (1-gamma)*mu*dc >= 1
-                         * down to gamma = 1/3 (3x optical-gain / spider / clipping drop). */
-                        double mu_pass_c = (0.50 * g_int_c) / dc_m;
-                        if (mu_cap_c > mu_pass_c)
-                        {
-                            mu_cap_c = mu_pass_c;
-                        }
+                    }
+                }
+                if (cfg->pf_mode == 1u)
+                {
+                    /* Downward plant-attenuation passivity margin: guarantees closed-loop
+                     * DC denominator D_CL(gamma) = 1 + gamma*G_int - (1-gamma)*mu*dc >= 1
+                     * down to gamma = 1/3 (3x optical-gain / spider / clipping drop). */
+                    double mu_pass_c = (0.50 * g_int_c) / dc_m;
+                    if (mu_cap_c > mu_pass_c)
+                    {
+                        mu_cap_c = mu_pass_c;
                     }
                 }
                 size_t cidx   = (size_t) c * NBmode + m;
@@ -300,6 +279,8 @@ static double select_optimal_targets(MOPT_STATE            *st,
                 double D      = (double) views->cost_x_use[cidx];
                 double denom0 = A + B - 2.0 * D;
                 double denom  = denom0 + pf_hf_pen;
+                double t0     = g_int_c / (1.0 + g_int_c);
+                double t1     = (cfg->pf_mode == 1u) ? (dc_m / (1.0 + g_int_c)) : 0.0;
                 double mu_c   = 0.0;
                 if (denom0 > 1.0e-12 && denom > 1.0e-12)
                 {
@@ -309,18 +290,24 @@ static double select_optimal_targets(MOPT_STATE            *st,
                     {
                         b_res = 0.0;
                     }
-                    double se_ad = sqrt(b_res * denom0 / n_dof);
-                    double num   = ad - 0.90 * se_ad;
-                    if (num > 0.0)
+                    double se_ad     = sqrt(b_res * denom0 / n_dof);
+                    double num       = ad - 0.90 * se_ad - w_wiener_dc * t0 * t1;
+                    double denom_tot = denom + w_wiener_dc * t1 * t1 + 0.015 * b_res;
+                    if (num > 0.0 && denom_tot > 1.0e-12)
                     {
-                        mu_c = num / (denom + 0.015 * b_res);
+                        mu_c = num / denom_tot;
                         if (mu_c > mu_cap_c)
                         {
                             mu_c = mu_cap_c;
                         }
                     }
                 }
-                double jc = A - 2.0 * (A - D) * mu_c + denom * mu_c * mu_c;
+                double t_dc = (cfg->pf_mode == 1u)
+                                  ? (t0 + t1 * mu_c)
+                                  : (((1.0 - mu_c) * g_int_c + mu_c * dc_m) /
+                                     (1.0 + (1.0 - mu_c) * g_int_c));
+                double jc = A - 2.0 * (A - D) * mu_c + denom * mu_c * mu_c +
+                            w_wiener_dc * t_dc * t_dc;
                 if (w_dc_m > 1.0e-6)
                 {
                     double e0  = (double) grid->etf2[(size_t) c * nf_comb];
@@ -348,6 +335,15 @@ static double select_optimal_targets(MOPT_STATE            *st,
         }
         else
         {
+            double lf_ol = 0.0;
+            for (uint32_t k = 0; k < k_lf_end; k++)
+            {
+                lf_ol += (double) st->pow_ema[(size_t) k * NBmode + m];
+            }
+            double f_lf_ol =
+                (st->ol_tot_vec[m] > 1.0e-24f) ? (lf_ol / (double) st->ol_tot_vec[m]) : 0.0;
+            double w_wiener_dc = f_lf_ol * w_dc_scale;
+
             float best_v  = 1.0e30f;
             int   found_c = 0;
             for (uint32_t c = 0; c < nc; c++)
@@ -356,19 +352,19 @@ static double select_optimal_targets(MOPT_STATE            *st,
                 {
                     continue;
                 }
-                if (gdc_max_m < 1.0e6)
+                double leak_c = 1.0 - (double) grid->alpha[c];
+                if (leak_c < 1.0e-5)
                 {
-                    double leak_c = 1.0 - (double) grid->alpha[c];
-                    if (leak_c < 1.0e-5)
-                    {
-                        leak_c = 1.0e-5;
-                    }
-                    if ((double) grid->g_eff[c] > gdc_max_m * leak_c + 1.0e-6)
-                    {
-                        continue;
-                    }
+                    leak_c = 1.0e-5;
                 }
-                float v = views->cost_use[(size_t) c * NBmode + m];
+                double g_int_c = (double) grid->g_eff[c] / leak_c;
+                if (gdc_max_m < 1.0e6 && g_int_c > gdc_max_m + 1.0e-6)
+                {
+                    continue;
+                }
+                double t0 = g_int_c / (1.0 + g_int_c);
+                float  v  = views->cost_use[(size_t) c * NBmode + m] +
+                           (float) (w_wiener_dc * t0 * t0);
                 if (!found_c || v < best_v)
                 {
                     best_v  = v;
@@ -419,7 +415,6 @@ static double select_optimal_targets(MOPT_STATE            *st,
         st->mu_tgt[m] = mu_raw;
     }
 
-    st->prev_opt_v = sum_opt_v;
     return sum_opt_v;
 }
 
@@ -572,11 +567,10 @@ double mopt_select_and_smooth(MOPT_STATE            *st,
                               int                    pfmat_live)
 {
     double rv_lo_ref = 0.0;
-    double bar_opt2  = 0.0;
     prepare_selection_inputs(st, cfg, use_rv, og_arr, mwfs_arr, recgain_arr, use_rg, pfmat_arr,
-                             pfmat_stride, pfmat_live, &rv_lo_ref, &bar_opt2);
+                             pfmat_stride, pfmat_live, &rv_lo_ref);
     double sum_opt_v = select_optimal_targets(st, cfg, fg, grid, views, any_pf_active, use_rv,
-                                              rv_lo_ref, bar_opt2, lim_arr);
+                                              rv_lo_ref, lim_arr);
     smooth_and_clamp_published(st, cfg, reset_now, reg_switch_now, n_updates);
     return sum_opt_v;
 }

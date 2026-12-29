@@ -58,10 +58,12 @@
 static char     p_indmmask[FUNCTION_PARAMETER_STRMAXLEN] = "../conf/dmmask.fits";
 static char     p_outcmdm[FUNCTION_PARAMETER_STRMAXLEN]  = "../conf/CMmodesDM.fits";
 static char     p_refcmdm[FUNCTION_PARAMETER_STRMAXLEN]  = "";
+static char     p_inpup[FUNCTION_PARAMETER_STRMAXLEN]    = "";
 static char     p_basis[FUNCTION_PARAMETER_STRMAXLEN]    = "dm-fourier";
 static uint32_t p_nbmode                                 = 0;
 static float    p_L0_diam                                = 3.14465f;
 static float    p_pup_diam                               = 0.0f;
+static float    p_dm_diam                                = 0.0f;
 static int64_t  p_pin_tt                                 = 1;
 static int64_t  p_null_petals                            = 0;
 static float    p_spider_deg                             = 51.75f;
@@ -71,6 +73,7 @@ static float    p_mode_frac                              = 0.88f;
 
 static uint32_t o_nbmode      = 0;
 static uint32_t o_n_act       = 0;
+static uint32_t o_n_islands   = 0;
 static float    o_dm_orth_max = 0.0f;
 static float    o_dm_cond     = 1.0f;
 static float    o_solve_s     = 0.0f;
@@ -82,6 +85,10 @@ static float    o_solve_s     = 0.0f;
     X(".outcmdm", p_outcmdm, FPTYPE_FITSFILENAME, 1,                                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,                                             \
       "output 3D DM-orthogonal modal cube FITS (CMmodesDM.fits)")                                  \
+    X(".inpup", p_inpup, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
+      "optional 2D entrance pupil amplitude FITS for generic BFS island-piston nulling")           \
+    X(".dm_diam", &p_dm_diam, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
+      "DM grid span fraction of .inpup box (0 = auto-match via pup_diam / pupil radius)")          \
     X(".basis", p_basis, FPTYPE_STRING, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                \
       "Track-B basis type: dm-kl (von Karman KL) or dm-fourier (isotropic DM Laplacian)")          \
     X(".nbmode", &p_nbmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,             \
@@ -95,9 +102,9 @@ static float    o_solve_s     = 0.0f;
     X(".pin_tt", &p_pin_tt, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "pin modes 0 and 1 to exact orthonormal Tip and Tilt on dmmask")                             \
     X(".null_petals", &p_null_petals, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
-      "project out 3 TT-orthogonal Subaru V-spider petal modes prior to eigen-solve")              \
+      "project out TT-orthogonal pupil island-piston modes prior to eigen-solve")                  \
     X(".spider_deg", &p_spider_deg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
-      "Subaru V-spider half-angle [deg] for null_petals (default 51.75)")                          \
+      "legacy fallback spider half-angle [deg] when .inpup is unset and dmmask is 1-connected")    \
     X(".lap_sigma", &p_lap_sigma, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "Gaussian kernel width [act pitch] for dm-fourier graph Laplacian (default 0.75)")           \
     X(".lap_rmax", &p_lap_rmax, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
@@ -108,6 +115,8 @@ static float    o_solve_s     = 0.0f;
       "number of output modes generated")                                                          \
     X(".out.n_act", &o_n_act, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                             \
       "number of active controlled DM actuators")                                                  \
+    X(".out.n_islands", &o_n_islands, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
+      "number of detected pupil islands used for island-piston nulling")                           \
     X(".out.dm_orth_max", &o_dm_orth_max, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
       "max off-diagonal DM inner product across leading 128 modes")                                \
     X(".out.dm_cond", &o_dm_cond, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                        \
@@ -262,6 +271,273 @@ static int mkdm_read_fits_2d(const char *raw_path, float **data_out, uint32_t *n
     *nx_out   = (uint32_t) naxes[0];
     *ny_out   = (uint32_t) naxes[1];
     return 0;
+}
+
+/* Generic 4-neighbor BFS connected-components segmentation on a binary 2D grid,
+ * keeping components with area >= 2% of total active pixels (up to max_isl), sorted
+ * by descending area, followed by multi-source Voronoi BFS dilation onto all pixels. */
+static uint32_t mkdm_segment_binary_grid(const uint8_t *bin,
+                                         uint32_t       gx,
+                                         uint32_t       gy,
+                                         uint32_t       max_isl,
+                                         uint8_t       *isl_out)
+{
+    uint32_t ntot = gx * gy;
+    memset(isl_out, 0, ntot);
+    uint32_t n_on = 0;
+    for (uint32_t i = 0; i < ntot; i++)
+    {
+        if (bin[i])
+        {
+            n_on++;
+        }
+    }
+    if (n_on == 0u)
+    {
+        return 0u;
+    }
+
+    int32_t  *comp = (int32_t *) calloc(ntot, sizeof(int32_t));
+    uint32_t *q    = (uint32_t *) malloc(sizeof(uint32_t) * ntot);
+    uint32_t *csz  = (uint32_t *) calloc(ntot + 1u, sizeof(uint32_t));
+    if (comp == NULL || q == NULL || csz == NULL)
+    {
+        free(comp);
+        free(q);
+        free(csz);
+        return 0u;
+    }
+
+    int32_t ncomp = 0;
+    for (uint32_t p = 0; p < ntot; p++)
+    {
+        if (!bin[p] || comp[p] != 0)
+        {
+            continue;
+        }
+        ncomp++;
+        uint32_t head = 0, tail = 0;
+        comp[p]   = ncomp;
+        q[tail++] = p;
+        while (head < tail)
+        {
+            uint32_t cur = q[head++];
+            uint32_t cy  = cur / gx;
+            uint32_t cx  = cur % gx;
+            if (cx > 0u)
+            {
+                uint32_t nb = cur - 1u;
+                if (bin[nb] && comp[nb] == 0) { comp[nb] = ncomp; q[tail++] = nb; }
+            }
+            if (cx + 1u < gx)
+            {
+                uint32_t nb = cur + 1u;
+                if (bin[nb] && comp[nb] == 0) { comp[nb] = ncomp; q[tail++] = nb; }
+            }
+            if (cy > 0u)
+            {
+                uint32_t nb = cur - gx;
+                if (bin[nb] && comp[nb] == 0) { comp[nb] = ncomp; q[tail++] = nb; }
+            }
+            if (cy + 1u < gy)
+            {
+                uint32_t nb = cur + gx;
+                if (bin[nb] && comp[nb] == 0) { comp[nb] = ncomp; q[tail++] = nb; }
+            }
+        }
+        csz[ncomp] = tail;
+    }
+
+    uint32_t min_area = (uint32_t) (0.02 * (double) n_on);
+    if (min_area < 4u)
+    {
+        min_area = 4u;
+    }
+    int32_t *keep_id = (int32_t *) calloc((size_t) max_isl, sizeof(int32_t));
+    uint32_t n_isl   = 0;
+    if (keep_id != NULL)
+    {
+        for (uint32_t k = 0; k < max_isl; k++)
+        {
+            int32_t  best_c  = 0;
+            uint32_t best_sz = 0;
+            for (int32_t c = 1; c <= ncomp; c++)
+            {
+                if (csz[c] < min_area)
+                {
+                    continue;
+                }
+                int used = 0;
+                for (uint32_t j = 0; j < n_isl; j++)
+                {
+                    if (keep_id[j] == c) { used = 1; break; }
+                }
+                if (!used && csz[c] > best_sz)
+                {
+                    best_sz = csz[c];
+                    best_c  = c;
+                }
+            }
+            if (best_c == 0)
+            {
+                break;
+            }
+            keep_id[n_isl++] = best_c;
+        }
+    }
+
+    if (n_isl >= 1u)
+    {
+        uint32_t head = 0, tail = 0;
+        for (uint32_t p = 0; p < ntot; p++)
+        {
+            if (comp[p] <= 0)
+            {
+                continue;
+            }
+            for (uint32_t j = 0; j < n_isl; j++)
+            {
+                if (comp[p] == keep_id[j])
+                {
+                    isl_out[p] = (uint8_t) (j + 1u);
+                    q[tail++]  = p;
+                    break;
+                }
+            }
+        }
+        /* Multi-source 4-neighbor BFS Voronoi dilation across spider shadows and edges */
+        while (head < tail)
+        {
+            uint32_t cur = q[head++];
+            uint8_t  lbl = isl_out[cur];
+            uint32_t cy  = cur / gx;
+            uint32_t cx  = cur % gx;
+            if (cx > 0u && isl_out[cur - 1u] == 0u)
+            {
+                isl_out[cur - 1u] = lbl; q[tail++] = cur - 1u;
+            }
+            if (cx + 1u < gx && isl_out[cur + 1u] == 0u)
+            {
+                isl_out[cur + 1u] = lbl; q[tail++] = cur + 1u;
+            }
+            if (cy > 0u && isl_out[cur - gx] == 0u)
+            {
+                isl_out[cur - gx] = lbl; q[tail++] = cur - gx;
+            }
+            if (cy + 1u < gy && isl_out[cur + gx] == 0u)
+            {
+                isl_out[cur + gx] = lbl; q[tail++] = cur + gx;
+            }
+        }
+    }
+
+    free(keep_id);
+    free(comp);
+    free(q);
+    free(csz);
+    return n_isl;
+}
+
+/* Label each active DM actuator [0..n_act-1] with its true entrance-pupil island ID (1..K)
+ * using generic BFS connected-components on .inpup (works for any spider geometry/offset/angle). */
+static uint32_t mkdm_label_actuators_from_pup(const char     *pup_path,
+                                              double          dm_diam,
+                                              double          D_pup_act,
+                                              uint32_t        dmx,
+                                              uint32_t        dmy,
+                                              const double   *act_x,
+                                              const double   *act_y,
+                                              uint32_t        n_act,
+                                              uint32_t        max_isl,
+                                              uint8_t        *act_isl_out)
+{
+    if (pup_path == NULL || pup_path[0] == '\0' || strcmp(pup_path, "none") == 0)
+    {
+        return 0u;
+    }
+    float   *pup_f = NULL;
+    uint32_t npx = 0, npy = 0;
+    if (mkdm_read_fits_2d(pup_path, &pup_f, &npx, &npy) != 0)
+    {
+        return 0u;
+    }
+    uint32_t np = npx * npy;
+    float    pmax = 0.0f;
+    for (uint32_t i = 0; i < np; i++)
+    {
+        if (pup_f[i] > pmax) pmax = pup_f[i];
+    }
+    if (pmax <= 1.0e-12f)
+    {
+        free(pup_f);
+        return 0u;
+    }
+
+    uint8_t *bin     = (uint8_t *) calloc(np, sizeof(uint8_t));
+    uint8_t *pup_isl = (uint8_t *) calloc(np, sizeof(uint8_t));
+    if (bin == NULL || pup_isl == NULL)
+    {
+        free(pup_f);
+        free(bin);
+        free(pup_isl);
+        return 0u;
+    }
+    double pcx   = 0.5 * (double) (npx - 1u);
+    double pcy   = 0.5 * (double) (npy - 1u);
+    double r_max = 0.0;
+    float  thr   = 0.55f * pmax;
+    for (uint32_t iy = 0; iy < npy; iy++)
+    {
+        for (uint32_t ix = 0; ix < npx; ix++)
+        {
+            uint32_t idx = iy * npx + ix;
+            if (pup_f[idx] > thr)
+            {
+                bin[idx] = 1u;
+                double r = hypot((double) ix - pcx, (double) iy - pcy);
+                if (r > r_max) r_max = r;
+            }
+        }
+    }
+    free(pup_f);
+
+    uint32_t n_isl = mkdm_segment_binary_grid(bin, npx, npy, max_isl, pup_isl);
+    free(bin);
+
+    if (n_isl >= 2u)
+    {
+        double span_x, span_y;
+        if (dm_diam > 0.05)
+        {
+            /* Exact match to pyWFSfftcal.c actuator-to-pupil mapping */
+            span_x = dm_diam * (double) npx;
+            span_y = dm_diam * (double) npy;
+        }
+        else
+        {
+            /* Auto-match pitch using pupil radius in pixels and pupil diameter in actuators */
+            double pitch = (D_pup_act > 1.0 && r_max > 1.0) ? ((2.0 * r_max) / D_pup_act) : 1.0;
+            span_x       = pitch * (double) (dmx - 1u);
+            span_y       = pitch * (double) (dmy - 1u);
+        }
+        double px_x = (dmx > 1u) ? (span_x / (double) (dmx - 1u)) : 1.0;
+        double px_y = (dmy > 1u) ? (span_y / (double) (dmy - 1u)) : 1.0;
+        double x0   = pcx - 0.5 * span_x;
+        double y0   = pcy - 0.5 * span_y;
+        for (uint32_t i = 0; i < n_act; i++)
+        {
+            long ix = lround(x0 + act_x[i] * px_x);
+            long iy = lround(y0 + act_y[i] * px_y);
+            if (ix < 0) ix = 0;
+            if (ix >= (long) npx) ix = (long) npx - 1;
+            if (iy < 0) iy = 0;
+            if (iy >= (long) npy) iy = (long) npy - 1;
+            act_isl_out[i] = pup_isl[(size_t) iy * npx + (size_t) ix];
+        }
+    }
+
+    free(pup_isl);
+    return n_isl;
 }
 
 static uint32_t mkdm_read_ref_nmodes(const char *raw_path)
@@ -633,11 +909,12 @@ static errno_t mkdmmodes_run_once(void)
     }
 
     /* Build orthonormal constrained subspace U_all:
-     *   row 0           : piston
-     *   rows 1, 2       : exact Tip (X-tilt) and Tilt (Y-tilt) if pin_tt == 1
-     *   next <=3 rows   : TT-orthogonal Subaru V-spider petals if null_petals == 1 */
-    double  *U_all = (double *) calloc((size_t) 8u * n_act, sizeof(double));
-    double  *tmp_v = (double *) malloc(sizeof(double) * n_act);
+     *   row 0            : piston
+     *   rows 1, 2        : exact Tip (X-tilt) and Tilt (Y-tilt) if pin_tt == 1
+     *   next <=12 rows   : TT-orthogonal pupil island-piston modes if null_petals == 1 */
+    const uint32_t MAX_ISLANDS = 12u;
+    double        *U_all       = (double *) calloc((size_t) 16u * n_act, sizeof(double));
+    double        *tmp_v       = (double *) malloc(sizeof(double) * n_act);
     if (U_all == NULL || tmp_v == NULL)
     {
         free(U_all);
@@ -679,26 +956,75 @@ static errno_t mkdmmodes_run_once(void)
     }
 
     uint32_t n_null_pet = 0;
+    uint32_t n_islands  = 0;
     if (p_null_petals != 0)
     {
-        double slope = tan((double) p_spider_deg * M_PI / 180.0);
-        for (int q = 0; q < 4; q++)
+        uint8_t *act_isl = (uint8_t *) calloc(n_act, sizeof(uint8_t));
+        if (act_isl != NULL)
         {
-            for (uint32_t i = 0; i < n_act; i++)
+            /* 1. Preferred telescope-agnostic path: BFS connected-components on .inpup */
+            n_islands = mkdm_label_actuators_from_pup(p_inpup, (double) p_dm_diam, D_pup, nx, ny,
+                                                      act_x, act_y, n_act, MAX_ISLANDS, act_isl);
+
+            /* 2. Fallback: BFS connected-components directly on indmmask (when spiders split mask) */
+            if (n_islands < 2u)
             {
-                double dx = act_x[i] - cx;
-                double dy = act_y[i] - cy;
-                int    qe = (dx >= 0.0) && (fabs(dy) < slope * dx);
-                int    qw = (dx < 0.0) && (fabs(dy) < slope * (-dx));
-                int    qn = (dy >= 0.0) && (!qe) && (!qw);
-                int    qs = (dy < 0.0) && (!qe) && (!qw);
-                int    in_q = (q == 0) ? qe : ((q == 1) ? qn : ((q == 2) ? qw : qs));
-                tmp_v[i]    = in_q ? 1.0 : 0.0;
+                uint8_t *dm_bin = (uint8_t *) calloc(npix, sizeof(uint8_t));
+                uint8_t *dm_isl = (uint8_t *) calloc(npix, sizeof(uint8_t));
+                if (dm_bin != NULL && dm_isl != NULL)
+                {
+                    for (uint32_t i = 0; i < n_act; i++) dm_bin[act_pix[i]] = 1u;
+                    uint32_t n_dm = mkdm_segment_binary_grid(dm_bin, nx, ny, MAX_ISLANDS, dm_isl);
+                    if (n_dm >= 2u)
+                    {
+                        n_islands = n_dm;
+                        for (uint32_t i = 0; i < n_act; i++) act_isl[i] = dm_isl[act_pix[i]];
+                    }
+                }
+                free(dm_bin);
+                free(dm_isl);
             }
-            if (mkdm_mgs_append(U_all, &p_all, n_act, tmp_v, 1.0e-6))
+
+            if (n_islands >= 2u)
             {
-                n_null_pet++;
+                for (uint32_t q = 1u; q <= n_islands && p_all < 15u; q++)
+                {
+                    for (uint32_t i = 0; i < n_act; i++)
+                    {
+                        tmp_v[i] = (act_isl[i] == (uint8_t) q) ? 1.0 : 0.0;
+                    }
+                    if (mkdm_mgs_append(U_all, &p_all, n_act, tmp_v, 1.0e-6))
+                    {
+                        n_null_pet++;
+                    }
+                }
             }
+            else
+            {
+                /* 3. Legacy fallback only when .inpup is unset and dmmask is 1-connected */
+                n_islands    = 4u;
+                double slope = tan((double) p_spider_deg * M_PI / 180.0);
+                for (int q = 0; q < 4; q++)
+                {
+                    for (uint32_t i = 0; i < n_act; i++)
+                    {
+                        double dx   = act_x[i] - cx;
+                        double dy   = act_y[i] - cy;
+                        int    is_ns = fabs(dx) < slope * fabs(dy);
+                        int    qe   = (!is_ns) && (dx >= 0.0);
+                        int    qw   = (!is_ns) && (dx < 0.0);
+                        int    qn   = is_ns && (dy >= 0.0);
+                        int    qs   = is_ns && (dy < 0.0);
+                        int    in_q = (q == 0) ? qe : ((q == 1) ? qn : ((q == 2) ? qw : qs));
+                        tmp_v[i]    = in_q ? 1.0 : 0.0;
+                    }
+                    if (mkdm_mgs_append(U_all, &p_all, n_act, tmp_v, 1.0e-6))
+                    {
+                        n_null_pet++;
+                    }
+                }
+            }
+            free(act_isl);
         }
     }
     free(tmp_v);
@@ -954,14 +1280,15 @@ static errno_t mkdmmodes_run_once(void)
     double dt = mkdm_wall_s() - t0;
     o_nbmode      = target_mode;
     o_n_act       = n_act;
+    o_n_islands   = n_islands;
     o_dm_orth_max = (float) max_off;
     o_dm_cond     = cond_est;
     o_solve_s     = (float) dt;
 
-    printf("[mkdmmodes] basis=%s (%ux%u, n_act=%u, M=%u, pin_tt=%d, null_petals=%u) "
+    printf("[mkdmmodes] basis=%s (%ux%u, n_act=%u, M=%u, pin_tt=%d, islands=%u, null_petals=%u) "
            "DM_orth_max=%.2e DM_cond=%.5f in %.2fs -> %s\n",
-           tag, nx, ny, n_act, target_mode, has_tt, n_null_pet, max_off, (double) cond_est, dt,
-           p_outcmdm);
+           tag, nx, ny, n_act, target_mode, has_tt, n_islands, n_null_pet, max_off,
+           (double) cond_est, dt, p_outcmdm);
 
     free(cube);
     free(A);

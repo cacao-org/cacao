@@ -69,7 +69,6 @@ static float    p_ms_max                                  = 2.25f;
 static float    p_lam_dm                                  = 1.0e-4f;
 static float    p_lam_slew                                = 0.0f;
 static float    p_rv_gdc_scale                            = 60.0f;
-static float    p_gdc_base                                = 3.0f;
 static uint32_t p_pf_mode                                 = 1;
 static float    p_pf_mix_max                              = 0.98f;
 static float    p_pf_prior_w                              = 0.0f;
@@ -185,9 +184,6 @@ static uint32_t o_cmodes_rot_m  = 0;
     X(".rv_gdc_scale", &p_rv_gdc_scale, FPTYPE_FLOAT32, 0,                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "Fisher DC windup ceiling G0/kappa_m (<=0 = disabled)")                                     \
-    X(".gdc_base", &p_gdc_base, FPTYPE_FLOAT32, 0,                                                \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "baseline Wiener static DC windup budget G0/kappa + sig^2/(3*bar_opt*kappa)^2 (<=0=off)")   \
     X(".pf_mode", &p_pf_mode, FPTYPE_UINT32, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "coordinated PF law (0=safe convex, 1=parallel residual-integrator)")                       \
@@ -409,7 +405,6 @@ static void snapshot_mopt_cfg(MOPT_CFG *cfg, double fs_cur)
     cfg->g_max            = p_g_max;
     cfg->alpha_max_hi     = p_alpha_max_hi;
     cfg->rv_gdc_scale     = p_rv_gdc_scale;
-    cfg->gdc_base         = p_gdc_base;
     cfg->pf_mode          = p_pf_mode;
     cfg->pf_mix_max       = p_pf_mix_max;
     cfg->pf_prior_w       = p_pf_prior_w;
