@@ -21,8 +21,9 @@
  *      CACAO `CMmodesDM.fits` conventions.
  *   3. Optional pinned Tip/Tilt (modes 0 and 1) for drop-in compatibility with downstream
  *      TT gain/leak/PF/ZPO controls (`MGAIN_TT`, `PF_LO_NMODE`, `ZPO_TT_SCALE`).
- *   4. Optional exact nulling of the 3 TT-orthogonal Subaru V-spider quadrant-piston petal
- *      modes (`null_petals=ON`) prior to eigendecomposition for Stage-2 SCExAO DM2.
+ *   4. Generic BFS optical pupil-island piston handling (`null_petals=ON` to exclude
+ *      TT-orthogonal island-piston modes, e.g. Stage-2 DM2; or `pin_petals=ON` to isolate
+ *      them canonically right after Tip/Tilt, e.g. Stage-1 DM1).
  */
 
 // MILK_CMAKE_MANDATE_LAPACKE
@@ -66,6 +67,7 @@ static float    p_pup_diam                               = 0.0f;
 static float    p_dm_diam                                = 0.0f;
 static int64_t  p_pin_tt                                 = 1;
 static int64_t  p_null_petals                            = 0;
+static int64_t  p_pin_petals                             = 0;
 static float    p_spider_deg                             = 51.75f;
 static float    p_lap_sigma                              = 0.75f;
 static float    p_lap_rmax                               = 3.5f;
@@ -74,6 +76,7 @@ static float    p_mode_frac                              = 0.88f;
 static uint32_t o_nbmode      = 0;
 static uint32_t o_n_act       = 0;
 static uint32_t o_n_islands   = 0;
+static uint32_t o_n_petals    = 0;
 static float    o_dm_orth_max = 0.0f;
 static float    o_dm_cond     = 1.0f;
 static float    o_solve_s     = 0.0f;
@@ -103,6 +106,8 @@ static float    o_solve_s     = 0.0f;
       "pin modes 0 and 1 to exact orthonormal Tip and Tilt on dmmask")                             \
     X(".null_petals", &p_null_petals, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
       "project out TT-orthogonal pupil island-piston modes prior to eigen-solve")                  \
+    X(".pin_petals", &p_pin_petals, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
+      "pin canonical TT-orthogonal pupil island-piston modes right after Tip/Tilt")                \
     X(".spider_deg", &p_spider_deg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
       "legacy fallback spider half-angle [deg] when .inpup is unset and dmmask is 1-connected")    \
     X(".lap_sigma", &p_lap_sigma, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
@@ -116,7 +121,9 @@ static float    o_solve_s     = 0.0f;
     X(".out.n_act", &o_n_act, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                             \
       "number of active controlled DM actuators")                                                  \
     X(".out.n_islands", &o_n_islands, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "number of detected pupil islands used for island-piston nulling")                           \
+      "number of detected pupil islands used for island-piston handling")                          \
+    X(".out.n_petals", &o_n_petals, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
+      "number of TT-orthogonal island-piston modes pinned or nulled")                              \
     X(".out.dm_orth_max", &o_dm_orth_max, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
       "max off-diagonal DM inner product across leading 128 modes")                                \
     X(".out.dm_cond", &o_dm_cond, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                        \
@@ -388,7 +395,6 @@ static uint32_t mkdm_segment_binary_grid(const uint8_t *bin,
 
     if (n_isl >= 1u)
     {
-        uint32_t head = 0, tail = 0;
         for (uint32_t p = 0; p < ntot; p++)
         {
             if (comp[p] <= 0)
@@ -400,35 +406,127 @@ static uint32_t mkdm_segment_binary_grid(const uint8_t *bin,
                 if (comp[p] == keep_id[j])
                 {
                     isl_out[p] = (uint8_t) (j + 1u);
-                    q[tail++]  = p;
                     break;
                 }
             }
         }
-        /* Multi-source 4-neighbor BFS Voronoi dilation across spider shadows and edges */
-        while (head < tail)
+        /* Exact isotropic Euclidean Voronoi dilation across spider shadows and edges
+         * via separable 1D Felzenszwalb-Huttenlocher squared distance transform per island. */
+        uint32_t  max_dim = (gx > gy) ? gx : gy;
+        uint32_t *best_d2 = (uint32_t *) malloc(sizeof(uint32_t) * ntot);
+        uint32_t *col_d2  = (uint32_t *) malloc(sizeof(uint32_t) * ntot);
+        int32_t  *v_env   = (int32_t *) malloc(sizeof(int32_t) * max_dim);
+        double   *z_env   = (double *) malloc(sizeof(double) * (max_dim + 1u));
+        const uint32_t INF_D2 = (uint32_t) (gx * gx + gy * gy + 1u);
+        if (best_d2 != NULL && col_d2 != NULL && v_env != NULL && z_env != NULL)
         {
-            uint32_t cur = q[head++];
-            uint8_t  lbl = isl_out[cur];
-            uint32_t cy  = cur / gx;
-            uint32_t cx  = cur % gx;
-            if (cx > 0u && isl_out[cur - 1u] == 0u)
+            for (uint32_t p = 0; p < ntot; p++)
             {
-                isl_out[cur - 1u] = lbl; q[tail++] = cur - 1u;
+                best_d2[p] = (isl_out[p] != 0u) ? 0u : INF_D2;
             }
-            if (cx + 1u < gx && isl_out[cur + 1u] == 0u)
+            for (uint32_t j = 1u; j <= n_isl; j++)
             {
-                isl_out[cur + 1u] = lbl; q[tail++] = cur + 1u;
-            }
-            if (cy > 0u && isl_out[cur - gx] == 0u)
-            {
-                isl_out[cur - gx] = lbl; q[tail++] = cur - gx;
-            }
-            if (cy + 1u < gy && isl_out[cur + gx] == 0u)
-            {
-                isl_out[cur + gx] = lbl; q[tail++] = cur + gx;
+                /* Pass 1: exact vertical squared distance to island j */
+                for (uint32_t x = 0; x < gx; x++)
+                {
+                    uint32_t d = INF_D2;
+                    for (uint32_t y = 0; y < gy; y++)
+                    {
+                        uint32_t p = y * gx + x;
+                        if (isl_out[p] == (uint8_t) j)
+                        {
+                            d = 0u;
+                        }
+                        else if (d < INF_D2)
+                        {
+                            d++;
+                        }
+                        col_d2[p] = (d < INF_D2) ? (d * d) : INF_D2;
+                    }
+                    d = INF_D2;
+                    for (int32_t y = (int32_t) gy - 1; y >= 0; y--)
+                    {
+                        uint32_t p = (uint32_t) y * gx + x;
+                        if (isl_out[p] == (uint8_t) j)
+                        {
+                            d = 0u;
+                        }
+                        else if (d < INF_D2)
+                        {
+                            d++;
+                        }
+                        if (d < INF_D2)
+                        {
+                            uint32_t d2 = d * d;
+                            if (d2 < col_d2[p])
+                            {
+                                col_d2[p] = d2;
+                            }
+                        }
+                    }
+                }
+                /* Pass 2: exact horizontal lower envelope of parabolas per row */
+                for (uint32_t y = 0; y < gy; y++)
+                {
+                    const uint32_t *row = &col_d2[(size_t) y * gx];
+                    int32_t         k   = -1;
+                    for (uint32_t x = 0; x < gx; x++)
+                    {
+                        if (row[x] >= INF_D2)
+                        {
+                            continue;
+                        }
+                        double fx = (double) row[x];
+                        double dx = (double) x;
+                        double s  = -1.0e30;
+                        while (k >= 0)
+                        {
+                            int32_t vk = v_env[k];
+                            double  dv = (double) vk;
+                            s = ((fx + dx * dx) - ((double) row[vk] + dv * dv)) / (2.0 * (dx - dv));
+                            if (s > z_env[k])
+                            {
+                                break;
+                            }
+                            k--;
+                        }
+                        k++;
+                        v_env[k] = (int32_t) x;
+                        z_env[k] = (k == 0) ? -1.0e30 : s;
+                        z_env[k + 1] = 1.0e30;
+                    }
+                    if (k < 0)
+                    {
+                        continue;
+                    }
+                    int32_t env_i = 0;
+                    for (uint32_t x = 0; x < gx; x++)
+                    {
+                        uint32_t p = y * gx + x;
+                        if (best_d2[p] == 0u)
+                        {
+                            continue;
+                        }
+                        while (z_env[env_i + 1] < (double) x)
+                        {
+                            env_i++;
+                        }
+                        int32_t  vx  = v_env[env_i];
+                        int32_t  ddx = (int32_t) x - vx;
+                        uint32_t d2  = (uint32_t) (ddx * ddx) + row[vx];
+                        if (d2 < best_d2[p])
+                        {
+                            best_d2[p] = d2;
+                            isl_out[p] = (uint8_t) j;
+                        }
+                    }
+                }
             }
         }
+        free(z_env);
+        free(v_env);
+        free(col_d2);
+        free(best_d2);
     }
 
     free(keep_id);
@@ -573,7 +671,9 @@ static int mkdm_write_fits_3d(const char *raw_path,
                               uint32_t    n_act,
                               float       L0_diam,
                               int         pin_tt,
-                              int         null_petals,
+                              uint32_t    n_islands,
+                              uint32_t    n_null_pet,
+                              uint32_t    n_pin_pet,
                               float       dm_orth_max,
                               float       dm_cond)
 {
@@ -599,9 +699,14 @@ static int mkdm_write_fits_3d(const char *raw_path,
 
     char btag[32];
     snprintf(btag, sizeof(btag), "%s", basis_tag);
-    long  l_nact = (long) n_act;
-    long  l_tt   = (long) (pin_tt ? 1 : 0);
-    long  l_pet  = (long) (null_petals ? 1 : 0);
+    long  l_nact   = (long) n_act;
+    long  l_tt     = (long) (pin_tt ? 1 : 0);
+    long  l_npet   = (long) (n_null_pet > 0u ? 1 : 0);
+    long  l_ppet   = (long) (n_pin_pet > 0u ? 1 : 0);
+    long  l_nisl   = (long) n_islands;
+    long  l_petcnt = (long) (n_pin_pet > 0u ? n_pin_pet : n_null_pet);
+    long  l_petpin = (long) n_pin_pet;
+    long  l_petnul = (long) n_null_pet;
     double d_l0  = (double) L0_diam;
     double d_ort = (double) dm_orth_max;
     double d_cnd = (double) dm_cond;
@@ -610,7 +715,12 @@ static int mkdm_write_fits_3d(const char *raw_path,
     fits_update_key(fptr, TLONG, "NACT_CTR", &l_nact, "Active controlled DM actuators", &status);
     fits_update_key(fptr, TDOUBLE, "L0_DIAM", &d_l0, "von Karman L0/D ratio", &status);
     fits_update_key(fptr, TLONG, "PIN_TT", &l_tt, "Modes 0-1 pinned to Tip/Tilt", &status);
-    fits_update_key(fptr, TLONG, "NULLPET", &l_pet, "Subaru V-spider petals nulled", &status);
+    fits_update_key(fptr, TLONG, "NULLPET", &l_npet, "Pupil island-piston modes nulled", &status);
+    fits_update_key(fptr, TLONG, "PINPET", &l_ppet, "Pupil island-piston modes pinned after TT", &status);
+    fits_update_key(fptr, TLONG, "NISLANDS", &l_nisl, "Detected optical pupil islands", &status);
+    fits_update_key(fptr, TLONG, "NPETALS", &l_petcnt, "Island-piston modes pinned or nulled", &status);
+    fits_update_key(fptr, TLONG, "NPETPIN", &l_petpin, "Pinned island-piston mode count", &status);
+    fits_update_key(fptr, TLONG, "NPETNULL", &l_petnul, "Nulled island-piston mode count", &status);
     fits_update_key(fptr, TDOUBLE, "DM_ORTH", &d_ort, "Max off-diag DM inner product", &status);
     fits_update_key(fptr, TDOUBLE, "DM_COND", &d_cnd, "DM basis condition number", &status);
 
@@ -839,6 +949,13 @@ static errno_t mkdmmodes_run_once(void)
         return RETURN_FAILURE;
     }
 
+    if (p_null_petals != 0 && p_pin_petals != 0)
+    {
+        fprintf(stderr,
+                "[mkdmmodes] ERROR: .null_petals and .pin_petals are mutually exclusive\n");
+        return RETURN_FAILURE;
+    }
+
     float   *mask_f = NULL;
     uint32_t nx     = 0;
     uint32_t ny     = 0;
@@ -909,11 +1026,12 @@ static errno_t mkdmmodes_run_once(void)
     }
 
     /* Build orthonormal constrained subspace U_all:
-     *   row 0            : piston
-     *   rows 1, 2        : exact Tip (X-tilt) and Tilt (Y-tilt) if pin_tt == 1
-     *   next <=12 rows   : TT-orthogonal pupil island-piston modes if null_petals == 1 */
-    const uint32_t MAX_ISLANDS = 12u;
-    double        *U_all       = (double *) calloc((size_t) 16u * n_act, sizeof(double));
+     *   row 0              : piston
+     *   rows 1, 2          : exact Tip (X-tilt) and Tilt (Y-tilt) if pin_tt == 1
+     *   next <=MAX_ISLANDS : TT-orthogonal pupil island-piston modes if null_petals or pin_petals */
+    const uint32_t MAX_ISLANDS = 32u;
+    const uint32_t U_MAX_ROWS  = 3u + MAX_ISLANDS;
+    double        *U_all       = (double *) calloc((size_t) U_MAX_ROWS * n_act, sizeof(double));
     double        *tmp_v       = (double *) malloc(sizeof(double) * n_act);
     if (U_all == NULL || tmp_v == NULL)
     {
@@ -955,19 +1073,27 @@ static errno_t mkdmmodes_run_once(void)
         }
     }
 
-    uint32_t n_null_pet = 0;
-    uint32_t n_islands  = 0;
-    if (p_null_petals != 0)
+    uint32_t pet_row0  = p_all;
+    uint32_t n_pet     = 0;
+    uint32_t n_islands = 0;
+    int      has_inpup = (p_inpup[0] != '\0' && strcmp(p_inpup, "none") != 0);
+    if (p_null_petals != 0 || p_pin_petals != 0)
     {
         uint8_t *act_isl = (uint8_t *) calloc(n_act, sizeof(uint8_t));
         if (act_isl != NULL)
         {
-            /* 1. Preferred telescope-agnostic path: BFS connected-components on .inpup */
-            n_islands = mkdm_label_actuators_from_pup(p_inpup, (double) p_dm_diam, D_pup, nx, ny,
-                                                      act_x, act_y, n_act, MAX_ISLANDS, act_isl);
+            /* 1. Preferred telescope-agnostic path: BFS connected-components on .inpup.
+             *    When .inpup is valid and has 1 connected island (unobstructed/monolithic),
+             *    n_islands==1 is authoritative -> 0 island-piston modes (never fall back!). */
+            if (has_inpup)
+            {
+                n_islands = mkdm_label_actuators_from_pup(p_inpup, (double) p_dm_diam, D_pup, nx,
+                                                          ny, act_x, act_y, n_act, MAX_ISLANDS,
+                                                          act_isl);
+            }
 
-            /* 2. Fallback: BFS connected-components directly on indmmask (when spiders split mask) */
-            if (n_islands < 2u)
+            /* 2. Fallback when .inpup is unset (or unreadable): BFS directly on indmmask */
+            if (n_islands == 0u)
             {
                 uint8_t *dm_bin = (uint8_t *) calloc(npix, sizeof(uint8_t));
                 uint8_t *dm_isl = (uint8_t *) calloc(npix, sizeof(uint8_t));
@@ -975,7 +1101,7 @@ static errno_t mkdmmodes_run_once(void)
                 {
                     for (uint32_t i = 0; i < n_act; i++) dm_bin[act_pix[i]] = 1u;
                     uint32_t n_dm = mkdm_segment_binary_grid(dm_bin, nx, ny, MAX_ISLANDS, dm_isl);
-                    if (n_dm >= 2u)
+                    if (n_dm >= 1u)
                     {
                         n_islands = n_dm;
                         for (uint32_t i = 0; i < n_act; i++) act_isl[i] = dm_isl[act_pix[i]];
@@ -987,7 +1113,7 @@ static errno_t mkdmmodes_run_once(void)
 
             if (n_islands >= 2u)
             {
-                for (uint32_t q = 1u; q <= n_islands && p_all < 15u; q++)
+                for (uint32_t q = 1u; q <= n_islands && p_all < U_MAX_ROWS; q++)
                 {
                     for (uint32_t i = 0; i < n_act; i++)
                     {
@@ -995,32 +1121,32 @@ static errno_t mkdmmodes_run_once(void)
                     }
                     if (mkdm_mgs_append(U_all, &p_all, n_act, tmp_v, 1.0e-6))
                     {
-                        n_null_pet++;
+                        n_pet++;
                     }
                 }
             }
-            else
+            else if (p_null_petals != 0 && !has_inpup)
             {
-                /* 3. Legacy fallback only when .inpup is unset and dmmask is 1-connected */
+                /* 3. Legacy fallback ONLY for .null_petals when .inpup is unset and dmmask is 1-connected */
                 n_islands    = 4u;
                 double slope = tan((double) p_spider_deg * M_PI / 180.0);
-                for (int q = 0; q < 4; q++)
+                for (int q = 0; q < 4 && p_all < U_MAX_ROWS; q++)
                 {
                     for (uint32_t i = 0; i < n_act; i++)
                     {
-                        double dx   = act_x[i] - cx;
-                        double dy   = act_y[i] - cy;
+                        double dx    = act_x[i] - cx;
+                        double dy    = act_y[i] - cy;
                         int    is_ns = fabs(dx) < slope * fabs(dy);
-                        int    qe   = (!is_ns) && (dx >= 0.0);
-                        int    qw   = (!is_ns) && (dx < 0.0);
-                        int    qn   = is_ns && (dy >= 0.0);
-                        int    qs   = is_ns && (dy < 0.0);
-                        int    in_q = (q == 0) ? qe : ((q == 1) ? qn : ((q == 2) ? qw : qs));
-                        tmp_v[i]    = in_q ? 1.0 : 0.0;
+                        int    qe    = (!is_ns) && (dx >= 0.0);
+                        int    qw    = (!is_ns) && (dx < 0.0);
+                        int    qn    = is_ns && (dy >= 0.0);
+                        int    qs    = is_ns && (dy < 0.0);
+                        int    in_q  = (q == 0) ? qe : ((q == 1) ? qn : ((q == 2) ? qw : qs));
+                        tmp_v[i]     = in_q ? 1.0 : 0.0;
                     }
                     if (mkdm_mgs_append(U_all, &p_all, n_act, tmp_v, 1.0e-6))
                     {
-                        n_null_pet++;
+                        n_pet++;
                     }
                 }
             }
@@ -1029,9 +1155,13 @@ static errno_t mkdmmodes_run_once(void)
     }
     free(tmp_v);
 
+    uint32_t n_null_pet = (p_null_petals != 0) ? n_pet : 0u;
+    uint32_t n_pin_pet  = (p_pin_petals != 0) ? n_pet : 0u;
+
     /* Determine output mode count M */
     uint32_t n_keep_tt   = has_tt ? 2u : 0u;
-    uint32_t max_avail   = (n_act > p_all) ? (n_act - p_all + n_keep_tt) : n_keep_tt;
+    uint32_t n_keep_pin  = n_keep_tt + n_pin_pet;
+    uint32_t max_avail   = (n_act > p_all) ? (n_act - p_all + n_keep_pin) : n_keep_pin;
     uint32_t target_mode = p_nbmode;
     if (target_mode == 0u)
     {
@@ -1050,7 +1180,7 @@ static errno_t mkdmmodes_run_once(void)
     {
         target_mode = max_avail;
     }
-    if (target_mode < n_keep_tt + 1u)
+    if (target_mode < n_keep_pin + 1u)
     {
         fprintf(stderr, "[mkdmmodes] ERROR: target_mode=%u too small (max_avail=%u)\n",
                 target_mode, max_avail);
@@ -1075,6 +1205,7 @@ static errno_t mkdmmodes_run_once(void)
         return RETURN_FAILURE;
     }
 
+    double proj_pen = 0.0;
     if (!is_fourier)
     {
         /* Track B1: Exact von Karman pupil phase-covariance Karhunen-Loeve operator */
@@ -1110,9 +1241,7 @@ static errno_t mkdmmodes_run_once(void)
             }
         }
         free(lut.vals);
-
-        /* Project out {piston, [Tip, Tilt], [petals]} -> they get eigenvalue 0.0 */
-        mkdm_project_sym(A, U_all, n_act, p_all, 0.0);
+        proj_pen = 0.0;
     }
     else
     {
@@ -1156,11 +1285,90 @@ static errno_t mkdmmodes_run_once(void)
                 max_diag = dsum;
             }
         }
-
-        /* Project out U_all and shift its eigenvalues above the entire Laplacian spectrum */
-        double pen = (max_diag > 1.0e-6) ? (20.0 * max_diag) : 100.0;
-        mkdm_project_sym(A, U_all, n_act, p_all, pen);
+        proj_pen = (max_diag > 1.0e-6) ? (20.0 * max_diag) : 100.0;
     }
+
+    /* Canonicalize pinned island-piston basis via tiny projected eigenproblem
+     * M_pet = U_pet * A * U_pet^T (rotation- and island-labeling-invariant for any K). */
+    if (n_pin_pet >= 2u)
+    {
+        double *U_pet  = &U_all[(size_t) pet_row0 * n_act];
+        double *W_pet  = (double *) calloc((size_t) n_pin_pet * n_act, sizeof(double));
+        double *M_pet  = (double *) calloc((size_t) n_pin_pet * n_pin_pet, sizeof(double));
+        double *ev_pet = (double *) calloc(n_pin_pet, sizeof(double));
+        double *U_rot  = (double *) calloc((size_t) n_pin_pet * n_act, sizeof(double));
+        if (W_pet != NULL && M_pet != NULL && ev_pet != NULL && U_rot != NULL)
+        {
+#ifdef HAVE_BLAS
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int) n_pin_pet, (int) n_act,
+                        (int) n_act, 1.0, U_pet, (int) n_act, A, (int) n_act, 0.0, W_pet,
+                        (int) n_act);
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) n_pin_pet, (int) n_pin_pet,
+                        (int) n_act, 1.0, W_pet, (int) n_act, U_pet, (int) n_act, 0.0, M_pet,
+                        (int) n_pin_pet);
+#else
+            for (uint32_t r = 0; r < n_pin_pet; r++)
+            {
+                const double *ur = &U_pet[(size_t) r * n_act];
+                double       *wr = &W_pet[(size_t) r * n_act];
+                for (uint32_t j = 0; j < n_act; j++)
+                {
+                    double s = 0.0;
+                    for (uint32_t k = 0; k < n_act; k++) s += ur[k] * A[(size_t) k * n_act + j];
+                    wr[j] = s;
+                }
+            }
+            for (uint32_t r = 0; r < n_pin_pet; r++)
+            {
+                for (uint32_t c = 0; c < n_pin_pet; c++)
+                {
+                    double s = 0.0;
+                    for (uint32_t k = 0; k < n_act; k++)
+                        s += W_pet[(size_t) r * n_act + k] * U_pet[(size_t) c * n_act + k];
+                    M_pet[(size_t) r * n_pin_pet + c] = s;
+                }
+            }
+#endif
+            for (uint32_t r = 0; r < n_pin_pet; r++)
+            {
+                for (uint32_t c = r + 1u; c < n_pin_pet; c++)
+                {
+                    double v = 0.5 * (M_pet[(size_t) r * n_pin_pet + c] +
+                                      M_pet[(size_t) c * n_pin_pet + r]);
+                    M_pet[(size_t) r * n_pin_pet + c] = v;
+                    M_pet[(size_t) c * n_pin_pet + r] = v;
+                }
+            }
+            lapack_int pinfo = LAPACKE_dsyevd(LAPACK_ROW_MAJOR, 'V', 'U', (lapack_int) n_pin_pet,
+                                              M_pet, (lapack_int) n_pin_pet, ev_pet);
+            if (pinfo == 0)
+            {
+                /* dm-fourier: ascending Laplacian eigenvalue; dm-kl: descending KL variance */
+                for (uint32_t k = 0; k < n_pin_pet; k++)
+                {
+                    uint32_t ecol = is_fourier ? k : (n_pin_pet - 1u - k);
+                    double  *dst  = &U_rot[(size_t) k * n_act];
+                    for (uint32_t r = 0; r < n_pin_pet; r++)
+                    {
+                        double        coeff = M_pet[(size_t) r * n_pin_pet + ecol];
+                        const double *ur    = &U_pet[(size_t) r * n_act];
+                        for (uint32_t i = 0; i < n_act; i++)
+                        {
+                            dst[i] += coeff * ur[i];
+                        }
+                    }
+                }
+                memcpy(U_pet, U_rot, sizeof(double) * (size_t) n_pin_pet * n_act);
+            }
+        }
+        free(U_rot);
+        free(ev_pet);
+        free(M_pet);
+        free(W_pet);
+    }
+
+    /* Project out {piston, [Tip, Tilt], [island-piston petals]} prior to full eigen-solve */
+    mkdm_project_sym(A, U_all, n_act, p_all, proj_pen);
 
     /* Full symmetric eigendecomposition (eigenvalues returned in ascending order) */
     lapack_int info = LAPACKE_dsyevd(LAPACK_ROW_MAJOR, 'V', 'U', (lapack_int) n_act, A,
@@ -1214,6 +1422,32 @@ static errno_t mkdmmodes_run_once(void)
             m1[act_pix[i]] = (float) (fy * uty[i]);
         }
         out_m = 2u;
+    }
+
+    if (n_pin_pet > 0u)
+    {
+        for (uint32_t k = 0; k < n_pin_pet; k++)
+        {
+            const double *up      = &U_all[(size_t) (pet_row0 + k) * n_act];
+            double        max_abs = 0.0;
+            double        max_val = 1.0;
+            for (uint32_t i = 0; i < n_act; i++)
+            {
+                double av = fabs(up[i]);
+                if (av > max_abs)
+                {
+                    max_abs = av;
+                    max_val = up[i];
+                }
+            }
+            double sgn = (max_val < 0.0) ? -rms_scale : rms_scale;
+            float *dst = &cube[(size_t) (out_m + k) * npix];
+            for (uint32_t i = 0; i < n_act; i++)
+            {
+                dst[act_pix[i]] = (float) (sgn * up[i]);
+            }
+        }
+        out_m += n_pin_pet;
     }
 
     uint32_t n_rem = target_mode - out_m;
@@ -1275,19 +1509,21 @@ static errno_t mkdmmodes_run_once(void)
     const char *tag = is_fourier ? "dm-fourier" : "dm-kl";
 
     int wr_rc = mkdm_write_fits_3d(p_outcmdm, cube, nx, ny, target_mode, tag, n_act, p_L0_diam,
-                                   has_tt, (n_null_pet > 0u), (float) max_off, cond_est);
+                                   has_tt, n_islands, n_null_pet, n_pin_pet, (float) max_off,
+                                   cond_est);
 
     double dt = mkdm_wall_s() - t0;
     o_nbmode      = target_mode;
     o_n_act       = n_act;
     o_n_islands   = n_islands;
+    o_n_petals    = (n_pin_pet > 0u) ? n_pin_pet : n_null_pet;
     o_dm_orth_max = (float) max_off;
     o_dm_cond     = cond_est;
     o_solve_s     = (float) dt;
 
-    printf("[mkdmmodes] basis=%s (%ux%u, n_act=%u, M=%u, pin_tt=%d, islands=%u, null_petals=%u) "
-           "DM_orth_max=%.2e DM_cond=%.5f in %.2fs -> %s\n",
-           tag, nx, ny, n_act, target_mode, has_tt, n_islands, n_null_pet, max_off,
+    printf("[mkdmmodes] basis=%s (%ux%u, n_act=%u, M=%u, pin_tt=%d, islands=%u, null_petals=%u, "
+           "pin_petals=%u) DM_orth_max=%.2e DM_cond=%.5f in %.2fs -> %s\n",
+           tag, nx, ny, n_act, target_mode, has_tt, n_islands, n_null_pet, n_pin_pet, max_off,
            (double) cond_est, dt, p_outcmdm);
 
     free(cube);
