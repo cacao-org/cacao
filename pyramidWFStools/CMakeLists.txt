@@ -19,7 +19,9 @@ set(PYWFS_FFT_SOURCES
     pywfs_fft_prop.c
     pywfs_fft_solve_lap.c
     pywfs_fft_rnull.c
-    pywfs_fft_ctx.c)
+    pywfs_fft_ctx.c
+    pywfs_fft_fisher_prop.c
+    pywfs_fft_fisher.c)
 
 set(PYWFS_FFTCAL_SOURCES
     pywfs_fftcal_io.c
