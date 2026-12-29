@@ -11,6 +11,7 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 # MILK_CMAKE_MANDATE_* comments in the .c files and wired by milk_add_runnable_module().
 file(GLOB SOURCEFILES "*.c" "*.cpp")
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
+list(FILTER INCLUDEFILES EXCLUDE REGEX "_internal\\.h$")
 file(GLOB SCRIPTS "scripts/*")
 
 project(lib_${LIBNAME}_project)
