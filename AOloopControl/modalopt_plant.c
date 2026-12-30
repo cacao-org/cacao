@@ -22,11 +22,12 @@
 #include "AOloopControl/modalopt_internal.h"
 
 static const double MOPT_G_BASE[MOPT_N_G_GRID] = {
-    0.0,  0.015, 0.03, 0.05, 0.08, 0.12, 0.16, 0.21, 0.26,
-    0.32, 0.38,  0.44, 0.50, 0.56, 0.62, 0.68, 0.74, 0.82
+    0.0,  0.005, 0.010, 0.015, 0.025, 0.04, 0.06, 0.09, 0.12, 0.16,
+    0.21, 0.26,  0.32,  0.38,  0.44,  0.50, 0.58, 0.66, 0.74, 0.82
 };
 static const double MOPT_A_BASE[MOPT_N_A_GRID] = {
-    0.75, 0.82, 0.88, 0.92, 0.95, 0.97, 0.985, 0.992, 0.9965, 0.9995
+    0.75,  0.82,  0.88,  0.92,   0.95,   0.97,   0.985,  0.992,
+    0.996, 0.998, 0.999, 0.9995, 0.9998, 0.99992, 0.99998
 };
 
 void mopt_fft1d_c2c(float *re_im, uint32_t n)
@@ -331,7 +332,7 @@ int mopt_is_stable_pair(double        g_eff,
                         const double *cos_wd,
                         const double *sin_wd)
 {
-    if (alpha < 0.0 || alpha >= 0.99995 || g_eff < 0.0)
+    if (alpha < 0.0 || alpha >= 0.99999 || g_eff < 0.0)
     {
         return 0;
     }
@@ -485,18 +486,18 @@ uint32_t mopt_build_grid(MOPT_GRID    *gr,
     /* Build clamped unique alpha candidates spanning [alpha_min, alpha_max] */
     double   a_list[MOPT_N_A_GRID + 2];
     uint32_t na   = 0;
-    double   amin = (alpha_min < 0.50) ? 0.50 : ((alpha_min > 0.999) ? 0.999 : alpha_min);
-    double   amax = (alpha_max < amin) ? amin : ((alpha_max > 0.9999) ? 0.9999 : alpha_max);
+    double   amin = (alpha_min < 0.50) ? 0.50 : ((alpha_min > 0.9999) ? 0.9999 : alpha_min);
+    double   amax = (alpha_max < amin) ? amin : ((alpha_max > 0.99998) ? 0.99998 : alpha_max);
     a_list[na++]  = amin;
     for (uint32_t ia = 0; ia < MOPT_N_A_GRID; ia++)
     {
         double av = MOPT_A_BASE[ia];
-        if (av > amin + 1.0e-4 && av < amax - 1.0e-4)
+        if (av > amin + 1.0e-6 && av < amax - 1.0e-6)
         {
             a_list[na++] = av;
         }
     }
-    if (amax > amin + 1.0e-4)
+    if (amax > amin + 1.0e-6)
     {
         a_list[na++] = amax;
     }
@@ -869,6 +870,7 @@ void mopt_state_free(MOPT_STATE *st)
     free(st->ring_flg);
     free(st->ring_cln);
     free(st->pf_ring_cln);
+    free(st->dc_excused);
     free(st->med_buf);
     free(st->dc_wfs);
     free(st->r_coord);
@@ -963,6 +965,7 @@ int mopt_state_alloc(MOPT_STATE *st,
     st->ring_flg     = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
     st->ring_cln     = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
     st->pf_ring_cln  = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
+    st->dc_excused   = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
     st->med_buf      = (double *) calloc(NBmode, sizeof(double));
     st->dc_wfs       = (float *) calloc(NBmode, sizeof(float));
     st->r_coord      = (float *) calloc(NBmode, sizeof(float));
@@ -995,9 +998,9 @@ int mopt_state_alloc(MOPT_STATE *st,
         !st->n_eff_pf || !st->pf_dec_valid || !st->pf_active || !st->pf_was_act || !st->mode_snr ||
         !st->tau_mem_m || !st->g_pub || !st->a_pub || !st->mu_pub || !st->g_tgt || !st->a_tgt ||
         !st->mu_tgt || !st->og_vec || !st->pf_dc_vec || !st->ring_scl || !st->pf_ring_scl ||
-        !st->ring_flg || !st->ring_cln || !st->pf_ring_cln || !st->med_buf || !st->dc_wfs ||
-        !st->r_coord || !st->eb_bof || !st->geff_out || !st->bw_out || !st->dc_out ||
-        !st->eb_bin_y || !st->eb_sm_y || !pf_ok)
+        !st->ring_flg || !st->ring_cln || !st->pf_ring_cln || !st->dc_excused || !st->med_buf ||
+        !st->dc_wfs || !st->r_coord || !st->eb_bof || !st->geff_out || !st->bw_out ||
+        !st->dc_out || !st->eb_bin_y || !st->eb_sm_y || !pf_ok)
     {
         mopt_state_free(st);
         return 0;

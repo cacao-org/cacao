@@ -69,6 +69,7 @@ static float    p_ms_max                                  = 2.25f;
 static float    p_lam_dm                                  = 1.0e-4f;
 static float    p_lam_slew                                = 0.0f;
 static float    p_rv_gdc_scale                            = 60.0f;
+static float    p_dc_uncorr_max                           = 0.0f;
 static uint32_t p_pf_mode                                 = 1;
 static float    p_pf_mix_max                              = 0.98f;
 static float    p_pf_prior_w                              = 0.0f;
@@ -117,6 +118,7 @@ static float    o_mu_hi_med     = 0.0f;
 static float    o_geff_med      = 0.0f;
 static float    o_bw_med_hz     = 0.0f;
 static float    o_dc_uncorr_med = 0.0f;
+static uint32_t o_dc_viol_cnt   = 0;
 static float    o_snr_med       = 0.0f;
 static float    o_tau_med_s     = 0.0f;
 static float    o_ol_rms        = 0.0f;
@@ -184,6 +186,9 @@ static uint32_t o_cmodes_rot_m  = 0;
     X(".rv_gdc_scale", &p_rv_gdc_scale, FPTYPE_FLOAT32, 0,                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "Fisher DC windup ceiling G0/kappa_m (<=0 = disabled)")                                     \
+    X(".dc_uncorr_max", &p_dc_uncorr_max, FPTYPE_FLOAT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "max asymptotic DC uncorrected frac (<=0 = disabled)")                                      \
     X(".pf_mode", &p_pf_mode, FPTYPE_UINT32, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "coordinated PF law (0=safe convex, 1=parallel residual-integrator)")                       \
@@ -280,6 +285,8 @@ static uint32_t o_cmodes_rot_m  = 0;
       "median combined 0-dB rejection BW [Hz]")                                                   \
     X(".out.dc_uncorr_med", &o_dc_uncorr_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
       "median asymptotic uncorrected DC frac")                                                    \
+    X(".out.dc_viol_cnt", &o_dc_viol_cnt, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
+      "modes exceeding dc_uncorr_max (uncontrollable/excused)")                                   \
     X(".out.snr_med", &o_snr_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
       "median broadband modal SNR")                                                               \
     X(".out.tau_med_s", &o_tau_med_s, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
@@ -393,9 +400,9 @@ static void snapshot_mopt_cfg(MOPT_CFG *cfg, double fs_cur)
     memset(cfg, 0, sizeof(*cfg));
     cfg->fs_hz            = fs_cur;
     cfg->cur_lat          = (p_latency_fr >= 1.0f && p_latency_fr <= 24.0f) ? p_latency_fr : 2.5f;
-    cfg->cur_amin         = (p_alpha_min >= 0.50f && p_alpha_min <= 0.999f) ? p_alpha_min : 0.90f;
-    cfg->cur_amax         = (p_alpha_max >= cfg->cur_amin && p_alpha_max <= 0.9999f) ? p_alpha_max
-                                                                                     : 0.9995f;
+    cfg->cur_amin         = (p_alpha_min >= 0.50f && p_alpha_min <= 0.9999f) ? p_alpha_min : 0.90f;
+    cfg->cur_amax         = (p_alpha_max >= cfg->cur_amin && p_alpha_max <= 0.99998f) ? p_alpha_max
+                                                                                      : 0.9995f;
     cfg->cur_msmax        = (p_ms_max >= 1.30f && p_ms_max <= 6.0f) ? p_ms_max : 2.25f;
     cfg->lam_dm           = (p_lam_dm >= 0.0f) ? p_lam_dm : 0.0f;
     cfg->lam_slew         = (p_lam_slew >= 0.0f) ? p_lam_slew : 0.0f;
@@ -405,6 +412,8 @@ static void snapshot_mopt_cfg(MOPT_CFG *cfg, double fs_cur)
     cfg->g_max            = p_g_max;
     cfg->alpha_max_hi     = p_alpha_max_hi;
     cfg->rv_gdc_scale     = p_rv_gdc_scale;
+    cfg->dc_uncorr_max    = (p_dc_uncorr_max > 0.0f && p_dc_uncorr_max < 1.0f) ? p_dc_uncorr_max
+                                                                               : 0.0f;
     cfg->pf_mode          = p_pf_mode;
     cfg->pf_mix_max       = p_pf_mix_max;
     cfg->pf_prior_w       = p_pf_prior_w;
@@ -583,7 +592,7 @@ static void publish_outputs_and_live_mfilt(PROCESSINFO *procinfo,
         {
             lm = 1.0f;
         }
-        float max_f             = 0.9999f / lm;
+        float max_f             = 0.99998f / lm;
         img_mmultf->md[0].write = 1;
         for (uint32_t m = 0; m < NBmode; m++)
         {
@@ -635,7 +644,10 @@ static void publish_outputs_and_live_mfilt(PROCESSINFO *procinfo,
     }
 }
 
-static void update_dashboard_scalars(MOPT_STATE *st, double sum_ol_v, double sum_opt_v)
+static void update_dashboard_scalars(MOPT_STATE     *st,
+                                     const MOPT_CFG *cfg,
+                                     double          sum_ol_v,
+                                     double          sum_opt_v)
 {
     uint32_t NBmode = st->NBmode;
     uint32_t lo_n   = (NBmode < 20u) ? NBmode : 20u;
@@ -657,6 +669,18 @@ static void update_dashboard_scalars(MOPT_STATE *st, double sum_ol_v, double sum
     o_geff_med      = mopt_median_f32(st->geff_out, 0u, NBmode, mb);
     o_bw_med_hz     = mopt_median_f32(st->bw_out, 0u, NBmode, mb);
     o_dc_uncorr_med = mopt_median_f32(st->dc_out, 0u, NBmode, mb);
+    o_dc_viol_cnt   = 0u;
+    if (cfg->dc_uncorr_max > 0.0f && cfg->dc_uncorr_max < 1.0f)
+    {
+        float thr = cfg->dc_uncorr_max + 0.002f;
+        for (uint32_t m = 0; m < NBmode; m++)
+        {
+            if (st->dc_out[m] > thr)
+            {
+                o_dc_viol_cnt++;
+            }
+        }
+    }
     o_snr_med       = mopt_median_f32(st->mode_snr, 0u, NBmode, mb);
     o_tau_med_s     = mopt_median_f32(st->tau_mem_m, 0u, NBmode, mb);
 
@@ -948,6 +972,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
     o_n_modes      = NBmode;
     o_n_cand       = 0;
     o_kern_mode    = kern.mode;
+    o_dc_viol_cnt  = 0;
     o_cmodes_rot_m = 0;
     if (dcfpsptr != NULL)
     {
@@ -1169,7 +1194,7 @@ static MILK_HOT errno_t modalopt_compute(const MILK_RUNNABLE *self)
                                        &img_out_a, &img_out_mu, &img_out_snr, &img_out_tau,
                                        &img_out_rng, &img_out_g, &img_mgain, &img_mgainf,
                                        &img_mmult, &img_mmultf, &img_mpfmix, &img_mpfmixf);
-        update_dashboard_scalars(&st, views.sum_ol_v, sum_opt_v);
+        update_dashboard_scalars(&st, &cfg, views.sum_ol_v, sum_opt_v);
 
         /* Optional rotated-basis (g_rot, a_rot) Parseval solve when .inQ is active */
         if (has_inq && rot.rot_M > 0u && img_rot_ga.im != NULL)

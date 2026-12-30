@@ -27,9 +27,9 @@ extern "C"
 #define MOPT_MAX_TAPS    32
 #define MOPT_L_DEC       256
 #define MOPT_NSEG_HI     256
-#define MOPT_N_G_GRID    18
-#define MOPT_N_A_GRID    10
-#define MOPT_MAX_CAND    (MOPT_N_G_GRID * MOPT_N_A_GRID)
+#define MOPT_N_G_GRID    20
+#define MOPT_N_A_GRID    15
+#define MOPT_MAX_CAND    (MOPT_N_G_GRID * (MOPT_N_A_GRID + 2))
 #define MOPT_DENSE_NF    257
 #define MOPT_DIAG_NF     129
 #define MOPT_MAX_PF_TAPS 128
@@ -53,6 +53,7 @@ extern "C"
         float    g_max;
         float    alpha_max_hi;
         float    rv_gdc_scale;
+        float    dc_uncorr_max;
         uint32_t pf_mode;
         float    pf_mix_max;
         float    pf_prior_w;
@@ -225,6 +226,7 @@ extern "C"
         uint8_t  *ring_flg;
         uint8_t  *ring_cln;
         uint8_t  *pf_ring_cln;
+        uint8_t  *dc_excused;
         double   *med_buf;
         float    *dc_wfs;
         float    *r_coord;
@@ -326,6 +328,111 @@ extern "C"
             return cur_amax + t * (alpha_max_hi - cur_amax);
         }
         return cur_amax;
+    }
+
+    static inline double mopt_dc_uncorr_eval(uint32_t pf_mode,
+                                             double   g_eff,
+                                             double   alpha,
+                                             double   mu,
+                                             double   dc_pf,
+                                             double   pf_leak,
+                                             uint32_t pf_leak_start,
+                                             uint32_t m)
+    {
+        double leak = 1.0 - alpha;
+        if (leak < 1.0e-6)
+        {
+            leak = 1.0e-6;
+        }
+        double pf_mm = 1.0;
+        if (pf_leak > 0.0 && m >= pf_leak_start)
+        {
+            pf_mm = 1.0 - pf_leak * leak;
+            if (pf_mm < 0.0)
+            {
+                pf_mm = 0.0;
+            }
+            else if (pf_mm > 1.0)
+            {
+                pf_mm = 1.0;
+            }
+        }
+        double mu_dc = mu * pf_mm * dc_pf;
+        if (pf_mode == 1u)
+        {
+            double den = leak + g_eff;
+            return (den > 1.0e-12) ? (leak * fabs(1.0 - mu_dc) / den) : 1.0;
+        }
+        double omu = 1.0 - mu;
+        double dr  = 1.0 - omu * alpha;
+        double den = dr + omu * g_eff;
+        return (den > 1.0e-12) ? (fabs(dr - mu_dc) / den) : 1.0;
+    }
+
+    static inline double mopt_alpha_floor_for_dc(uint32_t pf_mode,
+                                                 double   g_eff,
+                                                 double   mu,
+                                                 double   dc_pf,
+                                                 double   pf_leak,
+                                                 uint32_t pf_leak_start,
+                                                 uint32_t m,
+                                                 double   dc_lim,
+                                                 double   a_min,
+                                                 double   a_max)
+    {
+        if (dc_lim <= 0.0 || dc_lim >= 0.9999 || g_eff <= 1.0e-9)
+        {
+            return a_min;
+        }
+        double pf_mm = 1.0;
+        if (pf_leak > 0.0 && m >= pf_leak_start)
+        {
+            pf_mm = 1.0 - pf_leak * (1.0 - a_max);
+            if (pf_mm < 0.0)
+            {
+                pf_mm = 0.0;
+            }
+            else if (pf_mm > 1.0)
+            {
+                pf_mm = 1.0;
+            }
+        }
+        double mu_dc = mu * pf_mm * dc_pf;
+        double a_req = a_min;
+        if (pf_mode == 1u)
+        {
+            double r = 1.0 - mu_dc;
+            if (r < 0.0)
+            {
+                r = 0.0;
+            }
+            if (r > dc_lim)
+            {
+                double g_req = (r / dc_lim) - 1.0;
+                if (g_req > 1.0e-9)
+                {
+                    a_req = 1.0 - g_eff / g_req;
+                }
+            }
+        }
+        else
+        {
+            double omu = 1.0 - mu;
+            if (omu > 1.0e-4)
+            {
+                double rhs = (dc_lim * omu * g_eff + mu_dc) / (1.0 - dc_lim);
+                a_req      = (1.0 - rhs) / omu;
+            }
+        }
+        if (a_req < a_min)
+        {
+            a_req = a_min;
+        }
+        if (a_req > a_max)
+        {
+            a_req = a_max;
+        }
+        return a_req;
     }
 
     static inline void mopt_parse_pfmat_layout(uint32_t           stride,
