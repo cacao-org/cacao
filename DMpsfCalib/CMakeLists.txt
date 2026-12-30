@@ -10,6 +10,12 @@ message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 set(SOURCEFILES
     DMpsfCalib.c
     dmpsf_core_api.c
+    dmpsf_solver.c
+    dmpsf_solver_lbfgs.c
+    dmpsf_solver_obj.c
+    dmpsf_strob_fit.c
+    dmpsf_strob_io.c
+    dmpsf_strob_jac.c
     dmpsfacq.c
     dmpsfcal.c
     dmpsfstrobharm.c
@@ -33,7 +39,17 @@ include_directories("${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milkinfo_static)
 set_source_files_properties(
-    dmpsf_core_api.c dmpsfacq.c dmpsfcal.c dmpsfstrobharm.c dmpsfvibfit.c
+    dmpsf_core_api.c
+    dmpsf_solver.c
+    dmpsf_solver_lbfgs.c
+    dmpsf_solver_obj.c
+    dmpsf_strob_fit.c
+    dmpsf_strob_io.c
+    dmpsf_strob_jac.c
+    dmpsfacq.c
+    dmpsfcal.c
+    dmpsfstrobharm.c
+    dmpsfvibfit.c
     PROPERTIES COMPILE_OPTIONS "-O3;-fno-finite-math-only;-Wall;-Wextra;-Wno-unused-parameter")
 milk_add_fpsexec_stubs(${LIBNAME})
 
