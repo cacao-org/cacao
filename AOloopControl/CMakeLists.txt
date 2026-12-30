@@ -5,6 +5,8 @@ message("")
 message(" SRCNAME = ${SRCNAME} -> LIBNAME = ${LIBNAME}")
 
 file(GLOB SOURCEFILES "*.c" "*.cpp")
+file(GLOB MFILT_ADDON_SOURCES "modalfilter/*.c")
+list(APPEND SOURCEFILES ${MFILT_ADDON_SOURCES})
 file(GLOB INCLUDEFILES "*.h" "*.hpp")
 list(REMOVE_ITEM INCLUDEFILES "${CMAKE_CURRENT_SOURCE_DIR}/modalopt_internal.h")
 
@@ -18,7 +20,11 @@ include_directories("${PROJECT_SOURCE_DIR}/..")
 
 milk_add_runnable_module(${LIBNAME} SOURCES ${SOURCEFILES} LINK_LIBS milklinoptimtools_static
                          milkstatistic_static)
-set_source_files_properties(modalfilter.c PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only")
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/modalfilter.c"
+    ${MFILT_ADDON_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only"
+)
 target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/milk-extra-src)
 # Keep IEEE finiteness checks on SHM-sanitizing modalopt units intact under -Ofast
 set_source_files_properties(
@@ -35,6 +41,7 @@ target_link_libraries(${LIBNAME} PUBLIC milklinoptimtools milkstatistic)
 # ==================
 
 install(FILES ${INCLUDEFILES} DESTINATION include/${SRCNAME})
+install(FILES modalfilter/mfilt_fgate.h DESTINATION include/${SRCNAME}/modalfilter)
 install(PROGRAMS ${SCRIPTS} DESTINATION bin)
 install(FILES commands.d/cacaoloop.bash DESTINATION share/milk/commands.d)
 
