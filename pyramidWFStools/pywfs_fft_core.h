@@ -609,6 +609,9 @@ typedef struct
     /* Optional null-space regularizer & Fisher noise telemetry */
     pywfs_rnull_t rnull;
 
+    /* Optional in-process libgric shock / petal-ambiguity warm-start dictionary (pywfs_dict_t*) */
+    void *dict;
+
     /* Temporal hot-start, causal halo-alpha EMA & detector-flux transmission EMA */
     int      has_prev;
     float    alpha_ema;
@@ -703,11 +706,19 @@ typedef struct
     float lat_fr;         /* Hardware+software latency [frames] for DM/PF ring */
     float eof_beta;       /* EOF open-loop step weight (mode 2) */
     float chi2_cold_thr;  /* Reduced-chi2 threshold to trigger Cold TURBO fallback */
+    int   use_dict;       /* 1=query ctx->dict (libgric) before Cold TURBO */
+    int   dict_k;         /* Top-k neighbors for CircIDW reconstruction (default 5) */
+    int   n_gn_c_warm;    /* Coarse GN iters for WarmMG from dict (default 1) */
+    int   n_gn_f_warm;    /* Fine GN iters for WarmMG from dict (default 1) */
+    float dict_max_dist;  /* Optional 1-NN distance OOD rejection cap (0=chi2 gate only) */
 } pywfs_solve_cfg_t;
 
 typedef struct
 {
     int   used_cold;
+    int   used_dict;   /* 1 if libgric dictionary warm-start won coarse-chi2 gate */
+    float dict_dist1;  /* 1-NN distance from libgric query (0 if not queried) */
+    float dict_dt_us;  /* Wall time of feature extraction + libgric query + CircIDW [us] */
     float chi2_pred;
     float chi2_final;
     float rms_rad;

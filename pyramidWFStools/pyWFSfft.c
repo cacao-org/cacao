@@ -33,6 +33,7 @@
 
 #include "pyramidWFStools.h"
 #include "pywfs_fft_core.h"
+#include "pywfs_fft_dict.h"
 #include "pywfs_fft_fisher.h"
 
 /* ================================================================
@@ -53,6 +54,7 @@ static char     p_inpf[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char     p_inpfstat[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static char     p_inmzpo[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_caldir[FUNCTION_PARAMETER_STRMAXLEN]     = "../conf/pywfsfft";
+static char     p_dictdir[FUNCTION_PARAMETER_STRMAXLEN]    = "";
 static float    p_mzpo_gain                                = 1.0f;
 
 static uint32_t p_nthreads      = 4;
@@ -65,6 +67,10 @@ static uint32_t p_n_gn_f_cold       = 2;
 static uint32_t p_n_cg_f_cold       = 3;
 static uint32_t p_n_gn_rti          = 1;
 static uint32_t p_n_cg_rti          = 2;
+static uint32_t p_n_gn_c_warm       = 1;
+static uint32_t p_n_gn_f_warm       = 1;
+static uint32_t p_dict_k            = 5;
+static float    p_dict_max_dist     = 0.0f;
 static uint32_t p_n_mode_hot        = 512;
 static float    p_lam_lap           = 0.50f;
 static float    p_lam_null          = 0.35f;
@@ -100,6 +106,10 @@ static int64_t  p_reset             = 0;
 /* Live FPS output telemetry */
 static uint64_t o_nframes      = 0;
 static uint64_t o_n_cold       = 0;
+static uint64_t o_n_dict_hit   = 0;
+static uint64_t o_n_dict_miss  = 0;
+static float    o_dict_dt_us   = 0.0f;
+static float    o_dict_dist1   = 0.0f;
 static float    o_chi2_pred    = 0.0f;
 static float    o_chi2         = 0.0f;
 static float    o_rms_rad      = 0.0f;
@@ -147,6 +157,9 @@ static float    o_fish_og_med  = 1.0f;
     X(".caldir", p_caldir, FPTYPE_DIRNAME, 1,                                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,                                           \
       "calibration directory (from cacao-fpsexec-pywfsfftcal)")                                  \
+    X(".dictdir", p_dictdir, FPTYPE_DIRNAME, 0,                                                  \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
+      "optional libgric warm-start dictionary directory (empty=disabled)")                       \
     X(".nthreads", &p_nthreads, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
       "worker threads for 2D FFT & modal projection")                                            \
     X(".base_cpu", &p_base_cpu, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
@@ -169,6 +182,18 @@ static float    o_fish_og_med  = 1.0f;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine GN iters (hot-start RTI)")\
     X(".n_cg_rti", &p_n_cg_rti, FPTYPE_UINT32, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine CG iters (hot-start RTI)")\
+    X(".n_gn_c_warm", &p_n_gn_c_warm, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "coarse GN iters for libgric WarmMG (default 1)")                                          \
+    X(".n_gn_f_warm", &p_n_gn_f_warm, FPTYPE_UINT32, 0,                                          \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "fine GN iters for libgric WarmMG (default 1)")                                            \
+    X(".dict_k", &p_dict_k, FPTYPE_UINT32, 0,                                                    \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "libgric k-NN neighbors for CircIDW warm-start (default 5)")                               \
+    X(".dict_max_dist", &p_dict_max_dist, FPTYPE_FLOAT32, 0,                                     \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "optional 1-NN distance OOD cap for libgric warm-start (0=coarse chi2 gate only)")         \
     X(".n_mode_hot", &p_n_mode_hot, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
       "leading modes used for DM/EOF hot-start synthesis")                                       \
     X(".lam_lap", &p_lam_lap, FPTYPE_FLOAT32, 0,                                                 \
@@ -254,6 +279,14 @@ static float    o_fish_og_med  = 1.0f;
       "frames solved")                                                                           \
     X(".out.n_cold", &o_n_cold, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,       \
       "cold TURBO frames")                                                                       \
+    X(".out.n_dict_hit", &o_n_dict_hit, FPTYPE_UINT64, 0,                                        \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "libgric dictionary WarmMG hits")                 \
+    X(".out.n_dict_miss", &o_n_dict_miss, FPTYPE_UINT64, 0,                                      \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "libgric dictionary OOD/chi2 rejections")         \
+    X(".out.dict_dt_us", &o_dict_dt_us, FPTYPE_FLOAT32, 0,                                       \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "last libgric lookup+CircIDW wall time [us]")     \
+    X(".out.dict_dist1", &o_dict_dist1, FPTYPE_FLOAT32, 0,                                       \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "last libgric 1-NN feature distance")             \
     X(".out.chi2_pred", &o_chi2_pred, FPTYPE_FLOAT32, 0,                                         \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "pre-RTI predicted reduced-chi2")                 \
     X(".out.chi2", &o_chi2, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,          \
@@ -681,6 +714,22 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     /* Output modal stream aol<N>_modevalWFS [n_mode x 1] */
     IMGID img_out = stream_connect_create_2Df32(p_outcoeff, (uint32_t) ctx.n_mode, 1u);
 
+    /* Optional in-process libgric shock / petal-ambiguity warm-start dictionary */
+    pywfs_dict_t dict;
+    memset(&dict, 0, sizeof(dict));
+    if (p_dictdir[0] != '\0')
+    {
+        if (pywfs_dict_load(&dict, &ctx, p_dictdir) == 0)
+        {
+            ctx.dict = &dict;
+        }
+        else
+        {
+            fprintf(stderr,
+                    "[pyWFSfft] WARNING: dictionary load failed; continuing without dict\n");
+        }
+    }
+
     /* Optional live reconstructor modal gain & Fisher noise variance streams */
     IMGID img_recgain  = { .ID = -1 };
     IMGID img_recvar   = { .ID = -1 };
@@ -831,9 +880,13 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     float *amp_2d   = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
                                                      sizeof(float));
 
-    o_nframes   = 0u;
-    o_n_cold    = 0u;
-    o_chi2_pred = 0.0f;
+    o_nframes     = 0u;
+    o_n_cold      = 0u;
+    o_n_dict_hit  = 0u;
+    o_n_dict_miss = 0u;
+    o_dict_dt_us  = 0.0f;
+    o_dict_dist1  = 0.0f;
+    o_chi2_pred   = 0.0f;
     o_chi2      = 0.0f;
     o_rms_rad   = 0.0f;
     o_scint_rms = 0.0f;
@@ -959,6 +1012,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         scfg.lat_fr              = p_lat_fr;
         scfg.eof_beta            = p_eof_beta;
         scfg.chi2_cold_thr       = p_chi2_cold_thr;
+        scfg.use_dict            = dict.active ? 1 : 0;
+        scfg.dict_k              = (int) p_dict_k;
+        scfg.n_gn_c_warm         = (int) p_n_gn_c_warm;
+        scfg.n_gn_f_warm         = (int) p_n_gn_f_warm;
+        scfg.dict_max_dist       = p_dict_max_dist;
 
         struct timespec ts0, ts1;
         clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -1067,6 +1125,22 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         if (stats.used_cold)
         {
             o_n_cold++;
+            if (dict.active)
+            {
+                if (stats.used_dict)
+                {
+                    o_n_dict_hit++;
+                }
+                else
+                {
+                    o_n_dict_miss++;
+                }
+                if (stats.dict_dt_us > 0.0f)
+                {
+                    o_dict_dt_us = stats.dict_dt_us;
+                    o_dict_dist1 = stats.dict_dist1;
+                }
+            }
         }
         if (stats.chi2_pred > 0.0f)
         {
@@ -1127,6 +1201,8 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     free(fishblk_buf);
     free(phi_2d);
     free(amp_2d);
+    pywfs_dict_free(&dict);
+    ctx.dict = NULL;
     pywfs_ctx_free(&ctx);
 
     DEBUG_TRACE_FEXIT();

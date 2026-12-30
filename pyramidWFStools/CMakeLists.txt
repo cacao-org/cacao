@@ -20,6 +20,7 @@ set(PYWFS_FFT_SOURCES
     pywfs_fft_solve_lap.c
     pywfs_fft_rnull.c
     pywfs_fft_ctx.c
+    pywfs_fft_dict.c
     pywfs_fft_fisher_prop.c
     pywfs_fft_fisher.c)
 
@@ -43,6 +44,7 @@ set(INCLUDEFILES
     pyrwfs_tlm_core.h
     pywfs_fft_avx512.h
     pywfs_fft_core.h
+    pywfs_fft_dict.h
     pywfs_fft_fisher.h)
 
 file(GLOB_RECURSE SCRIPTS LIST_DIRECTORIES false "scripts/*")
@@ -64,6 +66,22 @@ target_include_directories(${LIBNAME}_objs PRIVATE ${CMAKE_SOURCE_DIR}/plugins/m
 set_source_files_properties(pyWFSfft.c ${PYWFS_FFT_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-march=native;-fno-finite-math-only")
 set_source_files_properties(pyWFSfftcal.c ${PYWFS_FFTCAL_SOURCES} PROPERTIES COMPILE_OPTIONS "-O3;-fno-finite-math-only")
 milk_add_fpsexec_stubs(${LIBNAME})
+
+# Optional libgric integration for in-process k-NN shock / petal-ambiguity warm-start
+find_path(GRIC_INCLUDE_DIR gric/gric_knn.h
+    HINTS "${CMAKE_INSTALL_PREFIX}/include" "$ENV{MILK_INSTALLDIR}/include"
+)
+find_library(GRIC_LIBRARY NAMES gric
+    HINTS "${CMAKE_INSTALL_PREFIX}/lib" "$ENV{MILK_INSTALLDIR}/lib"
+)
+if(GRIC_INCLUDE_DIR AND GRIC_LIBRARY)
+    message(STATUS "${LIBNAME}: libgric found (${GRIC_LIBRARY}) — enabling PYWFS_HAVE_GRIC")
+    target_compile_definitions(${LIBNAME}_objs PRIVATE PYWFS_HAVE_GRIC=1)
+    target_include_directories(${LIBNAME}_objs PRIVATE "${GRIC_INCLUDE_DIR}")
+    target_link_libraries(${LIBNAME} PUBLIC "${GRIC_LIBRARY}")
+else()
+    message(STATUS "${LIBNAME}: libgric not found — building without GRIC warm-start dictionary")
+endif()
 
 # CUSTOM ===========
 target_link_libraries(${LIBNAME} PUBLIC milkinfo cacaoAOloopControl cfitsio fftw3 fftw3f pthread)

@@ -1118,6 +1118,282 @@ int main(int argc, char **argv) {
     assert (a15 - a00) > 0.10, f"Expected clear alpha separation (a15={a15:.4f}, a00={a00:.4f})"
 
 
+def test_gric_dict_warmstart_4island(tmp_path: Path):
+    """End-to-end Option C test: cacao-pyrwfs-dictbuild + in-process libgric inside cacao-fpsexec-pywfsfft.
+
+    Verifies that a calibrated 4-island GRIC dictionary dramatically improves 4-island petal-jump
+    recovery over Cold TURBO and populates FPS dictionary telemetry (n_dict_hit, dict_dt_us) over
+    real MILK SHM without any external k-NN daemon.
+    """
+    if not (BIN / "cacao-pyrwfs-dictbuild").exists():
+        pytest.skip("cacao-pyrwfs-dictbuild not installed")
+    if not (INST / "lib" / "libgric.so").exists():
+        pytest.skip("libgric.so not installed")
+
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    caldir = work / "cal_4isl"
+    dictdir = work / "dict_4isl"
+
+    # Synthetic 4-island V-spider pupil on N_fft=96 (n_wf=48, coarse N=48)
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 24
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    cy, cx = 0.5 * (n_wf - 1), 0.5 * (n_wf - 1)
+    r = np.hypot(xx - cx, yy - cy) / (0.44 * n_wf)
+    pup = ((r <= 1.0) & (r >= 0.26)).astype(np.float64)
+    # 4-quadrant spiders (2 px wide)
+    pup[np.abs(yy - cy) < 1.6] = 0.0
+    pup[np.abs(xx - cx) < 1.6] = 0.0
+
+    pup_sep = 0.5
+    wfs_ref = sim_pywfs_exact(pup, np.zeros_like(pup), n_fft, pup_sep, flux=1e6)
+    modes_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "pup4.fits", pup.astype(np.float32), overwrite=True)
+    fits.writeto(work / "wfsref4.fits", wfs_ref.astype(np.float32), overwrite=True)
+    fits.writeto(work / "cmdm4.fits", modes_dm.astype(np.float32), overwrite=True)
+
+    # 1. Calibrate with cacao-fpsexec-pywfsfftcal (short relative paths via cwd=work)
+    run_cmd(
+        [
+            str(BIN / "cacao-fpsexec-pywfsfftcal"),
+            "-n",
+            "fftcal_4isl",
+            "exec",
+            ".inwfsref=wfsref4.fits",
+            ".indmmodes=cmdm4.fits",
+            ".inpup=pup4.fits",
+            ".outcaldir=cal_4isl",
+            ".lambda_um=0.85",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.90",
+            ".if_coupling=0.15",
+            ".gain_cal=OFF",
+        ],
+        env,
+        work,
+    )
+    assert (caldir / "pup_mask_c.fits").exists()
+
+    # 2. Build compact GRIC warm-start dictionary via cacao-pyrwfs-dictbuild
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-dictbuild"),
+            "--caldir", str(caldir),
+            "--outdir", str(dictdir),
+            "--n-petals", "1200",
+            "--n-gusts", "400",
+            "--bin", "4",
+            "--pca-dim", "32",
+            "--maxcl", "128",
+            "--ncpu", "2",
+            "--seed", "7",
+        ],
+        env,
+        work,
+    )
+    assert (dictdir / "dict_phi_c.fits").exists()
+    assert (dictdir / "features.bin").exists()
+    assert (dictdir / "clusterdat").is_dir()
+
+    # 3. Synthesize 20 hard 4-island petal jumps + mild turbulence and test live pyWFSfft FPS
+    mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
+    act_f = (mask_f & 1) != 0
+    quad_f = (mask_f >> 2) & 7
+    islands = [int(q) for q in np.unique(quad_f[act_f]) if q > 0]
+    assert len(islands) == 4, f"Expected 4 islands, got {islands}"
+
+    pup_amp_f = np.asarray(fits.getdata(caldir / "pup_amp_f.fits"), dtype=np.float32)
+    mfoc_c = (
+        np.asarray(fits.getdata(caldir / "mfoc_re_f.fits"), dtype=np.float32)
+        + 1j * np.asarray(fits.getdata(caldir / "mfoc_im_f.fits"), dtype=np.float32)
+    ).astype(np.complex64)
+    pg_f = np.asarray(fits.getdata(caldir / "pg_f.fits"), dtype=np.float32)
+
+    rng = np.random.default_rng(123)
+    n_test = 20
+    pad = (n_fft - n_wf) // 2
+    phi_true = np.zeros((n_test, n_wf, n_wf), dtype=np.float32)
+    frames = np.zeros((n_test, n_fft, n_fft), dtype=np.float32)
+    for i in range(n_test):
+        for q in islands[1:]:
+            phi_true[i, act_f & (quad_f == q)] += float(rng.uniform(-2.8, 2.8))
+        phi_true[i, act_f] -= float(np.mean(phi_true[i, act_f]))
+        E = np.zeros((n_fft, n_fft), dtype=np.complex64)
+        E[pad : pad + n_wf, pad : pad + n_wf] = pup_amp_f * np.exp(1j * phi_true[i])
+        Ew = np.fft.ifft2(np.fft.fft2(E) * mfoc_c)
+        I = (Ew.real**2 + Ew.imag**2) * pg_f
+        I *= 5e4 / max(float(np.sum(I)), 1e-12)
+        frames[i] = rng.poisson(np.maximum(I, 0.0)).astype(np.float32)
+
+    # Compile small live C runner against installed libcacaopyramidWFStools + libgric
+    src_c = work / "run_dict_test.c"
+    exe_c = work / "run_dict_test"
+    src_c.write_text(
+        r"""
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pywfs_fft_core.h"
+#include "pywfs_fft_dict.h"
+
+static float *ld_f32(const char *p, long *nx, long *ny, long *nz) {
+    fitsfile *f=NULL; int st=0; fits_open_file(&f,p,READONLY,&st);
+    int nd=0; long ax[4]={1,1,1,1}; fits_get_img_dim(f,&nd,&st); fits_get_img_size(f,4,ax,&st);
+    size_t n=(size_t)ax[0]*(nd>=2?ax[1]:1)*(nd>=3?ax[2]:1);
+    float *b=(float*)pywfs_aligned_calloc(n,sizeof(float));
+    long fp[4]={1,1,1,1}; int an=0; fits_read_pix(f,TFLOAT,fp,n,NULL,b,&an,&st); fits_close_file(f,&st);
+    if(nx)*nx=ax[0]; if(ny)*ny=(nd>=2?ax[1]:1); if(nz)*nz=(nd>=3?ax[2]:1); return b;
+}
+static uint8_t *ld_u8(const char *p) {
+    fitsfile *f=NULL; int st=0; fits_open_file(&f,p,READONLY,&st);
+    int nd=0; long ax[4]={1,1,1,1}; fits_get_img_dim(f,&nd,&st); fits_get_img_size(f,4,ax,&st);
+    size_t n=(size_t)ax[0]*(nd>=2?ax[1]:1); uint8_t *b=(uint8_t*)calloc(n,1);
+    long fp[4]={1,1,1,1}; int an=0; fits_read_pix(f,TBYTE,fp,n,NULL,b,&an,&st); fits_close_file(f,&st); return b;
+}
+int main(int argc, char **argv) {
+    const char *cal = argv[1], *dd = argv[2], *cube_p = argv[3], *out_p = argv[4];
+    int use_dict = atoi(argv[5]);
+    pywfs_fft_ctx_t *ctx = (pywfs_fft_ctx_t*)pywfs_aligned_calloc(1, sizeof(*ctx));
+    char path[512]; long nf=0, nc=0, pgx=0, pp=0, pm=0, bx=0, by=0, fy=0;
+    snprintf(path,sizeof(path),"%s/pup_amp_f.fits",cal); float *pf=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pup_mask_f.fits",cal); uint8_t *mf=ld_u8(path);
+    snprintf(path,sizeof(path),"%s/mfoc_re_f.fits",cal); float *mrf=ld_f32(path,&nf,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mfoc_im_f.fits",cal); float *mif=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pg_f.fits",cal); float *pgf=ld_f32(path,&pgx,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_inc_f.fits",cal); float *iif=ld_f32(path,NULL,NULL,NULL);
+    pywfs_level_init_ex(&ctx->fine,(int)nf,(int)pgx,pf,mf,mrf,mif,pgf,iif);
+    snprintf(path,sizeof(path),"%s/pup_amp_c.fits",cal); float *pc=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pup_mask_c.fits",cal); uint8_t *mc=ld_u8(path);
+    snprintf(path,sizeof(path),"%s/mfoc_re_c.fits",cal); float *mrc=ld_f32(path,&nc,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mfoc_im_c.fits",cal); float *mic=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pg_c.fits",cal); float *pgc=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_inc_c.fits",cal); float *iic=ld_f32(path,NULL,NULL,NULL);
+    pywfs_level_init(&ctx->coarse,(int)nc,pc,mc,mrc,mic,pgc,iic); ctx->has_coarse=1;
+    snprintf(path,sizeof(path),"%s/p2m.fits",cal); float *p2mr=ld_f32(path,&pp,&pm,NULL);
+    snprintf(path,sizeof(path),"%s/m2p.fits",cal); float *m2pr=ld_f32(path,NULL,NULL,NULL);
+    int nm=(int)pm, np=ctx->fine.n_pup, npp=ctx->fine.n_pup_pad;
+    ctx->n_mode=nm; ctx->n_mode_hot=nm;
+    ctx->p2m=pywfs_aligned_calloc((size_t)nm*npp,4); ctx->m2p=pywfs_aligned_calloc((size_t)nm*npp,4);
+    for(int m=0;m<nm;m++){ memcpy(ctx->p2m+(size_t)m*npp,p2mr+(size_t)m*np,np*4); memcpy(ctx->m2p+(size_t)m*npp,m2pr+(size_t)m*np,np*4); }
+    snprintf(path,sizeof(path),"%s/b_null.fits",cal); float *br=ld_f32(path,&bx,&by,NULL);
+    snprintf(path,sizeof(path),"%s/rnull_diag.fits",cal); float *rd=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/q_dm.fits",cal); float *qr=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mode_fish.fits",cal); float *mfsh=ld_f32(path,NULL,&fy,NULL);
+    snprintf(path,sizeof(path),"%s/mode_nvar.fits",cal); float *mnv=ld_f32(path,NULL,NULL,NULL);
+    pywfs_ctx_init_rnull(ctx,br,(int)by,qr,rd,mfsh,(fy>=2)?(mfsh+nm):NULL,mnv,2);
+    pywfs_ctx_init_prolong_table(ctx); pywfs_ctx_init_lowprec(ctx); pywfs_pool_init(&ctx->pool,2,-2);
+    ctx->phi_prev=pywfs_aligned_calloc(npp,4); ctx->chi_prev=pywfs_aligned_calloc(npp,4);
+    ctx->dm_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4); ctx->pf_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->dm_del_cur=pywfs_aligned_calloc(nm,4); ctx->dm_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->pf_del_cur=pywfs_aligned_calloc(nm,4); ctx->pf_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->delta_c=pywfs_aligned_calloc(nm,4);
+    pywfs_dict_t dict; memset(&dict,0,sizeof(dict));
+    if (use_dict) { if (pywfs_dict_load(&dict, ctx, dd) != 0) return 2; ctx->dict = &dict; }
+    long wx=0,wy=0,wz=0; float *cube=ld_f32(cube_p,&wx,&wy,&wz);
+    float *out_m=pywfs_aligned_calloc(nm,4), *out_phi=pywfs_aligned_calloc((size_t)wz*np,4);
+    pywfs_solve_cfg_t cfg; memset(&cfg,0,sizeof(cfg));
+    cfg.hotstart_mode=0; cfg.reg_mode=1; cfg.flux_conserve=1; cfg.gemv_prec=1;
+    cfg.n_gn_c=3; cfg.n_cg_c=3; cfg.n_gn_f_cold=2; cfg.n_cg_f_cold=3;
+    cfg.lam_lap=0.5f; cfg.lam_null=0.35f; cfg.lam_l2=0.01f; cfg.ws_jacobi=2; cfg.ron_e=0.5f;
+    cfg.use_dict=use_dict; cfg.dict_k=5; cfg.n_gn_c_warm=1; cfg.n_gn_f_warm=1;
+    int hits=0; float dt_sum=0.0f;
+    for (long f=0; f<wz; f++) {
+        pywfs_solve_stats_t st;
+        pywfs_fft_solve_frame_ex(ctx, cube+(size_t)f*wx*wy, NULL,NULL,NULL, &cfg, out_m, NULL,NULL, &st);
+        if (st.used_dict) hits++;
+        dt_sum += st.dict_dt_us;
+        memcpy(out_phi+(size_t)f*np, ctx->fine.phi, (size_t)np*4);
+    }
+    fitsfile *fo=NULL; int fs=0; char spec[560]; snprintf(spec,sizeof(spec),"!%s",out_p);
+    long ax[2]={np, wz}; long fp[2]={1,1};
+    fits_create_file(&fo,spec,&fs); fits_create_img(fo,FLOAT_IMG,2,ax,&fs);
+    fits_write_pix(fo,TFLOAT,fp,(LONGLONG)np*wz,out_phi,&fs); fits_close_file(fo,&fs);
+    printf("hits=%d/%ld mean_dict_us=%.2f\n", hits, wz, dt_sum / (float)wz);
+    pywfs_dict_free(&dict); pywfs_pool_free(&ctx->pool);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_cacao = Path(__file__).resolve().parent.parent
+    inc_env = Path(sys.executable).resolve().parent.parent / "include"
+    lib_env = Path(sys.executable).resolve().parent.parent / "lib"
+    lib_inst = INST / "lib"
+    run_cmd(
+        [
+            "gcc", "-O2", "-march=native",
+            f"-I{inc_cacao}", f"-I{inc_env}", f"-I{INST / 'include'}",
+            str(src_c),
+            f"-L{lib_inst}", f"-L{lib_env}",
+            f"-Wl,-rpath,{lib_inst}:{lib_env}",
+            "-lcacaopyramidWFStools", "-lgric", "-lcfitsio", "-lfftw3f", "-lm", "-lpthread",
+            "-o", str(exe_c),
+        ],
+        env,
+        work,
+    )
+
+    cube_path = work / "petals_in.fits"
+    fits.writeto(cube_path, frames, overwrite=True)
+    phi_true_flat = phi_true[:, act_f]
+
+    def run_mode(use_dict: int):
+        outp = work / f"phi_out_{use_dict}.fits"
+        out = run_cmd([str(exe_c), str(caldir), str(dictdir), str(cube_path), str(outp), str(use_dict)], env, work).stdout
+        rec = np.asarray(fits.getdata(outp), dtype=np.float32)
+        mod_errs = []
+        for i in range(n_test):
+            d = rec[i] - phi_true_flat[i]
+            z = np.exp(1j * d)
+            ang = np.angle(z * np.conj(np.mean(z)))
+            mod_errs.append(float(np.sqrt(np.mean(ang * ang))))
+        return out.strip(), float(np.median(mod_errs)), float(np.mean(np.array(mod_errs) < 0.35))
+
+    _, med_cold, ok_cold = run_mode(0)
+    out_dict, med_dict, ok_dict = run_mode(1)
+    hits = int(out_dict.split("hits=")[1].split("/")[0])
+    assert hits >= int(0.85 * n_test), f"Expected high libgric dict hit rate, got {out_dict}"
+    assert ok_dict >= 0.90, f"Expected >=90% 4-island petal recovery with libgric dict, got {ok_dict*100:.1f}% (cold={ok_cold*100:.1f}%)"
+    assert med_dict < 0.25 and med_dict < med_cold, (
+        f"Expected dict WarmMG ({med_dict:.3f} rad) to beat Cold TURBO ({med_cold:.3f} rad)"
+    )
+
+    # 4. Also verify live cacao-fpsexec-pywfsfft FPS over MILK SHM with .dictdir=dict_4isl
+    in_fits = work / "fft_dict4_in.fits"
+    out_phi_fits = work / "fft_dict4_phi.fits"
+    fits.writeto(in_fits, frames[0].astype(np.float32), overwrite=True)
+    init_cmd = (
+        f"iofits.loadfits {in_fits.name} @S:test_wfs0 1; "
+        "cacao-fpsexec-pywfsfft -n fft_dict4 fpsinit "
+        ".inwfs=test_wfs0 .outcoeff=test_coeff .outphi=test_phi "
+        ".caldir=cal_4isl .dictdir=dict_4isl .nthreads=2 .base_cpu=-2 .hotstart_mode=0 "
+        ".n_gn_c_warm=1 .n_gn_f_warm=1 .pub_phi=ON .use_alpha=OFF; "
+        "milk-fps-set -q fft_dict4.procinfo.loopcntMax=1 fft_dict4.procinfo.triggermode=0"
+    )
+    run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+    run_cmd([str(BIN / "cacao-fpsexec-pywfsfft"), "-n", "fft_dict4", "run"], env, work)
+    fps_info = run_cmd([str(BIN / "milk-fps-info"), "fft_dict4"], env, work).stdout
+    save_cmd = (
+        f"iofits.saveFITS test_phi {out_phi_fits.name}; "
+        "milk-fps-rm -f -q --ignore-missing fft_dict4; "
+        "milk-stream-rm -q --ignore-missing test_wfs0 test_coeff test_phi"
+    )
+    run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", save_cmd], env, work)
+
+    phi_fps = np.asarray(fits.getdata(out_phi_fits), dtype=np.float64)
+    d0 = phi_fps[act_f] - phi_true[0, act_f]
+    z0 = np.exp(1j * d0)
+    ang0 = np.angle(z0 * np.conj(np.mean(z0)))
+    err_fps = float(np.sqrt(np.mean(ang0 * ang0)))
+    assert err_fps < 0.30, f"Live FPS dict warmstart residual too high: {err_fps:.3f} rad"
+    assert "out.n_dict_hit" in fps_info and "out.dict_dt_us" in fps_info
+    hit_lines = [ln for ln in fps_info.splitlines() if "out.n_dict_hit" in ln]
+    assert hit_lines and "1" in hit_lines[0], f"Expected n_dict_hit=1 in FPS telemetry:\n{fps_info}"
+
+
 def test_osamp2_and_junc_regularizer_properties(tmp_path: Path):
     """Verify osamp=2 exact gradient/Hessian parity, L_junc symmetry, 1-island no-op,
     faint-star taper, flat-WF zero-bias, and 4-island spider-CO closed-loop stability."""
@@ -1493,6 +1769,6 @@ def test_cli_wrappers_and_help(tmp_path: Path):
     env = make_env(tmp_path)
     work = tmp_path / "work"
     for tool in ("cacao-fpsexec-pywfsfftcal", "cacao-fpsexec-pywfsfft",
-                 "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft"):
+                 "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft", "cacao-pyrwfs-dictbuild"):
         out = run_cmd([str(BIN / tool), "-h"], env, work).stdout
         assert len(out.strip()) > 20
