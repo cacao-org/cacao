@@ -373,7 +373,9 @@ static void pywfs_level_solve_avx512_2d(
         float reg_scale   = (coh_s > 0.25f) ? coh_s : 0.25f;
         float lam_lap_eff = lam_lap * reg_scale;
         float lam_l2_eff  = lam_l2 * reg_scale;
-        float fish_scale  = 2.0f * flux * coh_s * coh_s / (float) (n_pup > 0 ? n_pup : 1);
+        float os2_f       = (float) (lv->osamp * lv->osamp);
+        float fish_scale  = 2.0f * flux * coh_s * coh_s /
+                            ((float) (n_pup > 0 ? n_pup : 1) * os2_f);
 
         /* Add Laplacian + L2 to gradient(s) in parallel */
         if (!do_amp)
@@ -720,7 +722,9 @@ void pywfs_level_solve_ex(
         float reg_scale   = (coh_s > 0.25f) ? coh_s : 0.25f;
         float lam_lap_eff = lam_lap * reg_scale;
         float lam_l2_eff  = lam_l2 * reg_scale;
-        float fish_scale  = 2.0f * flux * coh_s * coh_s / (float) (n_pup > 0 ? n_pup : 1);
+        float os2_f       = (float) (lv->osamp * lv->osamp);
+        float fish_scale  = 2.0f * flux * coh_s * coh_s /
+                            ((float) (n_pup > 0 ? n_pup : 1) * os2_f);
         for (int p = 0; p < n_pup; p++)
         {
             float a2 = solve_amp ? (lv->Ep_re[p] * lv->Ep_re[p] + lv->Ep_im[p] * lv->Ep_im[p])

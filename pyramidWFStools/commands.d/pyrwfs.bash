@@ -506,7 +506,7 @@ pyrwfs.fftcal() {
           'wfsmask:str=:optional active WFS pixel mask (FITS or SHM)' \
           'cmwfs:str=:optional empirical modal WFS RM cube CMmodesWFS for gain cal' \
           'pup_sep:float=0.0:4-pupil center separation fraction of N (<=0: auto)' \
-          'fstop_frac:float=0.45:focal-plane field stop radius fraction of N' \
+          'fstop_frac:float=0.50:focal-plane field stop radius fraction of N' \
           'dm_diam:float=0.95:DM active grid span across N/2 pupil box' \
           'if_coupling:float=0.15:DM Gaussian actuator influence coupling' \
           'plate_k2:float=0.0:continuous-facesheet membrane stiffness k2 (0=MEMS)' \
@@ -516,6 +516,7 @@ pyrwfs.fftcal() {
           'seg_islands:bool=1:BFS-segment disconnected spider islands in pup_mask' \
           'gain_cal:bool=1:empirical small-signal Jacobian gain calibration against cmwfs' \
           'null_islands:bool=0:oblique island-piston nulling in p2m' \
+          'osamp:int=0:optical grid oversampling (0=auto, 1=native, 2=2x)' \
           'n_inc_samples:int=64:Monte Carlo samples for super-Nyquist halo template i_inc' \
           'fish_blk_nmode:int=128:leading modes in flat-WF Fisher block (0=off)' \
           'fpsname:str=:optional FPS unit name (default pywfsfftcal-<seq>)' -- "$@"
@@ -550,6 +551,7 @@ pyrwfs.fftcal() {
         ".seg_islands=${_seg_s}"
         ".gain_cal=${_gc_s}"
         ".null_islands=${_ni_s}"
+        ".osamp=${osamp}"
         ".n_inc_samples=${n_inc_samples}"
         ".fish_blk_nmode=${fish_blk_nmode}"
     )

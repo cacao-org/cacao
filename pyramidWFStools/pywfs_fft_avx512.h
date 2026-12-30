@@ -9,7 +9,8 @@
  * Supports 3-stage and 4-stage Stockham transforms for all standard AO Pyramid WFS grid sizes:
  *   48  = 3 x 4 x 4       60  = 5 x 3 x 4       64  = 4 x 4 x 4       80  = 5 x 4 x 4
  *   96  = 3 x 4 x 8       120 = 5 x 3 x 8       128 = 4 x 4 x 8       160 = 5 x 4 x 8
- *   192 = 3 x 4 x 4 x 4   240 = 5 x 3 x 4 x 4   256 = 4 x 4 x 4 x 4
+ *   192 = 3 x 4 x 4 x 4   240 = 5 x 3 x 4 x 4   256 = 4 x 4 x 4 x 4   320 = 5 x 4 x 4 x 4
+ *   384 = 3 x 4 x 4 x 8
  *
  * Zero-input-pruned Stage-1 butterflies exploit pupil support `[N/4 .. 3N/4)` where valid.
  */
@@ -30,7 +31,7 @@
 #endif
 
 #define PYWFS_FFT_MAX_STAGES 4
-#define PYWFS_FFT_MAX_N      256
+#define PYWFS_FFT_MAX_N      384
 
 #if defined(__AVX512F__)
 
@@ -153,6 +154,8 @@ static inline int pywfs_avx512_size_supported(int N)
         case 192:
         case 240:
         case 256:
+        case 320:
+        case 384:
             return 1;
         default:
             return 0;
@@ -177,6 +180,8 @@ static inline void pywfs_avx512_plan_init(pywfs_avx512_plan_t *pl, int N)
         case 192: rad[0] = 3; rad[1] = 4; rad[2] = 4; rad[3] = 4; nst = 4; break;
         case 240: rad[0] = 5; rad[1] = 3; rad[2] = 4; rad[3] = 4; nst = 4; break;
         case 256: rad[0] = 4; rad[1] = 4; rad[2] = 4; rad[3] = 4; nst = 4; break;
+        case 320: rad[0] = 5; rad[1] = 4; rad[2] = 4; rad[3] = 4; nst = 4; break;
+        case 384: rad[0] = 3; rad[1] = 4; rad[2] = 4; rad[3] = 8; nst = 4; break;
         default:  rad[0] = 4; rad[1] = 4; rad[2] = 4; nst = 3; break;
     }
     int m   = 1;
@@ -739,6 +744,25 @@ static inline void pywfs_fft1d_v16(
             pywfs_st_r4(br, bi, ar, ai, 4, 16, tw_r + pl->tw_off[1], tw_i + pl->tw_off[1], inv);
             pywfs_st_r4(ar, ai, br, bi, 16, 4, tw_r + pl->tw_off[2], tw_i + pl->tw_off[2], inv);
             pywfs_st_r4(br, bi, ar, ai, 64, 1, tw_r + pl->tw_off[3], tw_i + pl->tw_off[3], inv);
+            *out_r = ar;
+            *out_i = ai;
+            return;
+        case 320:
+            if (mid_pruned) pywfs_st_r5_m1_mid3(ar + 64, ai + 64, br, bi, 64);
+            else            pywfs_st_r5_m1(ar, ai, br, bi, 64, inv);
+            pywfs_st_r4(br, bi, ar, ai, 5, 16, tw_r + pl->tw_off[1], tw_i + pl->tw_off[1], inv);
+            pywfs_st_r4(ar, ai, br, bi, 20, 4, tw_r + pl->tw_off[2], tw_i + pl->tw_off[2], inv);
+            pywfs_st_r4(br, bi, ar, ai, 80, 1, tw_r + pl->tw_off[3], tw_i + pl->tw_off[3], inv);
+            *out_r = ar;
+            *out_i = ai;
+            return;
+        case 384:
+            /* Radix-3 middle third [128..256) is narrower than pupil [96..288) -> full Stage 1 */
+            (void) mid_pruned;
+            pywfs_st_r3_m1(ar, ai, br, bi, 128, inv);
+            pywfs_st_r4(br, bi, ar, ai, 3, 32, tw_r + pl->tw_off[1], tw_i + pl->tw_off[1], inv);
+            pywfs_st_r4(ar, ai, br, bi, 12, 8, tw_r + pl->tw_off[2], tw_i + pl->tw_off[2], inv);
+            pywfs_st_r8_last(br, bi, ar, ai, 48, tw_r + pl->tw_off[3], tw_i + pl->tw_off[3], inv);
             *out_r = ar;
             *out_i = ai;
             return;

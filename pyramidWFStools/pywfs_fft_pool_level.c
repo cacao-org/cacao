@@ -150,9 +150,10 @@ void pywfs_pool_free(pywfs_fft_pool_t *pool)
     pool->nthreads = 0;
 }
 
-int pywfs_level_init(
+int pywfs_level_init_ex(
     pywfs_fft_level_t *lv,
     int                N,
+    int                N_cam,
     const float       *pup_amp_2d,
     const uint8_t     *pup_mask_2d,
     const float       *mfoc_re_2d,
@@ -161,7 +162,8 @@ int pywfs_level_init(
     const float       *i_inc_2d)
 {
     memset(lv, 0, sizeof(*lv));
-    if (N < 16 || (N % 2) != 0)
+    if (N < 16 || (N % 2) != 0 || N_cam < 8 || (N_cam % 2) != 0 ||
+        (N != N_cam && N != 2 * N_cam))
     {
         return -1;
     }
@@ -179,6 +181,8 @@ int pywfs_level_init(
     lv->use_fftw = 1;
 #endif
     lv->N        = N;
+    lv->N_cam    = N_cam;
+    lv->osamp    = N / N_cam;
     lv->n_wf     = N / 2;
     lv->pad      = (N - lv->n_wf) / 2;
     lv->n_strips = (N + 15) / 16;
@@ -355,6 +359,180 @@ int pywfs_level_init(
         lv->m_U[ch]   = mu;
         lv->m_D[ch]   = md;
     }
+
+    /* Build generic multi-island spider-boundary junction SPD Laplacian weights.
+     * Detects pixels pinched near BOTH an inter-island gap (spider) AND another opaque edge
+     * (CO or outer rim) purely from `wf_quad` and local same-island fill fraction, scaled
+     * by effective pupil diameter D_pup. Exact zero-op on any 1-island unobstructed pupil. */
+    lv->has_junc_reg   = 0;
+    lv->junc_lam_scale = 0.0f;
+    if (n_pup > 0)
+    {
+        int isl_seen[8] = { 0 };
+        int n_isl       = 0;
+        for (int p = 0; p < n_pup; p++)
+        {
+            uint8_t isl = lv->wf_quad[lv->pup_yx[p]];
+            if (isl > 0u && isl < 8u && !isl_seen[isl])
+            {
+                isl_seen[isl] = 1;
+                n_isl++;
+            }
+        }
+        if (n_isl >= 2)
+        {
+            const float d_pup  = sqrtf(4.0f * (float) n_pup / 3.14159265f);
+            const float r_sp   = 0.09f * d_pup;
+            const float r_fill = 0.075f * d_pup;
+            const int   rad_s  = (int) ceilf(r_sp + 0.08f * d_pup);
+            const int   rad_f  = (int) ceilf(r_fill);
+            const int   rf2    = rad_f * rad_f;
+            int         dcnt   = 0;
+            for (int dy = -rad_f; dy <= rad_f; dy++)
+            {
+                for (int dx = -rad_f; dx <= rad_f; dx++)
+                {
+                    if (dx * dx + dy * dy <= rf2) dcnt++;
+                }
+            }
+            if (dcnt < 1) dcnt = 1;
+
+            float *d_other = (float *) malloc((size_t) n_pup * sizeof(float));
+            lv->junc_w     = (float *) pywfs_aligned_calloc((size_t) lv->n_pup_pad, sizeof(float));
+            lv->junc_diag  = (float *) pywfs_aligned_calloc((size_t) lv->n_pup_pad, sizeof(float));
+            lv->junc_wL_2d = (float *) pywfs_aligned_calloc((size_t) lv->wf_size, sizeof(float));
+            lv->junc_wR_2d = (float *) pywfs_aligned_calloc((size_t) lv->wf_size, sizeof(float));
+            lv->junc_wU_2d = (float *) pywfs_aligned_calloc((size_t) lv->wf_size, sizeof(float));
+            lv->junc_wD_2d = (float *) pywfs_aligned_calloc((size_t) lv->wf_size, sizeof(float));
+            lv->junc_diag_2d =
+                (float *) pywfs_aligned_calloc((size_t) lv->wf_size, sizeof(float));
+            if (d_other && lv->junc_w && lv->junc_diag && lv->junc_wL_2d && lv->junc_wR_2d &&
+                lv->junc_wU_2d && lv->junc_wD_2d && lv->junc_diag_2d)
+            {
+                float g_sp = 1e9f;
+                for (int p = 0; p < n_pup; p++)
+                {
+                    int     y0  = lv->pup_yx[p] / lv->n_wf;
+                    int     x0  = lv->pup_yx[p] % lv->n_wf;
+                    uint8_t isl = lv->wf_quad[lv->pup_yx[p]];
+                    float   d2m = 1e9f;
+                    int     y_a = (y0 - rad_s > 0) ? (y0 - rad_s) : 0;
+                    int     y_b = (y0 + rad_s < lv->n_wf - 1) ? (y0 + rad_s) : (lv->n_wf - 1);
+                    int     x_a = (x0 - rad_s > 0) ? (x0 - rad_s) : 0;
+                    int     x_b = (x0 + rad_s < lv->n_wf - 1) ? (x0 + rad_s) : (lv->n_wf - 1);
+                    for (int y = y_a; y <= y_b; y++)
+                    {
+                        float dy2 = (float) ((y - y0) * (y - y0));
+                        if (dy2 >= d2m) continue;
+                        const int32_t *wrow = lv->wf_to_p + y * lv->n_wf;
+                        const uint8_t *qrow = lv->wf_quad + y * lv->n_wf;
+                        for (int x = x_a; x <= x_b; x++)
+                        {
+                            if (wrow[x] >= 0 && qrow[x] != isl)
+                            {
+                                float d2 = dy2 + (float) ((x - x0) * (x - x0));
+                                if (d2 < d2m) d2m = d2;
+                            }
+                        }
+                    }
+                    float d    = sqrtf(d2m);
+                    d_other[p] = d;
+                    if (d < g_sp) g_sp = d;
+                }
+                int n_nz = 0;
+                for (int p = 0; p < n_pup; p++)
+                {
+                    float ds = d_other[p] - g_sp;
+                    if (ds < 0.0f) ds = 0.0f;
+                    float w_sp = (r_sp > 1e-6f && ds < r_sp) ? (1.0f - ds / r_sp) : 0.0f;
+                    if (w_sp <= 0.0f) continue;
+                    int     y0  = lv->pup_yx[p] / lv->n_wf;
+                    int     x0  = lv->pup_yx[p] % lv->n_wf;
+                    uint8_t isl = lv->wf_quad[lv->pup_yx[p]];
+                    int     hit = 0;
+                    int     y_a = (y0 - rad_f > 0) ? (y0 - rad_f) : 0;
+                    int     y_b = (y0 + rad_f < lv->n_wf - 1) ? (y0 + rad_f) : (lv->n_wf - 1);
+                    int     x_a = (x0 - rad_f > 0) ? (x0 - rad_f) : 0;
+                    int     x_b = (x0 + rad_f < lv->n_wf - 1) ? (x0 + rad_f) : (lv->n_wf - 1);
+                    for (int y = y_a; y <= y_b; y++)
+                    {
+                        int            dy2  = (y - y0) * (y - y0);
+                        const int32_t *wrow = lv->wf_to_p + y * lv->n_wf;
+                        const uint8_t *qrow = lv->wf_quad + y * lv->n_wf;
+                        for (int x = x_a; x <= x_b; x++)
+                        {
+                            if (dy2 + (x - x0) * (x - x0) <= rf2 && wrow[x] >= 0 && qrow[x] == isl)
+                            {
+                                hit++;
+                            }
+                        }
+                    }
+                    float fill = (float) hit / (float) dcnt;
+                    float w_f  = (fill < 0.78f) ? ((0.78f - fill) / 0.35f) : 0.0f;
+                    if (w_f > 1.0f) w_f = 1.0f;
+                    float w = w_sp * w_f;
+                    if (w > 1e-4f)
+                    {
+                        lv->junc_w[p] = w;
+                        n_nz++;
+                    }
+                }
+                if (n_nz > 0)
+                {
+                    for (int p = 0; p < n_pup; p++)
+                    {
+                        float          wp  = lv->junc_w[p];
+                        float          acc = 0.0f;
+                        const int32_t *nb  = lv->nbr_idx + (size_t) p * PYWFS_FFT_MAX_NBR;
+                        for (int j = 0; j < (int) lv->nbr_cnt[p]; j++)
+                        {
+                            acc += 0.5f * (wp + lv->junc_w[nb[j]]);
+                        }
+                        lv->junc_diag[p] = acc;
+                    }
+                    for (int y = 0; y < lv->n_wf; y++)
+                    {
+                        for (int x = 0; x < lv->n_wf; x++)
+                        {
+                            int p = lv->wf_to_p[y * lv->n_wf + x];
+                            if (p < 0) continue;
+                            int     i2d = y * lv->wf_stride + x;
+                            uint8_t nb  = nbr4_bits[i2d];
+                            float   wp  = lv->junc_w[p];
+                            float   wl  = 0.0f, wr = 0.0f, wu = 0.0f, wd = 0.0f;
+                            if (nb & 1u)
+                            {
+                                int q = lv->wf_to_p[y * lv->n_wf + (x - 1)];
+                                wl    = 0.5f * (wp + lv->junc_w[q]);
+                            }
+                            if (nb & 2u)
+                            {
+                                int q = lv->wf_to_p[y * lv->n_wf + (x + 1)];
+                                wr    = 0.5f * (wp + lv->junc_w[q]);
+                            }
+                            if (nb & 4u)
+                            {
+                                int q = lv->wf_to_p[(y - 1) * lv->n_wf + x];
+                                wu    = 0.5f * (wp + lv->junc_w[q]);
+                            }
+                            if (nb & 8u)
+                            {
+                                int q = lv->wf_to_p[(y + 1) * lv->n_wf + x];
+                                wd    = 0.5f * (wp + lv->junc_w[q]);
+                            }
+                            lv->junc_wL_2d[i2d]   = wl;
+                            lv->junc_wR_2d[i2d]   = wr;
+                            lv->junc_wU_2d[i2d]   = wu;
+                            lv->junc_wD_2d[i2d]   = wd;
+                            lv->junc_diag_2d[i2d] = wl + wr + wu + wd;
+                        }
+                    }
+                    lv->has_junc_reg = 1;
+                }
+            }
+            free(d_other);
+        }
+    }
     free(nbr4_bits);
 
     /* Build interior-outward (descending boundary distance) same-island BFS unwrap order.
@@ -517,8 +695,11 @@ int pywfs_level_init(
     lv->M_row_re   = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->M_row_im   = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->pg_col     = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
+    lv->i_bg_col   = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->i_inc_col  = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->I_coh0_col = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
+    lv->var_floor  = 0.0f;
+    lv->var_wscale = 1.0f;
     lv->tmp_row_re = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->tmp_row_im = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
     lv->tmp_col_re = (float *) pywfs_aligned_calloc(sz_soa, sizeof(float));
@@ -589,12 +770,15 @@ int pywfs_level_init(
         }
     }
 
-    /* Pack pg_unit (and optional i_inc_2d) into col-strip SoA: [sx * N * 16 + y * 16 + lx] */
+    /* Pack pg_unit (and optional i_inc_2d) [N_cam x N_cam] into col-strip SoA (replicated
+     * osamp x osamp per camera pixel): [sx * N * 16 + y * 16 + lx] */
     lv->has_i_inc = (i_inc_2d != NULL) ? 1 : 0;
+    const int osh = (lv->osamp == 2) ? 1 : 0;
     for (int sx = 0; sx < lv->n_strips; sx++)
     {
         for (int y = 0; y < N; y++)
         {
+            int    yc = y >> osh;
             float *dp = &lv->pg_col[(sx * N + y) * 16];
             float *di = &lv->i_inc_col[(sx * N + y) * 16];
             for (int lx = 0; lx < 16; lx++)
@@ -602,8 +786,10 @@ int pywfs_level_init(
                 int x = sx * 16 + lx;
                 if (x < N)
                 {
-                    dp[lx] = pg_2d[y * N + x];
-                    di[lx] = (i_inc_2d != NULL) ? i_inc_2d[y * N + x] : 0.0f;
+                    int xc = x >> osh;
+                    int ci = yc * N_cam + xc;
+                    dp[lx] = pg_2d[ci];
+                    di[lx] = (i_inc_2d != NULL) ? i_inc_2d[ci] : 0.0f;
                 }
             }
         }
@@ -623,6 +809,58 @@ int pywfs_level_init(
         lv->has_i_coh0 = 1;
     }
     return 0;
+}
+
+int pywfs_level_init(
+    pywfs_fft_level_t *lv,
+    int                N,
+    const float       *pup_amp_2d,
+    const uint8_t     *pup_mask_2d,
+    const float       *mfoc_re_2d,
+    const float       *mfoc_im_2d,
+    const float       *pg_2d,
+    const float       *i_inc_2d)
+{
+    return pywfs_level_init_ex(lv, N, N, pup_amp_2d, pup_mask_2d, mfoc_re_2d, mfoc_im_2d, pg_2d,
+                               i_inc_2d);
+}
+
+void pywfs_level_set_ibg(pywfs_fft_level_t *lv, const float *i_bg_2d)
+{
+    if (lv == NULL || lv->i_bg_col == NULL || i_bg_2d == NULL)
+    {
+        return;
+    }
+    const int    N      = lv->N;
+    const int    Nc     = lv->N_cam;
+    const int    osh    = (lv->osamp == 2) ? 1 : 0;
+    const size_t sz_soa = (size_t) lv->n_strips * (size_t) N * 16u + 128u;
+    for (int sx = 0; sx < lv->n_strips; sx++)
+    {
+        for (int y = 0; y < N; y++)
+        {
+            int    yc = y >> osh;
+            float *db = &lv->i_bg_col[(sx * N + y) * 16];
+            for (int lx = 0; lx < 16; lx++)
+            {
+                int x  = sx * 16 + lx;
+                db[lx] = (x < N) ? i_bg_2d[yc * Nc + (x >> osh)] : 0.0f;
+            }
+        }
+    }
+    lv->has_i_bg = 1;
+    if (lv->has_i_inc && lv->n_pup > 0 && lv->I_coh0_col != NULL)
+    {
+        memset(lv->phi, 0, (size_t) lv->n_pup_pad * sizeof(float));
+        lv->ep_use_chi = 0;
+        pywfs_level_build_ep(lv);
+        pywfs_fft_pool_t p1;
+        memset(&p1, 0, sizeof(p1));
+        p1.nthreads = 1;
+        pywfs_level_run_prop(&p1, 1, lv, 0, 1.0f, 0.0f, 1.0f, 0.25f, NULL, NULL);
+        memcpy(lv->I_coh0_col, lv->I_coh, sz_soa * sizeof(float));
+        lv->has_i_coh0 = 1;
+    }
 }
 
 void pywfs_level_free(pywfs_fft_level_t *lv)
@@ -660,6 +898,13 @@ void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->m_R);
     free(lv->m_U);
     free(lv->m_D);
+    free(lv->junc_w);
+    free(lv->junc_diag);
+    free(lv->junc_wL_2d);
+    free(lv->junc_wR_2d);
+    free(lv->junc_wU_2d);
+    free(lv->junc_wD_2d);
+    free(lv->junc_diag_2d);
     free(lv->phi_2d_raw);
     free(lv->Ep_re_2d_raw);
     free(lv->Ep_im_2d_raw);
@@ -681,6 +926,7 @@ void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->M_row_re);
     free(lv->M_row_im);
     free(lv->pg_col);
+    free(lv->i_bg_col);
     free(lv->i_inc_col);
     free(lv->I_coh0_col);
     free(lv->tmp_row_re);

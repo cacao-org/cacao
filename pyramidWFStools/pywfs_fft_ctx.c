@@ -608,18 +608,21 @@ void pywfs_fft_solve_frame_ex(
         ctx->coarse.do_unwrap = 1;
     }
 
-    float n_lit_w         = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
-                                ? ctx->rnull.n_det_lit
-                                : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
-    float i_bar_w         = flux_f / n_lit_w;
-    int   do_cold         = (cfg->hotstart_mode == 0 || !ctx->has_prev || i_bar_w < 0.5f);
-    int   instant_alpha   = (!ctx->has_prev || cfg->alpha_ema_rate >= 0.999f);
-    int   solve_amp       = (cfg->solve_amp != 0) ? 1 : 0;
-    float lam_lap_amp     = (cfg->lam_lap_amp > 0.0f) ? cfg->lam_lap_amp : 30.0f;
-    float lam_l2_amp      = (cfg->lam_l2_amp > 0.0f) ? cfg->lam_l2_amp : 8.0f;
-    float gamma_amp       = (cfg->gamma_amp > 0.0f) ? cfg->gamma_amp : 0.95f;
-    float ph_per_pup_f    = flux_eff / (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1);
-    float ron2_phys       = cfg->ron_e * cfg->ron_e;
+    const float os2_f       = (float) (ctx->fine.osamp * ctx->fine.osamp);
+    const float n_pup_cam   = (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1) / os2_f;
+    const int   coarse_bin2 = (ctx->has_coarse && ctx->coarse.N < ctx->fine.N_cam) ? 1 : 0;
+    float       n_lit_w     = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                                  ? ctx->rnull.n_det_lit
+                                  : (4.0f * n_pup_cam);
+    float       i_bar_w     = flux_f / n_lit_w;
+    int         do_cold     = (cfg->hotstart_mode == 0 || !ctx->has_prev || i_bar_w < 0.5f);
+    int         instant_alpha = (!ctx->has_prev || cfg->alpha_ema_rate >= 0.999f);
+    int         solve_amp   = (cfg->solve_amp != 0) ? 1 : 0;
+    float       lam_lap_amp = (cfg->lam_lap_amp > 0.0f) ? cfg->lam_lap_amp : 30.0f;
+    float       lam_l2_amp  = ((cfg->lam_l2_amp > 0.0f) ? cfg->lam_l2_amp : 8.0f) / os2_f;
+    float       gamma_amp   = (cfg->gamma_amp > 0.0f) ? cfg->gamma_amp : 0.95f;
+    float       ph_per_pup_f = flux_eff / n_pup_cam;
+    float       ron2_phys   = cfg->ron_e * cfg->ron_e;
     /* Exact bright-star flux normalization for GN solver conditioning:
      * The PyWFS forward model is strictly homogeneous of degree 1 in flux. Once the mean
      * illuminated pixel flux exceeds 2 * max(1, ron^2 + 0.25) (fully photon-noise-dominated
@@ -633,6 +636,25 @@ void pywfs_fft_solve_frame_ex(
     float flux_sol        = flux_eff * bright_sc;
     float ph_per_pup_sol  = ph_per_pup_f * bright_sc;
     float i_bar_sol       = i_bar_w * bright_sc;
+    /* Symmetric bright-star systematic variance floor: prevents dark Hilbert diffraction nulls
+     * at spider/CO edges from getting 5-8x over-weighted (which lets quadratic |dEw|^2 flashes
+     * flip the linear push-pull gradient sign), while staying exact Poisson+RON at faint flux. */
+    float bright_frac     = 1.0f - bright_sc;
+    float fl_f            = 2.0f * i_bar_sol * bright_frac;
+    if (fl_f < 0.25f) fl_f = 0.25f;
+    float ib_f            = (i_bar_sol > 0.25f) ? i_bar_sol : 0.25f;
+    ctx->fine.var_floor   = fl_f;
+    ctx->fine.var_wscale  = (((fl_f > ib_f) ? fl_f : ib_f) + ron2_phys) / (ib_f + ron2_phys);
+    if (ctx->has_coarse)
+    {
+        float i_bar_c           = coarse_bin2 ? (4.0f * i_bar_sol) : i_bar_sol;
+        float ron2_c            = coarse_bin2 ? (4.0f * ron2_phys) : ron2_phys;
+        float fl_c              = 2.0f * i_bar_c * bright_frac;
+        if (fl_c < 0.25f) fl_c  = 0.25f;
+        float ib_c              = (i_bar_c > 0.25f) ? i_bar_c : 0.25f;
+        ctx->coarse.var_floor   = fl_c;
+        ctx->coarse.var_wscale  = (((fl_c > ib_c) ? fl_c : ib_c) + ron2_c) / (ib_c + ron2_c);
+    }
     if (bright_sc < 1.0f)
     {
         const int n_y_fine = ctx->fine.n_strips * ctx->fine.N * 16;
@@ -644,12 +666,31 @@ void pywfs_fft_solve_frame_ex(
     float fscale_f        = (ph_per_pup_sol > 6.0f) ? sqrtf(ph_per_pup_sol / 6.0f) : 1.0f;
     float lam_null        = ((cfg->lam_null >= 0.0f) ? cfg->lam_null : 0.35f) * fscale_f;
     float lam_l2_base     = (cfg->lam_l2 > 0.0f && cfg->lam_l2 < 0.005f) ? cfg->lam_l2 : 0.002f;
-    float lam_l2_rnull    = lam_l2_base * fscale_f;
+    float lam_l2_rnull    = (lam_l2_base / os2_f) * fscale_f;
+    float lam_l2_lap      = cfg->lam_l2 / os2_f;
     float chi2_pred       = 0.0f;
     float chi2_final      = 0.0f;
     float alpha_cur       = (cfg->use_alpha && ctx->has_prev) ? ctx->alpha_ema : 0.0f;
     int   alpha_est_valid = 0;
     int   has_fresh_fwd   = 0;
+
+    /* Dimensionless Fisher-scaled spider-boundary junction SPD regularizer (multi-island only):
+     * suppresses acute spider-CO/rim corner aliasing & quadratic diffraction runaway in R_null
+     * while leaving >=82% of the pupil untouched and vanishing as SNR^2 at faint flux. */
+    if (use_rnull && ctx->fine.has_junc_reg && ctx->fine.n_pup > 0)
+    {
+        float coh_j = 1.0f - alpha_cur;
+        if (coh_j < 0.25f) coh_j = 0.25f;
+        float amp2_mean = (float) (ctx->fine.pup_amp2_sum / (double) ctx->fine.n_pup);
+        float h_typ =
+            (2.0f * flux_sol * coh_j * coh_j / ((float) ctx->fine.n_pup * os2_f)) * amp2_mean;
+        float eta_eff            = i_bar_sol / (i_bar_sol + 0.25f + ron2_phys);
+        ctx->fine.junc_lam_scale = 5.0f * h_typ * eta_eff;
+    }
+    else
+    {
+        ctx->fine.junc_lam_scale = 0.0f;
+    }
 
     /* Compute optional faint-star modal safety floor + live wfsRecGain / wfsRecVar */
     const float *lam_mod_ptr = NULL;
@@ -859,7 +900,7 @@ void pywfs_fft_solve_frame_ex(
 
         float n_lit_c = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
                             ? ctx->rnull.n_det_lit
-                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+                            : (4.0f * n_pup_cam);
         float i_bar_c     = (flux_f * bright_sc) / n_lit_c;
         float c2_cold_eff = (cfg->chi2_cold_thr > 1.0f)
                                 ? (1.0f + (cfg->chi2_cold_thr - 1.0f) * (1.0f + 0.55f * i_bar_c))
@@ -884,7 +925,7 @@ void pywfs_fft_solve_frame_ex(
             else
             {
                 pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
-                                     cfg->lam_lap, cfg->lam_l2, cfg->n_gn_rti, cfg->n_cg_rti,
+                                     cfg->lam_lap, lam_l2_lap, cfg->n_gn_rti, cfg->n_cg_rti,
                                      reuse_tag, cfg->use_alpha, instant_alpha, &alpha_cur,
                                      check_post ? &chi2_final : NULL, solve_amp, 0, lam_lap_amp,
                                      lam_l2_amp);
@@ -921,8 +962,15 @@ void pywfs_fft_solve_frame_ex(
 
             float flux_c;
             float alpha_c = (cfg->use_alpha && ctx->coarse.has_i_inc) ? alpha_cur : 0.0f;
-            pywfs_level_pack_y_bin2_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d, ctx->fine.N,
-                                       &flux_c);
+            if (coarse_bin2)
+            {
+                pywfs_level_pack_y_bin2_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d,
+                                           ctx->fine.N_cam, &flux_c);
+            }
+            else
+            {
+                pywfs_level_pack_y_mt(&ctx->pool, nth_c, &ctx->coarse, Y_fine_2d, &flux_c);
+            }
             if (bright_sc < 1.0f)
             {
                 const int n_y_c = ctx->coarse.n_strips * ctx->coarse.N * 16;
@@ -937,10 +985,11 @@ void pywfs_fft_solve_frame_ex(
             float fscale_c = (ph_per_pup_c > 22.0f) ? (ph_per_pup_c / 22.0f) : 1.0f;
             /* Keep coarse grid strictly as a smooth low-order multigrid preconditioner so
              * narrow 1-2 px pupil corners cannot alias/wrap onto a false coarse branch. */
-            float lam_c    = (use_rnull ? 8.0f : (cfg->lam_lap * 3.5f)) * fscale_c;
+            float lam_c = (use_rnull ? 8.0f : (cfg->lam_lap * 3.5f)) * fscale_c;
+            float ron_c = coarse_bin2 ? (2.0f * cfg->ron_e) : cfg->ron_e;
             memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
-            pywfs_level_solve_ex(&ctx->pool, nth_c, &ctx->coarse, flux_c, 2.0f * cfg->ron_e,
-                                 lam_c, cfg->lam_l2 * fscale_c, cfg->n_gn_c, cfg->n_cg_c, 0,
+            pywfs_level_solve_ex(&ctx->pool, nth_c, &ctx->coarse, flux_c, ron_c, lam_c,
+                                 cfg->lam_l2 * fscale_c, cfg->n_gn_c, cfg->n_cg_c, 0,
                                  cfg->use_alpha, instant_alpha, &alpha_c, NULL, 0, 0, lam_lap_amp,
                                  lam_l2_amp);
             pywfs_prolong_c2f(ctx, &ctx->fine);
@@ -963,7 +1012,7 @@ void pywfs_fft_solve_frame_ex(
         else
         {
             pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
-                                 cfg->lam_lap, cfg->lam_l2, cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0,
+                                 cfg->lam_lap, lam_l2_lap, cfg->n_gn_f_cold, cfg->n_cg_f_cold, 0,
                                  cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final, solve_amp,
                                  skip_amp0, lam_lap_amp, lam_l2_amp);
         }
@@ -1149,7 +1198,7 @@ void pywfs_fft_solve_frame_ex(
             (ctx->fine.n_pup > 0) ? (float) sqrt(s2_g / (double) ctx->fine.n_pup) : 0.0f;
         float n_lit_g = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
                             ? ctx->rnull.n_det_lit
-                            : (4.0f * (float) (ctx->fine.n_pup > 0 ? ctx->fine.n_pup : 1));
+                            : (4.0f * n_pup_cam);
         float i_bar_g = flux_f / n_lit_g;
         float c2_thr  = 1.0f + 5.0f * (1.0f + 0.35f * i_bar_g);
         if (chi2_final > c2_thr && phi_rms_g > 1.5f)

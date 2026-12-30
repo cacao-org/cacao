@@ -413,49 +413,129 @@ static void pywfs_pass3_col_inv(int tid, int nth, void *varg)
         if (pa->mode == 0)
         {
             const float  a_inc  = (lv->has_i_inc && pa->alpha > 0.0f) ? pa->alpha : 0.0f;
+            const float  eff_fl = (lv->var_floor > pa->floor_ph) ? lv->var_floor : pa->floor_ph;
+            const float  wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
             const __m512 vfc    = _mm512_set1_ps(pa->flux * (1.0f - a_inc));
             const __m512 vfi    = _mm512_set1_ps(pa->flux * a_inc);
             const __m512 vtwo   = _mm512_set1_ps(2.0f);
-            const __m512 vfloor = _mm512_set1_ps(pa->floor_ph);
+            const __m512 vzero  = _mm512_setzero_ps();
+            const __m512 vfloor = _mm512_set1_ps(eff_fl);
             const __m512 vron2  = _mm512_set1_ps(pa->ron2);
+            const __m512 vwsc   = _mm512_set1_ps(wsc);
             const int    base   = sx * N * 16;
             const int    nval   = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
             __mmask16    lmask  = (nval == 16) ? (__mmask16) 0xFFFFu
                                                : (__mmask16) ((1u << nval) - 1u);
 
-            for (int y = 0; y < N; y++)
+            if (lv->osamp == 2)
             {
-                int    off = base + y * 16;
-                __m512 er  = _mm512_maskz_mov_ps(lmask, or_[y]);
-                __m512 ei  = _mm512_maskz_mov_ps(lmask, oi_[y]);
-                __m512 pg0 = _mm512_load_ps(lv->pg_col + off);
-                __m512 i2  = _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei));
-                __m512 ic  = _mm512_mul_ps(pg0, i2);
-                __m512 ih  = _mm512_fmadd_ps(vfc, ic,
-                                             _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off)));
-                __m512 p2  = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
-                __m512 iv  = _mm512_maskz_mov_ps(
-                    lmask, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor), vron2)));
-                __m512 res = _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off));
-                _mm512_store_ps(lv->Ew_re + off, er);
-                _mm512_store_ps(lv->Ew_im + off, ei);
-                _mm512_store_ps(lv->I_coh + off, ic);
-                _mm512_store_ps(lv->I_hat + off, ih);
-                _mm512_store_ps(lv->wc_re + off, _mm512_mul_ps(p2, er));
-                _mm512_store_ps(lv->wc_im + off, _mm512_mul_ps(p2, ei));
-                _mm512_store_ps(lv->inv_v + off, iv);
-                _mm512_store_ps(lv->wbuf + off, _mm512_mul_ps(iv, res));
+                for (int y = 0; y < N; y += 2)
+                {
+                    int    off0 = base + y * 16;
+                    int    off1 = off0 + 16;
+                    __m512 er0  = _mm512_maskz_mov_ps(lmask, or_[y]);
+                    __m512 ei0  = _mm512_maskz_mov_ps(lmask, oi_[y]);
+                    __m512 er1  = _mm512_maskz_mov_ps(lmask, or_[y + 1]);
+                    __m512 ei1  = _mm512_maskz_mov_ps(lmask, oi_[y + 1]);
+                    __m512 i2_0 = _mm512_fmadd_ps(er0, er0, _mm512_mul_ps(ei0, ei0));
+                    __m512 i2_1 = _mm512_fmadd_ps(er1, er1, _mm512_mul_ps(ei1, ei1));
+                    __m512 sy   = _mm512_add_ps(i2_0, i2_1);
+                    __m512 i2   = _mm512_add_ps(sy, _mm512_permute_ps(sy, 0xB1));
+                    __m512 pg0  = _mm512_load_ps(lv->pg_col + off0);
+                    __m512 ibg  = _mm512_load_ps(lv->i_bg_col + off0);
+                    __m512 ic   = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                    __m512 ih   = _mm512_fmadd_ps(
+                        vfc, ic, _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off0)));
+                    __m512 p2 = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
+                    __m512 iv = _mm512_maskz_mov_ps(
+                        lmask,
+                        _mm512_mul_ps(
+                            vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor),
+                                                                       vron2))));
+                    __m512 wb =
+                        _mm512_mul_ps(iv, _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off0)));
+                    _mm512_store_ps(lv->Ew_re + off0, er0);
+                    _mm512_store_ps(lv->Ew_im + off0, ei0);
+                    _mm512_store_ps(lv->Ew_re + off1, er1);
+                    _mm512_store_ps(lv->Ew_im + off1, ei1);
+                    _mm512_store_ps(lv->I_coh + off0, ic);
+                    _mm512_store_ps(lv->I_coh + off1, ic);
+                    _mm512_store_ps(lv->I_hat + off0, ih);
+                    _mm512_store_ps(lv->I_hat + off1, ih);
+                    _mm512_store_ps(lv->wc_re + off0, _mm512_mul_ps(p2, er0));
+                    _mm512_store_ps(lv->wc_im + off0, _mm512_mul_ps(p2, ei0));
+                    _mm512_store_ps(lv->wc_re + off1, _mm512_mul_ps(p2, er1));
+                    _mm512_store_ps(lv->wc_im + off1, _mm512_mul_ps(p2, ei1));
+                    _mm512_store_ps(lv->inv_v + off0, iv);
+                    _mm512_store_ps(lv->inv_v + off1, iv);
+                    _mm512_store_ps(lv->wbuf + off0, wb);
+                    _mm512_store_ps(lv->wbuf + off1, wb);
+                }
+            }
+            else
+            {
+                for (int y = 0; y < N; y++)
+                {
+                    int    off = base + y * 16;
+                    __m512 er  = _mm512_maskz_mov_ps(lmask, or_[y]);
+                    __m512 ei  = _mm512_maskz_mov_ps(lmask, oi_[y]);
+                    __m512 pg0 = _mm512_load_ps(lv->pg_col + off);
+                    __m512 ibg = _mm512_load_ps(lv->i_bg_col + off);
+                    __m512 i2  = _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei));
+                    __m512 ic  = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                    __m512 ih  = _mm512_fmadd_ps(
+                        vfc, ic, _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off)));
+                    __m512 p2 = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
+                    __m512 iv = _mm512_maskz_mov_ps(
+                        lmask,
+                        _mm512_mul_ps(
+                            vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor),
+                                                                       vron2))));
+                    __m512 res = _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off));
+                    _mm512_store_ps(lv->Ew_re + off, er);
+                    _mm512_store_ps(lv->Ew_im + off, ei);
+                    _mm512_store_ps(lv->I_coh + off, ic);
+                    _mm512_store_ps(lv->I_hat + off, ih);
+                    _mm512_store_ps(lv->wc_re + off, _mm512_mul_ps(p2, er));
+                    _mm512_store_ps(lv->wc_im + off, _mm512_mul_ps(p2, ei));
+                    _mm512_store_ps(lv->inv_v + off, iv);
+                    _mm512_store_ps(lv->wbuf + off, _mm512_mul_ps(iv, res));
+                }
             }
         }
         else if (pa->mode == 1)
         {
             const int base = sx * N * 16;
-            for (int y = 0; y < N; y++)
+            if (lv->osamp == 2)
             {
-                int    off = base + y * 16;
-                __m512 jp  = _mm512_fmadd_ps(_mm512_load_ps(lv->wc_re + off), or_[y],
-                                             _mm512_mul_ps(_mm512_load_ps(lv->wc_im + off), oi_[y]));
-                _mm512_store_ps(lv->wbuf + off, _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off), jp));
+                for (int y = 0; y < N; y += 2)
+                {
+                    int    off0 = base + y * 16;
+                    int    off1 = off0 + 16;
+                    __m512 jp0  = _mm512_fmadd_ps(_mm512_load_ps(lv->wc_re + off0), or_[y],
+                                                  _mm512_mul_ps(_mm512_load_ps(lv->wc_im + off0),
+                                                                oi_[y]));
+                    __m512 jp1  = _mm512_fmadd_ps(_mm512_load_ps(lv->wc_re + off1), or_[y + 1],
+                                                  _mm512_mul_ps(_mm512_load_ps(lv->wc_im + off1),
+                                                                oi_[y + 1]));
+                    __m512 jpy  = _mm512_add_ps(jp0, jp1);
+                    __m512 jp   = _mm512_add_ps(jpy, _mm512_permute_ps(jpy, 0xB1));
+                    __m512 wb   = _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off0), jp);
+                    _mm512_store_ps(lv->wbuf + off0, wb);
+                    _mm512_store_ps(lv->wbuf + off1, wb);
+                }
+            }
+            else
+            {
+                for (int y = 0; y < N; y++)
+                {
+                    int    off = base + y * 16;
+                    __m512 jp  = _mm512_fmadd_ps(_mm512_load_ps(lv->wc_re + off), or_[y],
+                                                 _mm512_mul_ps(_mm512_load_ps(lv->wc_im + off),
+                                                               oi_[y]));
+                    _mm512_store_ps(lv->wbuf + off,
+                                    _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off), jp));
+                }
             }
         }
         else if (pa->use_2d)
@@ -594,49 +674,136 @@ static void pywfs_pass3_fused_col_inv_adj_fwd(int tid, int nth, void *varg)
         if (pa->mode == 0)
         {
             const float  a_inc  = (lv->has_i_inc && pa->alpha > 0.0f) ? pa->alpha : 0.0f;
+            const float  eff_fl = (lv->var_floor > pa->floor_ph) ? lv->var_floor : pa->floor_ph;
+            const float  wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
             const __m512 vfc    = _mm512_set1_ps(pa->flux * (1.0f - a_inc));
             const __m512 vfi    = _mm512_set1_ps(pa->flux * a_inc);
             const __m512 vtwo   = _mm512_set1_ps(2.0f);
-            const __m512 vfloor = _mm512_set1_ps(pa->floor_ph);
+            const __m512 vzero  = _mm512_setzero_ps();
+            const __m512 vfloor = _mm512_set1_ps(eff_fl);
             const __m512 vron2  = _mm512_set1_ps(pa->ron2);
-            for (int y = 0; y < N; y++)
+            const __m512 vwsc   = _mm512_set1_ps(wsc);
+            if (lv->osamp == 2)
             {
-                int    off = base + y * 16;
-                __m512 er  = _mm512_maskz_mov_ps(lmask, or_[y]);
-                __m512 ei  = _mm512_maskz_mov_ps(lmask, oi_[y]);
-                __m512 pg0 = _mm512_load_ps(lv->pg_col + off);
-                __m512 i2  = _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei));
-                __m512 ic  = _mm512_mul_ps(pg0, i2);
-                __m512 ih  = _mm512_fmadd_ps(vfc, ic,
-                                             _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off)));
-                __m512 p2  = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
-                __m512 wr  = _mm512_mul_ps(p2, er);
-                __m512 wi  = _mm512_mul_ps(p2, ei);
-                __m512 iv  = _mm512_maskz_mov_ps(
-                    lmask, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor), vron2)));
-                __m512 wb = _mm512_mul_ps(iv, _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off)));
-                _mm512_store_ps(lv->Ew_re + off, er);
-                _mm512_store_ps(lv->Ew_im + off, ei);
-                _mm512_store_ps(lv->I_coh + off, ic);
-                _mm512_store_ps(lv->I_hat + off, ih);
-                _mm512_store_ps(lv->wc_re + off, wr);
-                _mm512_store_ps(lv->wc_im + off, wi);
-                _mm512_store_ps(lv->inv_v + off, iv);
-                ar[y] = _mm512_mul_ps(wb, wr);
-                ai[y] = _mm512_mul_ps(wb, wi);
+                for (int y = 0; y < N; y += 2)
+                {
+                    int    off0 = base + y * 16;
+                    int    off1 = off0 + 16;
+                    __m512 er0  = _mm512_maskz_mov_ps(lmask, or_[y]);
+                    __m512 ei0  = _mm512_maskz_mov_ps(lmask, oi_[y]);
+                    __m512 er1  = _mm512_maskz_mov_ps(lmask, or_[y + 1]);
+                    __m512 ei1  = _mm512_maskz_mov_ps(lmask, oi_[y + 1]);
+                    __m512 i2_0 = _mm512_fmadd_ps(er0, er0, _mm512_mul_ps(ei0, ei0));
+                    __m512 i2_1 = _mm512_fmadd_ps(er1, er1, _mm512_mul_ps(ei1, ei1));
+                    __m512 sy   = _mm512_add_ps(i2_0, i2_1);
+                    __m512 i2   = _mm512_add_ps(sy, _mm512_permute_ps(sy, 0xB1));
+                    __m512 pg0  = _mm512_load_ps(lv->pg_col + off0);
+                    __m512 ibg  = _mm512_load_ps(lv->i_bg_col + off0);
+                    __m512 ic   = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                    __m512 ih   = _mm512_fmadd_ps(
+                        vfc, ic, _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off0)));
+                    __m512 p2  = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
+                    __m512 wr0 = _mm512_mul_ps(p2, er0);
+                    __m512 wi0 = _mm512_mul_ps(p2, ei0);
+                    __m512 wr1 = _mm512_mul_ps(p2, er1);
+                    __m512 wi1 = _mm512_mul_ps(p2, ei1);
+                    __m512 iv  = _mm512_maskz_mov_ps(
+                        lmask,
+                        _mm512_mul_ps(
+                            vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor),
+                                                                       vron2))));
+                    __m512 wb =
+                        _mm512_mul_ps(iv, _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off0)));
+                    _mm512_store_ps(lv->Ew_re + off0, er0);
+                    _mm512_store_ps(lv->Ew_im + off0, ei0);
+                    _mm512_store_ps(lv->Ew_re + off1, er1);
+                    _mm512_store_ps(lv->Ew_im + off1, ei1);
+                    _mm512_store_ps(lv->I_coh + off0, ic);
+                    _mm512_store_ps(lv->I_coh + off1, ic);
+                    _mm512_store_ps(lv->I_hat + off0, ih);
+                    _mm512_store_ps(lv->I_hat + off1, ih);
+                    _mm512_store_ps(lv->wc_re + off0, wr0);
+                    _mm512_store_ps(lv->wc_im + off0, wi0);
+                    _mm512_store_ps(lv->wc_re + off1, wr1);
+                    _mm512_store_ps(lv->wc_im + off1, wi1);
+                    _mm512_store_ps(lv->inv_v + off0, iv);
+                    _mm512_store_ps(lv->inv_v + off1, iv);
+                    ar[y]     = _mm512_mul_ps(wb, wr0);
+                    ai[y]     = _mm512_mul_ps(wb, wi0);
+                    ar[y + 1] = _mm512_mul_ps(wb, wr1);
+                    ai[y + 1] = _mm512_mul_ps(wb, wi1);
+                }
+            }
+            else
+            {
+                for (int y = 0; y < N; y++)
+                {
+                    int    off = base + y * 16;
+                    __m512 er  = _mm512_maskz_mov_ps(lmask, or_[y]);
+                    __m512 ei  = _mm512_maskz_mov_ps(lmask, oi_[y]);
+                    __m512 pg0 = _mm512_load_ps(lv->pg_col + off);
+                    __m512 ibg = _mm512_load_ps(lv->i_bg_col + off);
+                    __m512 i2  = _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei));
+                    __m512 ic  = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                    __m512 ih  = _mm512_fmadd_ps(
+                        vfc, ic, _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off)));
+                    __m512 p2 = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
+                    __m512 wr = _mm512_mul_ps(p2, er);
+                    __m512 wi = _mm512_mul_ps(p2, ei);
+                    __m512 iv = _mm512_maskz_mov_ps(
+                        lmask,
+                        _mm512_mul_ps(
+                            vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor),
+                                                                       vron2))));
+                    __m512 wb =
+                        _mm512_mul_ps(iv, _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off)));
+                    _mm512_store_ps(lv->Ew_re + off, er);
+                    _mm512_store_ps(lv->Ew_im + off, ei);
+                    _mm512_store_ps(lv->I_coh + off, ic);
+                    _mm512_store_ps(lv->I_hat + off, ih);
+                    _mm512_store_ps(lv->wc_re + off, wr);
+                    _mm512_store_ps(lv->wc_im + off, wi);
+                    _mm512_store_ps(lv->inv_v + off, iv);
+                    ar[y] = _mm512_mul_ps(wb, wr);
+                    ai[y] = _mm512_mul_ps(wb, wi);
+                }
             }
         }
         else
         {
-            for (int y = 0; y < N; y++)
+            if (lv->osamp == 2)
             {
-                int    off = base + y * 16;
-                __m512 wr  = _mm512_load_ps(lv->wc_re + off);
-                __m512 wi  = _mm512_load_ps(lv->wc_im + off);
-                __m512 jp  = _mm512_fmadd_ps(wr, or_[y], _mm512_mul_ps(wi, oi_[y]));
-                __m512 wb  = _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off), jp);
-                ar[y]      = _mm512_mul_ps(wb, wr);
-                ai[y]      = _mm512_mul_ps(wb, wi);
+                for (int y = 0; y < N; y += 2)
+                {
+                    int    off0 = base + y * 16;
+                    int    off1 = off0 + 16;
+                    __m512 wr0  = _mm512_load_ps(lv->wc_re + off0);
+                    __m512 wi0  = _mm512_load_ps(lv->wc_im + off0);
+                    __m512 wr1  = _mm512_load_ps(lv->wc_re + off1);
+                    __m512 wi1  = _mm512_load_ps(lv->wc_im + off1);
+                    __m512 jp0  = _mm512_fmadd_ps(wr0, or_[y], _mm512_mul_ps(wi0, oi_[y]));
+                    __m512 jp1  = _mm512_fmadd_ps(wr1, or_[y + 1], _mm512_mul_ps(wi1, oi_[y + 1]));
+                    __m512 jpy  = _mm512_add_ps(jp0, jp1);
+                    __m512 jp   = _mm512_add_ps(jpy, _mm512_permute_ps(jpy, 0xB1));
+                    __m512 wb   = _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off0), jp);
+                    ar[y]       = _mm512_mul_ps(wb, wr0);
+                    ai[y]       = _mm512_mul_ps(wb, wi0);
+                    ar[y + 1]   = _mm512_mul_ps(wb, wr1);
+                    ai[y + 1]   = _mm512_mul_ps(wb, wi1);
+                }
+            }
+            else
+            {
+                for (int y = 0; y < N; y++)
+                {
+                    int    off = base + y * 16;
+                    __m512 wr  = _mm512_load_ps(lv->wc_re + off);
+                    __m512 wi  = _mm512_load_ps(lv->wc_im + off);
+                    __m512 jp  = _mm512_fmadd_ps(wr, or_[y], _mm512_mul_ps(wi, oi_[y]));
+                    __m512 wb  = _mm512_mul_ps(_mm512_load_ps(lv->inv_v + off), jp);
+                    ar[y]      = _mm512_mul_ps(wb, wr);
+                    ai[y]      = _mm512_mul_ps(wb, wi);
+                }
             }
         }
 
@@ -798,44 +965,139 @@ static void pywfs_level_run_prop_fftw(
 
     if (mode == 0)
     {
-        const float a_inc = (lv->has_i_inc && alpha > 0.0f) ? alpha : 0.0f;
-        const float fc    = flux * (1.0f - a_inc);
-        const float fi    = flux * a_inc;
-        for (int y = 0; y < N; y++)
+        const float a_inc  = (lv->has_i_inc && alpha > 0.0f) ? alpha : 0.0f;
+        const float eff_fl = (lv->var_floor > floor_ph) ? lv->var_floor : floor_ph;
+        const float wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
+        const float fc     = flux * (1.0f - a_inc);
+        const float fi     = flux * a_inc;
+        if (lv->osamp == 2)
         {
-            for (int x = 0; x < N; x++)
+            const int Nc = lv->N_cam;
+            for (int yc = 0; yc < Nc; yc++)
             {
-                int    off     = ((x >> 4) * N + y) * 16 + (x & 15);
-                size_t idx     = (size_t) y * (size_t) N + (size_t) x;
-                float  er      = buf[idx][0];
-                float  ei      = buf[idx][1];
-                float  pg0     = lv->pg_col[off];
-                float  ic      = pg0 * (er * er + ei * ei);
-                float  ih      = fc * ic + fi * lv->i_inc_col[off];
-                float  p2      = 2.0f * fc * pg0;
-                float  iv      = 1.0f / (((ih > floor_ph) ? ih : floor_ph) + ron2);
-                float  res     = ih - lv->Y_col[off];
-                lv->Ew_re[off] = er;
-                lv->Ew_im[off] = ei;
-                lv->I_coh[off] = ic;
-                lv->I_hat[off] = ih;
-                lv->wc_re[off] = p2 * er;
-                lv->wc_im[off] = p2 * ei;
-                lv->inv_v[off] = iv;
-                lv->wbuf[off]  = iv * res;
+                for (int xc = 0; xc < Nc; xc++)
+                {
+                    int   y0   = 2 * yc;
+                    int   x0   = 2 * xc;
+                    int   off0 = ((x0 >> 4) * N + y0) * 16 + (x0 & 15);
+                    float i2   = 0.0f;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            size_t idx = (size_t) (y0 + dy) * (size_t) N + (size_t) (x0 + dx);
+                            float  er  = buf[idx][0];
+                            float  ei  = buf[idx][1];
+                            i2 += er * er + ei * ei;
+                        }
+                    }
+                    float pg0 = lv->pg_col[off0];
+                    float ic  = pg0 * i2 + lv->i_bg_col[off0];
+                    if (ic < 0.0f) ic = 0.0f;
+                    float ih  = fc * ic + fi * lv->i_inc_col[off0];
+                    float p2  = 2.0f * fc * pg0;
+                    float iv  = wsc / (((ih > eff_fl) ? ih : eff_fl) + ron2);
+                    float wb  = iv * (ih - lv->Y_col[off0]);
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            int    y       = y0 + dy;
+                            int    x       = x0 + dx;
+                            int    off     = ((x >> 4) * N + y) * 16 + (x & 15);
+                            size_t idx     = (size_t) y * (size_t) N + (size_t) x;
+                            float  er      = buf[idx][0];
+                            float  ei      = buf[idx][1];
+                            lv->Ew_re[off] = er;
+                            lv->Ew_im[off] = ei;
+                            lv->I_coh[off] = ic;
+                            lv->I_hat[off] = ih;
+                            lv->wc_re[off] = p2 * er;
+                            lv->wc_im[off] = p2 * ei;
+                            lv->inv_v[off] = iv;
+                            lv->wbuf[off]  = wb;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int y = 0; y < N; y++)
+            {
+                for (int x = 0; x < N; x++)
+                {
+                    int    off     = ((x >> 4) * N + y) * 16 + (x & 15);
+                    size_t idx     = (size_t) y * (size_t) N + (size_t) x;
+                    float  er      = buf[idx][0];
+                    float  ei      = buf[idx][1];
+                    float  pg0     = lv->pg_col[off];
+                    float  ic      = pg0 * (er * er + ei * ei) + lv->i_bg_col[off];
+                    if (ic < 0.0f) ic = 0.0f;
+                    float  ih      = fc * ic + fi * lv->i_inc_col[off];
+                    float  p2      = 2.0f * fc * pg0;
+                    float  iv      = wsc / (((ih > eff_fl) ? ih : eff_fl) + ron2);
+                    float  res     = ih - lv->Y_col[off];
+                    lv->Ew_re[off] = er;
+                    lv->Ew_im[off] = ei;
+                    lv->I_coh[off] = ic;
+                    lv->I_hat[off] = ih;
+                    lv->wc_re[off] = p2 * er;
+                    lv->wc_im[off] = p2 * ei;
+                    lv->inv_v[off] = iv;
+                    lv->wbuf[off]  = iv * res;
+                }
             }
         }
     }
     else if (mode == 1)
     {
-        for (int y = 0; y < N; y++)
+        if (lv->osamp == 2)
         {
-            for (int x = 0; x < N; x++)
+            const int Nc = lv->N_cam;
+            for (int yc = 0; yc < Nc; yc++)
             {
-                int    off    = ((x >> 4) * N + y) * 16 + (x & 15);
-                size_t idx    = (size_t) y * (size_t) N + (size_t) x;
-                float  jp     = lv->wc_re[off] * buf[idx][0] + lv->wc_im[off] * buf[idx][1];
-                lv->wbuf[off] = lv->inv_v[off] * jp;
+                for (int xc = 0; xc < Nc; xc++)
+                {
+                    int   y0   = 2 * yc;
+                    int   x0   = 2 * xc;
+                    int   off0 = ((x0 >> 4) * N + y0) * 16 + (x0 & 15);
+                    float jp   = 0.0f;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            int    y   = y0 + dy;
+                            int    x   = x0 + dx;
+                            int    off = ((x >> 4) * N + y) * 16 + (x & 15);
+                            size_t idx = (size_t) y * (size_t) N + (size_t) x;
+                            jp += lv->wc_re[off] * buf[idx][0] + lv->wc_im[off] * buf[idx][1];
+                        }
+                    }
+                    float wb = lv->inv_v[off0] * jp;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            int off       = (((x0 + dx) >> 4) * N + (y0 + dy)) * 16 +
+                                            ((x0 + dx) & 15);
+                            lv->wbuf[off] = wb;
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int y = 0; y < N; y++)
+            {
+                for (int x = 0; x < N; x++)
+                {
+                    int    off    = ((x >> 4) * N + y) * 16 + (x & 15);
+                    size_t idx    = (size_t) y * (size_t) N + (size_t) x;
+                    float  jp     = lv->wc_re[off] * buf[idx][0] + lv->wc_im[off] * buf[idx][1];
+                    lv->wbuf[off] = lv->inv_v[off] * jp;
+                }
             }
         }
     }
@@ -1073,11 +1335,14 @@ void pywfs_level_update_alpha(
     *alpha_io   = a;
 
 #if defined(__AVX512F__)
+    const float  eff_fl = (lv->var_floor > floor_ph) ? lv->var_floor : floor_ph;
+    const float  wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
     const __m512 vfc    = _mm512_set1_ps(flux * (1.0f - a));
     const __m512 vfi    = _mm512_set1_ps(flux * a);
     const __m512 vtwo   = _mm512_set1_ps(2.0f);
-    const __m512 vfloor = _mm512_set1_ps(floor_ph);
+    const __m512 vfloor = _mm512_set1_ps(eff_fl);
     const __m512 vron2  = _mm512_set1_ps(ron2);
+    const __m512 vwsc   = _mm512_set1_ps(wsc);
     for (int sx = 0; sx < S; sx++)
     {
         int       nval  = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
@@ -1092,7 +1357,9 @@ void pywfs_level_update_alpha(
             __m512 ih  = _mm512_fmadd_ps(vfc, ic, _mm512_mul_ps(vfi, ii));
             __m512 p2  = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
             __m512 iv  = _mm512_maskz_mov_ps(
-                lmask, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor), vron2)));
+                lmask,
+                _mm512_mul_ps(
+                    vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfloor), vron2))));
             __m512 res = _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off));
             _mm512_store_ps(lv->I_hat + off, ih);
             _mm512_store_ps(lv->wc_re + off, _mm512_mul_ps(p2, _mm512_load_ps(lv->Ew_re + off)));
@@ -1102,8 +1369,10 @@ void pywfs_level_update_alpha(
         }
     }
 #else
-    const float fc = flux * (1.0f - a);
-    const float fi = flux * a;
+    const float eff_fl = (lv->var_floor > floor_ph) ? lv->var_floor : floor_ph;
+    const float wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
+    const float fc     = flux * (1.0f - a);
+    const float fi     = flux * a;
     for (int sx = 0; sx < S; sx++)
     {
         int       nval = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
@@ -1118,7 +1387,7 @@ void pywfs_level_update_alpha(
                 float pg0          = lv->pg_col[off + l];
                 float ih           = fc * ic + fi * ii;
                 float p2           = 2.0f * fc * pg0;
-                float iv           = 1.0f / (((ih > floor_ph) ? ih : floor_ph) + ron2);
+                float iv           = wsc / (((ih > eff_fl) ? ih : eff_fl) + ron2);
                 float res          = ih - lv->Y_col[off + l];
                 lv->I_hat[off + l] = ih;
                 lv->wc_re[off + l] = p2 * lv->Ew_re[off + l];
@@ -1208,44 +1477,76 @@ static void pywfs_packy_task(int tid, int nth, void *varg)
 
     if (!pa->bin2)
     {
-        for (int sx = s0; sx < s1; sx++)
+        if (lv->osamp == 2)
         {
-            const int x0   = sx * 16;
-            const int nval = (x0 + 16 <= N) ? 16 : (N - x0);
-#if defined(__AVX512F__)
-            __mmask16 lmask = (nval == 16) ? (__mmask16) 0xFFFFu : (__mmask16) ((1u << nval) - 1u);
-            __m512    vacc  = _mm512_setzero_ps();
-            for (int y = 0; y < N; y++)
+            const int Nc = lv->N_cam;
+            for (int sx = s0; sx < s1; sx++)
             {
-                __m512    v  = _mm512_maskz_loadu_ps(lmask, pa->Y_2d + y * N + x0);
-                /* Replace NaN/Inf with 0: (v - v) is NaN iff v is NaN or +/-Inf */
-                __m512    vz = _mm512_sub_ps(v, v);
-                __mmask16 ok = _mm512_cmp_ps_mask(vz, vz, _CMP_EQ_OQ) & lmask;
-                v            = _mm512_maskz_mov_ps(ok, v);
-                _mm512_store_ps(&lv->Y_col[(sx * N + y) * 16], v);
-                vacc = _mm512_add_ps(vacc, v);
-            }
-            fsum += (double) _mm512_reduce_add_ps(vacc);
-#else
-            for (int y = 0; y < N; y++)
-            {
-                float *dy = &lv->Y_col[(sx * N + y) * 16];
-                for (int lx = 0; lx < 16; lx++)
+                const int x0 = sx * 16;
+                for (int yc = 0; yc < Nc; yc++)
                 {
-                    if (lx < nval)
+                    float        tmp[16];
+                    const float *row = pa->Y_2d + (size_t) yc * (size_t) Nc;
+                    for (int lx = 0; lx < 16; lx += 2)
                     {
-                        float v = pa->Y_2d[y * N + x0 + lx];
-                        if (!isfinite(v)) v = 0.0f;
-                        dy[lx] = v;
-                        fsum += (double) v;
+                        int   xc = (x0 + lx) >> 1;
+                        float v  = 0.0f;
+                        if (xc < Nc)
+                        {
+                            v = row[xc];
+                            if (!isfinite(v)) v = 0.0f;
+                            fsum += (double) v;
+                        }
+                        tmp[lx]     = v;
+                        tmp[lx + 1] = v;
                     }
-                    else
-                    {
-                        dy[lx] = 0.0f;
-                    }
+                    memcpy(&lv->Y_col[(sx * N + 2 * yc + 0) * 16], tmp, 16u * sizeof(float));
+                    memcpy(&lv->Y_col[(sx * N + 2 * yc + 1) * 16], tmp, 16u * sizeof(float));
                 }
             }
+        }
+        else
+        {
+            for (int sx = s0; sx < s1; sx++)
+            {
+                const int x0   = sx * 16;
+                const int nval = (x0 + 16 <= N) ? 16 : (N - x0);
+#if defined(__AVX512F__)
+                __mmask16 lmask = (nval == 16) ? (__mmask16) 0xFFFFu
+                                               : (__mmask16) ((1u << nval) - 1u);
+                __m512    vacc  = _mm512_setzero_ps();
+                for (int y = 0; y < N; y++)
+                {
+                    __m512    v  = _mm512_maskz_loadu_ps(lmask, pa->Y_2d + y * N + x0);
+                    /* Replace NaN/Inf with 0: (v - v) is NaN iff v is NaN or +/-Inf */
+                    __m512    vz = _mm512_sub_ps(v, v);
+                    __mmask16 ok = _mm512_cmp_ps_mask(vz, vz, _CMP_EQ_OQ) & lmask;
+                    v            = _mm512_maskz_mov_ps(ok, v);
+                    _mm512_store_ps(&lv->Y_col[(sx * N + y) * 16], v);
+                    vacc = _mm512_add_ps(vacc, v);
+                }
+                fsum += (double) _mm512_reduce_add_ps(vacc);
+#else
+                for (int y = 0; y < N; y++)
+                {
+                    float *dy = &lv->Y_col[(sx * N + y) * 16];
+                    for (int lx = 0; lx < 16; lx++)
+                    {
+                        if (lx < nval)
+                        {
+                            float v = pa->Y_2d[y * N + x0 + lx];
+                            if (!isfinite(v)) v = 0.0f;
+                            dy[lx] = v;
+                            fsum += (double) v;
+                        }
+                        else
+                        {
+                            dy[lx] = 0.0f;
+                        }
+                    }
+                }
 #endif
+            }
         }
     }
     else
@@ -1318,14 +1619,59 @@ void pywfs_level_pack_y_bin2_mt(
     *flux_out = (fsum > 10.0) ? (float) fsum : 10.0f;
 }
 
-/* 4x4-binned active-pixel reduced chi2 (~1.5 us with AVX-512) */
+/* 4x4-binned active-camera-pixel reduced chi2 (~1.5 us with AVX-512) */
 float pywfs_level_compute_chi2(const pywfs_fft_level_t *lv, float ron2, float floor_ph)
 {
     const int   N      = lv->N;
-    const int   nb     = N / 4;
+    const int   Nc     = lv->N_cam;
+    const int   nb     = Nc / 4;
     const float ii_thr = 0.25f / (float) (nb * nb > 0 ? nb * nb : 1);
     double      acc    = 0.0;
     int         n_act  = 0;
+
+    if (lv->osamp == 2)
+    {
+        const float *ii_arr = lv->has_i_inc ? lv->i_inc_col : lv->I_coh;
+        for (int bx = 0; bx < nb; bx++)
+        {
+            int xc0 = bx * 4;
+            int xo0 = xc0 * 2;
+            int sx  = xo0 / 16;
+            int lx  = xo0 & 15; /* 0 or 8 (always aligned to 8 optical lanes = 4 camera cols) */
+            int sb  = sx * N * 16;
+            for (int by = 0; by < nb; by++)
+            {
+                int   yc0  = by * 4;
+                float y_b  = 0.0f;
+                float ih_b = 0.0f;
+                float ii_b = 0.0f;
+                float v_b  = 0.0f;
+                for (int dy = 0; dy < 4; dy++)
+                {
+                    int          off = sb + (2 * (yc0 + dy)) * 16 + lx;
+                    const float *py  = lv->Y_col + off;
+                    const float *pih = lv->I_hat + off;
+                    const float *pii = ii_arr + off;
+                    for (int dx = 0; dx < 4; dx++)
+                    {
+                        int   k  = dx * 2;
+                        float ih = pih[k];
+                        y_b += py[k];
+                        ih_b += ih;
+                        ii_b += pii[k];
+                        v_b += ((ih > floor_ph) ? ih : floor_ph) + ron2;
+                    }
+                }
+                if (ii_b > ii_thr || ih_b > 1.0f)
+                {
+                    float d = ih_b - y_b;
+                    acc += (double) (d * d) / (double) (v_b > 1e-6f ? v_b : 1e-6f);
+                    n_act++;
+                }
+            }
+        }
+        return (n_act > 0) ? (float) (acc / (double) n_act) : 1.0f;
+    }
 
 #if defined(__AVX512F__)
     const int    S      = lv->n_strips;
@@ -1458,5 +1804,5 @@ float pywfs_level_ihat_sum(const pywfs_fft_level_t *lv)
         }
     }
 #endif
-    return (float) acc;
+    return (float) (acc / (double) (lv->osamp * lv->osamp));
 }

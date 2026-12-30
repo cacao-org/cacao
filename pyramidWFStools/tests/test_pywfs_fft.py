@@ -74,7 +74,7 @@ def pyr_1d_edge(u: np.ndarray, alpha: float) -> np.ndarray:
     return re + 1j * im
 
 
-def build_pyr_mask(n_fft: int, pup_sep: float, fstop_frac: float = 0.45) -> np.ndarray:
+def build_pyr_mask(n_fft: int, pup_sep: float, fstop_frac: float = 0.50) -> np.ndarray:
     iu = np.fft.fftfreq(n_fft) * float(n_fft)
     half = n_fft // 2
     alpha = math.pi * pup_sep
@@ -1116,6 +1116,376 @@ int main(int argc, char **argv) {
     assert a00 < 0.06, f"False positive halo at alpha_true=0.00: got {a00:.4f}"
     assert 0.10 <= a15 <= 0.22, f"Expected Richardson IV alpha near 0.15 at faint flux, got {a15:.4f}"
     assert (a15 - a00) > 0.10, f"Expected clear alpha separation (a15={a15:.4f}, a00={a00:.4f})"
+
+
+def test_osamp2_and_junc_regularizer_properties(tmp_path: Path):
+    """Verify osamp=2 exact gradient/Hessian parity, L_junc symmetry, 1-island no-op,
+    faint-star taper, flat-WF zero-bias, and 4-island spider-CO closed-loop stability."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    cal_1isl = work / "cal_1isl"
+    cal_4isl = work / "cal_4isl"
+
+    # Build 80x80 camera (osamp=2 -> N_f=160, n_wf=80) 1-island & 4-island pupils
+    n_cam, n_fft, n_wf, nact, n_mode = 80, 160, 80, 20, 48
+    pup_sep = 0.5
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    c = 0.5 * (n_wf - 1)
+    r = np.hypot(xx - c, yy - c) / (0.44 * n_wf)
+    pup_1 = (r <= 1.0).astype(np.float64)
+    pup_4 = ((r <= 1.0) & (r >= 0.30)).astype(np.float64)
+    # 4 diagonal spider vanes (3 px wide on 80x80)
+    d_diag1 = np.abs((xx - c) - (yy - c)) / math.sqrt(2.0)
+    d_diag2 = np.abs((xx - c) + (yy - c)) / math.sqrt(2.0)
+    pup_4[(d_diag1 < 1.5) | (d_diag2 < 1.5)] = 0.0
+
+    def sim_os2(pup_2d: np.ndarray, phi_2d: np.ndarray, flux: float = 1e6) -> np.ndarray:
+        hi = sim_pywfs_exact(pup_2d, phi_2d, n_fft, pup_sep, flux=flux)
+        return hi.reshape(n_cam, 2, n_cam, 2).sum(axis=(1, 3)).astype(np.float32)
+
+    modes_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "cmdm.fits", modes_dm.astype(np.float32), overwrite=True)
+
+    for tag, pup_2d, cdir in (("1isl", pup_1, cal_1isl), ("4isl", pup_4, cal_4isl)):
+        wref = sim_os2(pup_2d, np.zeros_like(pup_2d), flux=1e6)
+        fits.writeto(work / f"pup_{tag}.fits", pup_2d.astype(np.float32), overwrite=True)
+        fits.writeto(work / f"wref_{tag}.fits", wref, overwrite=True)
+        run_cmd(
+            [
+                str(BIN / "cacao-fpsexec-pywfsfftcal"),
+                "-n",
+                f"fftcal_{tag}",
+                "exec",
+                f".inwfsref=wref_{tag}.fits",
+                ".indmmodes=cmdm.fits",
+                f".inpup=pup_{tag}.fits",
+                f".outcaldir={cdir.name}",
+                ".lambda_um=0.75",
+                f".pup_sep={pup_sep}",
+                ".dm_diam=0.92",
+                ".if_coupling=0.15",
+                ".osamp=2",
+                ".gain_cal=OFF",
+            ],
+            env,
+            work,
+        )
+        meta = json.loads((cdir / "cal_meta.json").read_text(encoding="utf-8"))
+        assert meta["osamp"] == 2
+        assert meta["n_fft_f"] == n_fft
+        assert meta["n_cam"] == n_cam
+
+    src_c = work / "test_os2_junc.c"
+    exe_c = work / "test_os2_junc"
+    src_c.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pywfs_fft_core.h"
+
+static float *ld_f32(const char *p, long *nx, long *ny, long *nz) {
+    fitsfile *f=NULL; int st=0; if (fits_open_file(&f,p,READONLY,&st)) return NULL;
+    int nd=0; long ax[4]={1,1,1,1};
+    fits_get_img_dim(f,&nd,&st); fits_get_img_size(f,4,ax,&st);
+    size_t n=(size_t)ax[0]*(nd>=2?ax[1]:1)*(nd>=3?ax[2]:1);
+    float *b=(float*)pywfs_aligned_calloc(n,sizeof(float));
+    long fp[4]={1,1,1,1}; int an=0;
+    fits_read_pix(f,TFLOAT,fp,(LONGLONG)n,NULL,b,&an,&st);
+    fits_close_file(f,&st);
+    if(nx)*nx=ax[0]; if(ny)*ny=(nd>=2?ax[1]:1); if(nz)*nz=(nd>=3?ax[2]:1);
+    return b;
+}
+static uint8_t *ld_u8(const char *p) {
+    fitsfile *f=NULL; int st=0; if (fits_open_file(&f,p,READONLY,&st)) return NULL;
+    int nd=0; long ax[4]={1,1,1,1};
+    fits_get_img_dim(f,&nd,&st); fits_get_img_size(f,4,ax,&st);
+    size_t n=(size_t)ax[0]*(nd>=2?ax[1]:1);
+    uint8_t *b=(uint8_t*)calloc(n,1);
+    long fp[4]={1,1,1,1}; int an=0;
+    fits_read_pix(f,TBYTE,fp,(LONGLONG)n,NULL,b,&an,&st);
+    fits_close_file(f,&st);
+    return b;
+}
+static void load_ctx(const char *cal, pywfs_fft_ctx_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    char path[512]; long nf=0, nc=0, pgx=0, pp=0, pm=0, bx=0, by=0, fy=0;
+    snprintf(path,sizeof(path),"%s/pup_amp_f.fits",cal); float *pf=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pup_mask_f.fits",cal); uint8_t *mf=ld_u8(path);
+    snprintf(path,sizeof(path),"%s/mfoc_re_f.fits",cal); float *mrf=ld_f32(path,&nf,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mfoc_im_f.fits",cal); float *mif=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pg_f.fits",cal); float *pgf=ld_f32(path,&pgx,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_inc_f.fits",cal); float *iif=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_bg_f.fits",cal); float *ibf=ld_f32(path,NULL,NULL,NULL);
+    pywfs_level_init_ex(&ctx->fine,(int)nf,(int)pgx,pf,mf,mrf,mif,pgf,iif);
+    if (ibf) pywfs_level_set_ibg(&ctx->fine, ibf);
+    snprintf(path,sizeof(path),"%s/pup_amp_c.fits",cal); float *pc=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pup_mask_c.fits",cal); uint8_t *mc=ld_u8(path);
+    snprintf(path,sizeof(path),"%s/mfoc_re_c.fits",cal); float *mrc=ld_f32(path,&nc,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mfoc_im_c.fits",cal); float *mic=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/pg_c.fits",cal); float *pgc=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_inc_c.fits",cal); float *iic=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/i_bg_c.fits",cal); float *ibc=ld_f32(path,NULL,NULL,NULL);
+    pywfs_level_init(&ctx->coarse,(int)nc,pc,mc,mrc,mic,pgc,iic);
+    if (ibc) pywfs_level_set_ibg(&ctx->coarse, ibc);
+    ctx->has_coarse = 1;
+    snprintf(path,sizeof(path),"%s/p2m.fits",cal); float *p2mr=ld_f32(path,&pp,&pm,NULL);
+    snprintf(path,sizeof(path),"%s/m2p.fits",cal); float *m2pr=ld_f32(path,NULL,NULL,NULL);
+    int nm=(int)pm, np=ctx->fine.n_pup, npp=ctx->fine.n_pup_pad;
+    ctx->n_mode=nm; ctx->n_mode_hot=nm;
+    ctx->p2m=pywfs_aligned_calloc((size_t)nm*npp,4);
+    ctx->m2p=pywfs_aligned_calloc((size_t)nm*npp,4);
+    for(int m=0;m<nm;m++){
+        memcpy(ctx->p2m+(size_t)m*npp,p2mr+(size_t)m*np,(size_t)np*4);
+        memcpy(ctx->m2p+(size_t)m*npp,m2pr+(size_t)m*np,(size_t)np*4);
+    }
+    snprintf(path,sizeof(path),"%s/b_null.fits",cal); float *br=ld_f32(path,&bx,&by,NULL);
+    snprintf(path,sizeof(path),"%s/rnull_diag.fits",cal); float *rd=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/q_dm.fits",cal); float *qr=ld_f32(path,NULL,NULL,NULL);
+    snprintf(path,sizeof(path),"%s/mode_fish.fits",cal); float *mfsh=ld_f32(path,NULL,&fy,NULL);
+    snprintf(path,sizeof(path),"%s/mode_nvar.fits",cal); float *mnv=ld_f32(path,NULL,NULL,NULL);
+    pywfs_ctx_init_rnull(ctx,br,(int)by,qr,rd,mfsh,(fy>=2)?(mfsh+nm):NULL,mnv,2);
+    pywfs_ctx_init_prolong_table(ctx);
+    pywfs_ctx_init_lowprec(ctx);
+    pywfs_pool_init(&ctx->pool,2,-2);
+    ctx->phi_prev=pywfs_aligned_calloc(npp,4);
+    ctx->chi_prev=pywfs_aligned_calloc(npp,4);
+    ctx->dm_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->pf_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->dm_del_cur=pywfs_aligned_calloc(nm,4);
+    ctx->dm_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->pf_del_cur=pywfs_aligned_calloc(nm,4);
+    ctx->pf_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->delta_c=pywfs_aligned_calloc(nm,4);
+    ctx->flux_trans_ema=1.0f;
+}
+static void fwd_os2(pywfs_fft_ctx_t *ctx, const float *phi, float flux, float *out) {
+    int np=ctx->fine.n_pup, ncam=ctx->fine.N_cam, nf=ctx->fine.N;
+    ctx->fine.var_floor=0.25f; ctx->fine.var_wscale=1.0f;
+    memcpy(ctx->fine.phi, phi, (size_t)np*sizeof(float));
+    pywfs_level_build_ep(&ctx->fine);
+    pywfs_level_run_prop(&ctx->pool, 2, &ctx->fine, 0, flux, 0.0f, 0.25f, 0.25f, NULL, NULL);
+    for (int y=0; y<ncam; y++)
+        for (int x=0; x<ncam; x++) {
+            int sx=(x*2)>>4, lx=(x*2)&15;
+            out[y*ncam+x] = ctx->fine.I_hat[(sx*nf + y*2)*16 + lx];
+        }
+}
+static double loss_val(pywfs_fft_ctx_t *ctx, const float *y_img, const float *inv_var,
+                       float flux, float ron2) {
+    float fl=0.0f;
+    pywfs_level_pack_y_mt(&ctx->pool, 2, &ctx->fine, y_img, &fl);
+    ctx->fine.var_floor=0.25f; ctx->fine.var_wscale=1.0f;
+    pywfs_level_build_ep(&ctx->fine);
+    pywfs_level_run_prop(&ctx->pool, 2, &ctx->fine, 0, flux, 0.0f, ron2, 0.25f, NULL, NULL);
+    int ncam=ctx->fine.N_cam, nf=ctx->fine.N;
+    double L=0.0;
+    for (int y=0; y<ncam; y++)
+        for (int x=0; x<ncam; x++) {
+            int sx=(x*2)>>4, lx=(x*2)&15;
+            int off=(sx*nf + y*2)*16 + lx;
+            double r = (double)ctx->fine.I_hat[off] - (double)ctx->fine.Y_col[off];
+            L += 0.5 * (r * r) * (double)inv_var[y*ncam + x];
+        }
+    return L;
+}
+int main(int argc, char **argv) {
+    const char *c1 = argv[1], *c4 = argv[2];
+    pywfs_fft_ctx_t *ctx1 = (pywfs_fft_ctx_t*)pywfs_aligned_calloc(1, sizeof(*ctx1));
+    pywfs_fft_ctx_t *ctx4 = (pywfs_fft_ctx_t*)pywfs_aligned_calloc(1, sizeof(*ctx4));
+    load_ctx(c1, ctx1);
+    load_ctx(c4, ctx4);
+
+    /* 1. 1-island exact no-op */
+    printf("isl1_has_junc=%d\n", ctx1->fine.has_junc_reg);
+
+    /* 2. 4-island L_junc support, symmetry, and 2D vs compact parity */
+    int np = ctx4->fine.n_pup, npp = ctx4->fine.n_pup_pad, ws = ctx4->fine.wf_stride;
+    int nz = 0;
+    for (int p=0; p<np; p++) if (ctx4->fine.junc_w[p] > 0.0f) nz++;
+    float *vx = pywfs_aligned_calloc(npp, 4), *vy = pywfs_aligned_calloc(npp, 4);
+    float *lx = pywfs_aligned_calloc(npp, 4), *ly = pywfs_aligned_calloc(npp, 4);
+    float *x2d_raw = pywfs_aligned_calloc((size_t)(ctx4->fine.n_wf+2)*ws, 4);
+    float *x2d = x2d_raw + ws;
+    for (int p=0; p<np; p++) {
+        vx[p] = sinf(0.17f*p) + 0.4f*cosf(0.05f*p);
+        vy[p] = cosf(0.23f*p) - 0.3f*sinf(0.09f*p);
+        x2d[ctx4->fine.pup_2d_i[p]] = vx[p];
+    }
+    double max_2d_diff = 0.0, xLy = 0.0, yLx = 0.0;
+    for (int p=0; p<np; p++) {
+        const int32_t *nb = ctx4->fine.nbr_idx + (size_t)p*PYWFS_FFT_MAX_NBR;
+        float ax=0.0f, ay=0.0f;
+        for (int j=0; j<ctx4->fine.nbr_cnt[p]; j++) {
+            int q = nb[j];
+            float wij = 0.5f * (ctx4->fine.junc_w[p] + ctx4->fine.junc_w[q]);
+            ax += wij * (vx[p] - vx[q]);
+            ay += wij * (vy[p] - vy[q]);
+        }
+        lx[p] = ax; ly[p] = ay;
+        xLy += (double)vx[p] * ay;
+        yLx += (double)vy[p] * ax;
+        int i2d = ctx4->fine.pup_2d_i[p];
+        float v2d = ctx4->fine.junc_diag_2d[i2d]*x2d[i2d]
+                  - ctx4->fine.junc_wL_2d[i2d]*x2d[i2d-1]
+                  - ctx4->fine.junc_wR_2d[i2d]*x2d[i2d+1]
+                  - ctx4->fine.junc_wU_2d[i2d]*x2d[i2d-ws]
+                  - ctx4->fine.junc_wD_2d[i2d]*x2d[i2d+ws];
+        double d = fabs(v2d - ax);
+        if (d > max_2d_diff) max_2d_diff = d;
+    }
+    double junc_sym = fabs(xLy - yLx) / (fabs(xLy) + 1e-12);
+    printf("isl4_has_junc=%d nz_frac=%.4f sym=%.3e par2d=%.3e\n",
+           ctx4->fine.has_junc_reg, (double)nz / (double)np, junc_sym, max_2d_diff);
+
+    /* 3. osamp=2 exact gradient (FD check) & Hessian symmetry on 4-island */
+    int ncam = ctx4->fine.N_cam;
+    float *y_img = pywfs_aligned_calloc((size_t)ncam*ncam, 4);
+    float *phi0 = pywfs_aligned_calloc(npp, 4);
+    float *phi_t = pywfs_aligned_calloc(npp, 4);
+    for (int p=0; p<np; p++) {
+        phi_t[p] = 0.25f * ctx4->m2p[p] - 0.15f * ctx4->m2p[npp + p];
+        phi0[p]  = 0.10f * ctx4->m2p[p] + 0.08f * ctx4->m2p[2*npp + p];
+    }
+    float flux = 80000.0f, ron2 = 0.25f;
+    fwd_os2(ctx4, phi_t, flux, y_img);
+    float fl_tmp = 0.0f;
+    pywfs_level_pack_y_mt(&ctx4->pool, 2, &ctx4->fine, y_img, &fl_tmp);
+    ctx4->fine.var_floor = 0.25f; ctx4->fine.var_wscale = 1.0f;
+    memcpy(ctx4->fine.phi, phi0, (size_t)np*4);
+    pywfs_level_build_ep(&ctx4->fine);
+    pywfs_level_run_prop(&ctx4->pool, 2, &ctx4->fine, 0, flux, 0.0f, ron2, 0.25f, NULL, NULL);
+    float *inv_var = pywfs_aligned_calloc((size_t)ncam*ncam, 4);
+    for (int y=0; y<ncam; y++)
+        for (int x=0; x<ncam; x++) {
+            int sx=(x*2)>>4, lx=(x*2)&15;
+            int off=(sx*ctx4->fine.N + y*2)*16 + lx;
+            float ih = ctx4->fine.I_hat[off];
+            inv_var[y*ncam + x] = 1.0f / ((ih > 0.25f ? ih : 0.25f) + ron2);
+        }
+    pywfs_level_run_prop(&ctx4->pool, 2, &ctx4->fine, 2, flux, 0.0f, ron2, 0.25f, NULL, ctx4->fine.g_vec);
+    double g_dot = 0.0, dn = 0.0;
+    for (int p=0; p<np; p++) { g_dot += (double)ctx4->fine.g_vec[p]*vx[p]; dn += (double)vx[p]*vx[p]; }
+    double eps = 1e-3 / sqrt(dn / np);
+    for (int p=0; p<np; p++) ctx4->fine.phi[p] = phi0[p] + (float)(eps * vx[p]);
+    double Lp = loss_val(ctx4, y_img, inv_var, flux, ron2);
+    for (int p=0; p<np; p++) ctx4->fine.phi[p] = phi0[p] - (float)(eps * vx[p]);
+    double Lm = loss_val(ctx4, y_img, inv_var, flux, ron2);
+    double fd = (Lp - Lm) / (2.0 * eps);
+    double grad_err = fabs(fd - g_dot) / (fabs(fd) + 1e-9);
+
+    memcpy(ctx4->fine.phi, phi0, (size_t)np*4);
+    pywfs_level_build_ep(&ctx4->fine);
+    pywfs_level_run_prop(&ctx4->pool, 2, &ctx4->fine, 0, flux, 0.0f, ron2, 0.25f, NULL, NULL);
+    float *Hx = pywfs_aligned_calloc(npp, 4), *Hy = pywfs_aligned_calloc(npp, 4);
+    pywfs_level_run_prop(&ctx4->pool, 2, &ctx4->fine, 1, flux, 0.0f, ron2, 0.25f, vx, Hx);
+    pywfs_level_run_prop(&ctx4->pool, 2, &ctx4->fine, 1, flux, 0.0f, ron2, 0.25f, vy, Hy);
+    double xHy = 0.0, yHx = 0.0;
+    for (int p=0; p<np; p++) { xHy += (double)vx[p]*Hy[p]; yHx += (double)vy[p]*Hx[p]; }
+    double hess_sym = fabs(xHy - yHx) / (fabs(xHy) + 1e-12);
+    printf("os2_grad_err=%.3e hess_sym=%.3e\n", grad_err, hess_sym);
+
+    /* 4. Flat-WF zero-bias & faint-star SNR taper */
+    pywfs_solve_cfg_t cfg; memset(&cfg, 0, sizeof(cfg));
+    cfg.hotstart_mode=0; cfg.reg_mode=1; cfg.use_alpha=0; cfg.flux_conserve=1;
+    cfg.gemv_prec=1; cfg.n_gn_c=2; cfg.n_cg_c=4; cfg.n_gn_f_cold=3; cfg.n_cg_f_cold=5;
+    cfg.lam_lap=2.2f; cfg.lam_null=0.55f; cfg.lam_l2=0.002f; cfg.ws_jacobi=2; cfg.ron_e=1.5f;
+    float *m_out = pywfs_aligned_calloc(ctx4->n_mode, 4);
+    float *phi_zero = pywfs_aligned_calloc(npp, 4);
+    pywfs_solve_stats_t st;
+    fwd_os2(ctx4, phi_zero, 120000.0f, y_img);
+    pywfs_fft_solve_frame_ex(ctx4, y_img, NULL, NULL, NULL, &cfg, m_out, NULL, NULL, &st);
+    float flat_rms = st.rms_rad;
+    float lj_bright = ctx4->fine.junc_lam_scale;
+
+    fwd_os2(ctx4, phi_zero, 300.0f, y_img);
+    pywfs_fft_solve_frame_ex(ctx4, y_img, NULL, NULL, NULL, &cfg, m_out, NULL, NULL, &st);
+    float lj_faint = ctx4->fine.junc_lam_scale;
+    printf("flat_rms=%.3e lj_bright=%.4f lj_faint=%.6f\n", flat_rms, lj_bright, lj_faint);
+
+    /* 5. 4-island bright-star closed-loop stability under >Nyquist fitting error */
+    float *phi_fit = pywfs_aligned_calloc(npp, 4);
+    int nwf = ctx4->fine.n_wf;
+    for (int p=0; p<np; p++) {
+        int y = ctx4->fine.pup_yx[p] / nwf, x = ctx4->fine.pup_yx[p] % nwf;
+        phi_fit[p] = 0.55f * sinf(0.85f*x + 0.65f*y) + 0.45f * cosf(0.75f*x - 0.90f*y);
+    }
+    for (int m=0; m<ctx4->n_mode; m++) {
+        double s = 0.0;
+        const float *rp = ctx4->p2m + (size_t)m*npp;
+        const float *rm = ctx4->m2p + (size_t)m*npp;
+        for (int p=0; p<np; p++) s += (double)rp[p]*phi_fit[p];
+        for (int p=0; p<np; p++) phi_fit[p] -= (float)s * rm[p];
+    }
+    double fit_s2 = 0.0;
+    for (int p=0; p<np; p++) fit_s2 += (double)phi_fit[p]*phi_fit[p];
+    double fit_rms = sqrt(fit_s2 / np);
+    float *c_dm = pywfs_aligned_calloc(ctx4->n_mode, 4);
+    float *phi_res = pywfs_aligned_calloc(npp, 4);
+    cfg.ron_e = 0.3f;
+    for (int it=0; it<40; it++) {
+        memcpy(phi_res, phi_fit, (size_t)np*4);
+        for (int m=0; m<ctx4->n_mode; m++) {
+            float c = c_dm[m]; if (fabsf(c) < 1e-12f) continue;
+            const float *rm = ctx4->m2p + (size_t)m*npp;
+            for (int p=0; p<np; p++) phi_res[p] += c * rm[p];
+        }
+        fwd_os2(ctx4, phi_res, 120000.0f, y_img);
+        pywfs_fft_solve_frame_ex(ctx4, y_img, NULL, NULL, NULL, &cfg, m_out, NULL, NULL, &st);
+        for (int m=0; m<ctx4->n_mode; m++) c_dm[m] = 0.995f*c_dm[m] - 0.30f*m_out[m];
+    }
+    double fin_s2 = 0.0; float fin_pk = 0.0f;
+    for (int p=0; p<np; p++) {
+        fin_s2 += (double)phi_res[p]*phi_res[p];
+        if (fabsf(phi_res[p]) > fin_pk) fin_pk = fabsf(phi_res[p]);
+    }
+    printf("cl_fit_rms=%.4f cl_fin_rms=%.4f cl_fin_pk=%.3f\n", fit_rms, sqrt(fin_s2/np), fin_pk);
+
+    pywfs_pool_free(&ctx1->pool);
+    pywfs_pool_free(&ctx4->pool);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_cacao = Path(__file__).resolve().parent.parent
+    inc_env = Path(sys.executable).resolve().parent.parent / "include"
+    lib_env = Path(sys.executable).resolve().parent.parent / "lib"
+    lib_inst = INST / "lib"
+    run_cmd(
+        [
+            "gcc", "-O2", "-march=native",
+            f"-I{inc_cacao}", f"-I{inc_env}", f"-I{INST / 'include'}",
+            str(src_c),
+            f"-L{lib_inst}", f"-L{lib_env}",
+            f"-Wl,-rpath,{lib_inst}:{lib_env}",
+            "-lcacaopyramidWFStools", "-lcfitsio", "-lfftw3f", "-lm", "-lpthread",
+            "-o", str(exe_c),
+        ],
+        env,
+        work,
+    )
+    out = run_cmd([str(exe_c), str(cal_1isl), str(cal_4isl)], env, work).stdout
+    kv = {}
+    for tok in out.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = float(v)
+    assert int(kv["isl1_has_junc"]) == 0, f"1-island pupil must disable L_junc: {out}"
+    assert int(kv["isl4_has_junc"]) == 1, f"4-island pupil must enable L_junc: {out}"
+    assert 0.05 <= kv["nz_frac"] <= 0.35, f"Unexpected L_junc support fraction: {out}"
+    assert kv["sym"] < 1e-6, f"L_junc symmetry violated: {out}"
+    assert kv["par2d"] < 1e-5, f"L_junc 2D vs compact mismatch: {out}"
+    assert kv["os2_grad_err"] < 5e-4, f"osamp=2 FD gradient mismatch: {out}"
+    assert kv["hess_sym"] < 1e-5, f"osamp=2 Hessian symmetry violated: {out}"
+    assert kv["flat_rms"] < 1e-4, f"Flat-WF zero-bias violated: {out}"
+    assert kv["lj_faint"] < 0.005 * kv["lj_bright"], f"Faint-star L_junc taper too weak: {out}"
+    assert kv["cl_fin_rms"] < 1.25 * kv["cl_fit_rms"], f"4-island CL diverged: {out}"
+    assert kv["cl_fin_pk"] < 3.5, f"4-island CL corner peak runaway: {out}"
 
 
 def test_cli_wrappers_and_help(tmp_path: Path):

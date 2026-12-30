@@ -418,9 +418,12 @@ void pywfs_cal_empirical_gain_cal(pywfs_cal_fft_t *fws,
                                   double          *g_max_out)
 {
     const int    n_f     = fws->n_f;
+    const int    n_cam   = fws->n_cam;
+    const int    osamp   = fws->osamp;
     const int    n_wf_f  = fws->n_wf_f;
     const int    pad_f   = fws->pad_f;
     const size_t n_f2    = fws->n_f2;
+    const size_t n_cam2  = fws->n_cam2;
     const double inv_n2f = fws->inv_n2f;
 
     double *gain_cal = (double *) malloc((size_t) n_mode * sizeof(double));
@@ -434,12 +437,12 @@ void pywfs_cal_empirical_gain_cal(pywfs_cal_fft_t *fws,
         double *wm = (inwfsmask != NULL && inwfsmask[0] != '\0')
                          ? pywfs_cal_load_array_f64(inwfsmask, &wx, &wy, &wz)
                          : NULL;
-        if (cm_wfs != NULL && cx == n_f && cy == n_f && cz >= n_mode)
+        if (cm_wfs != NULL && cx == n_cam && cy == n_cam && cz >= n_mode)
         {
             double norm_wm = 0.0;
-            for (size_t i = 0; i < n_f2; i++)
+            for (size_t i = 0; i < n_cam2; i++)
             {
-                double mval = (wm != NULL && wx == n_f && wy == n_f) ? wm[i] : 1.0;
+                double mval = (wm != NULL && wx == n_cam && wy == n_cam) ? wm[i] : 1.0;
                 norm_wm    += fws->I0_f_cal[i] * mval;
             }
             if (norm_wm < 1e-18) norm_wm = 1.0;
@@ -482,22 +485,21 @@ void pywfs_cal_empirical_gain_cal(pywfs_cal_fft_t *fws,
                 }
                 fftw_execute(fws->pf_inv2);
 
+                pywfs_cal_dew_to_dicamera(fws->Ew0_f, fws->Ew_tmp, fws->pg_f, n_f, osamp,
+                                          fws->I0_f_raw);
                 double sum_di = 0.0;
-                for (size_t i = 0; i < n_f2; i++)
+                for (size_t i = 0; i < n_cam2; i++)
                 {
-                    double mval = (wm != NULL && wx == n_f && wy == n_f) ? wm[i] : 1.0;
-                    double dI   = 2.0 * fws->pg_f[i] *
-                                (fws->Ew0_f[i][0] * fws->Ew_tmp[i][0] +
-                                 fws->Ew0_f[i][1] * fws->Ew_tmp[i][1]) /
-                                norm_wm;
+                    double mval      = (wm != NULL && wx == n_cam && wy == n_cam) ? wm[i] : 1.0;
+                    double dI        = fws->I0_f_raw[i] / norm_wm;
                     fws->I0_f_raw[i] = dI;
                     sum_di          += dI * mval;
                 }
-                const double *cm_m = cm_wfs + (size_t) m * n_f2;
+                const double *cm_m = cm_wfs + (size_t) m * n_cam2;
                 double        dot = 0.0, na2 = 0.0, nb2 = 0.0;
-                for (size_t i = 0; i < n_f2; i++)
+                for (size_t i = 0; i < n_cam2; i++)
                 {
-                    double mval = (wm != NULL && wx == n_f && wy == n_f) ? wm[i] : 1.0;
+                    double mval = (wm != NULL && wx == n_cam && wy == n_cam) ? wm[i] : 1.0;
                     double a    = (fws->I0_f_raw[i] - sum_di * (fws->I0_f_cal[i] / norm_wm)) * mval;
                     double b    = cm_m[i] * mval;
                     dot        += a * b;

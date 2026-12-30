@@ -23,17 +23,21 @@
 /* Fine-grid FFTW3 workspace and calibrated optical operator arrays */
 typedef struct
 {
-    int           n_f;
+    int           n_f;     /* Optical FFT grid size (= osamp * n_cam) */
+    int           n_cam;   /* Detector camera grid size (e.g. 120, 160) */
+    int           osamp;   /* Optical oversampling factor (1 or 2) */
     int           n_wf_f;
     int           pad_f;
     size_t        n_f2;
+    size_t        n_cam2;
     double        inv_n2f;
-    double       *mfoc_re_f;
-    double       *mfoc_im_f;
-    double       *pg_f;
-    double       *i_inc_f;
-    double       *I0_f_raw;
-    double       *I0_f_cal;
+    double       *mfoc_re_f; /* [n_f x n_f] */
+    double       *mfoc_im_f; /* [n_f x n_f] */
+    double       *pg_f;      /* [n_cam x n_cam] */
+    double       *i_bg_f;    /* [n_cam x n_cam] */
+    double       *i_inc_f;   /* [n_cam x n_cam] */
+    double       *I0_f_raw;  /* [n_cam x n_cam] */
+    double       *I0_f_cal;  /* [n_cam x n_cam] */
     fftw_complex *fb_in;
     fftw_complex *fb_out;
     fftw_complex *Ew0_f;
@@ -53,6 +57,7 @@ typedef struct
     double *mfoc_re_c;
     double *mfoc_im_c;
     double *pg_c;
+    double *i_bg_c;
     double *i_inc_c;
     double  corr_flat_c;
 } pywfs_cal_coarse_t;
@@ -94,6 +99,13 @@ int     pywfs_cal_cmp_double(const void *a, const void *b);
 
 void   pywfs_cal_bin_2d_exact(const double *src, int n_in, double *dst, int n_out);
 double pywfs_cal_pearson_corr(const double *a, const double *b, size_t n);
+void   pywfs_cal_ew_to_icamera(const fftw_complex *ew, int n_f, int osamp, double *i_cam);
+void   pywfs_cal_dew_to_dicamera(const fftw_complex *ew0,
+                                 const fftw_complex *dew,
+                                 const double       *pg_f,
+                                 int                 n_f,
+                                 int                 osamp,
+                                 double             *di_cam);
 void   pywfs_cal_build_pyramid_mask_2d(int     n_fft,
                                        double  sep_x,
                                        double  sep_y,

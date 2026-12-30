@@ -163,6 +163,75 @@ static double rng_uniform_pm_pi(uint64_t *s)
     return (2.0 * u - 1.0) * M_PI;
 }
 
+void pywfs_cal_ew_to_icamera(const fftw_complex *ew, int n_f, int osamp, double *i_cam)
+{
+    if (osamp == 2)
+    {
+        const int n_cam = n_f / 2;
+        for (int yc = 0; yc < n_cam; yc++)
+        {
+            for (int xc = 0; xc < n_cam; xc++)
+            {
+                size_t i00 = (size_t) (2 * yc) * (size_t) n_f + (size_t) (2 * xc);
+                size_t i01 = i00 + 1u;
+                size_t i10 = i00 + (size_t) n_f;
+                size_t i11 = i10 + 1u;
+                i_cam[(size_t) yc * (size_t) n_cam + (size_t) xc] =
+                    (ew[i00][0] * ew[i00][0] + ew[i00][1] * ew[i00][1]) +
+                    (ew[i01][0] * ew[i01][0] + ew[i01][1] * ew[i01][1]) +
+                    (ew[i10][0] * ew[i10][0] + ew[i10][1] * ew[i10][1]) +
+                    (ew[i11][0] * ew[i11][0] + ew[i11][1] * ew[i11][1]);
+            }
+        }
+    }
+    else
+    {
+        const size_t n2 = (size_t) n_f * (size_t) n_f;
+        for (size_t i = 0; i < n2; i++)
+        {
+            i_cam[i] = ew[i][0] * ew[i][0] + ew[i][1] * ew[i][1];
+        }
+    }
+}
+
+void pywfs_cal_dew_to_dicamera(const fftw_complex *ew0,
+                               const fftw_complex *dew,
+                               const double       *pg_f,
+                               int                 n_f,
+                               int                 osamp,
+                               double             *di_cam)
+{
+    if (osamp == 2)
+    {
+        const int n_cam = n_f / 2;
+        for (int yc = 0; yc < n_cam; yc++)
+        {
+            for (int xc = 0; xc < n_cam; xc++)
+            {
+                size_t c   = (size_t) yc * (size_t) n_cam + (size_t) xc;
+                size_t i00 = (size_t) (2 * yc) * (size_t) n_f + (size_t) (2 * xc);
+                size_t i01 = i00 + 1u;
+                size_t i10 = i00 + (size_t) n_f;
+                size_t i11 = i10 + 1u;
+                double s =
+                    (ew0[i00][0] * dew[i00][0] + ew0[i00][1] * dew[i00][1]) +
+                    (ew0[i01][0] * dew[i01][0] + ew0[i01][1] * dew[i01][1]) +
+                    (ew0[i10][0] * dew[i10][0] + ew0[i10][1] * dew[i10][1]) +
+                    (ew0[i11][0] * dew[i11][0] + ew0[i11][1] * dew[i11][1]);
+                di_cam[c] = 2.0 * pg_f[c] * s;
+            }
+        }
+    }
+    else
+    {
+        const size_t n2 = (size_t) n_f * (size_t) n_f;
+        for (size_t i = 0; i < n2; i++)
+        {
+            di_cam[i] = 2.0 * pg_f[i] * (ew0[i][0] * dew[i][0] + ew0[i][1] * dew[i][1]);
+        }
+    }
+}
+
 /* Evaluate uncalibrated flat-WF intensity Pearson correlation against wfsref for (sep_x, sep_y) */
 static double eval_flat_sep_corr(pywfs_cal_fft_t *fws,
                                  const double    *pup_f,
@@ -198,12 +267,8 @@ static double eval_flat_sep_corr(pywfs_cal_fft_t *fws,
         fws->fb_out[i][1] = ar * mi + ai * mr;
     }
     fftw_execute(fws->pf_inv);
-    for (size_t i = 0; i < n_f2; i++)
-    {
-        fws->I0_f_raw[i] = fws->Ew0_f[i][0] * fws->Ew0_f[i][0] +
-                           fws->Ew0_f[i][1] * fws->Ew0_f[i][1];
-    }
-    return pywfs_cal_pearson_corr(fws->I0_f_raw, wr_full, n_f2);
+    pywfs_cal_ew_to_icamera(fws->Ew0_f, n_f, fws->osamp, fws->I0_f_raw);
+    return pywfs_cal_pearson_corr(fws->I0_f_raw, wr_full, fws->n_cam2);
 }
 
 /* Flat-WF Gerchberg-Saxton empirical entrance-pupil amplitude recovery directly from wfsref.
@@ -220,13 +285,16 @@ static double gs_reconstruct_pupil_from_wfsref(pywfs_cal_fft_t *fws,
                                                double          *pup_out)
 {
     const int    n_f     = fws->n_f;
+    const int    n_cam   = fws->n_cam;
+    const int    osamp   = fws->osamp;
     const int    n_wf_f  = fws->n_wf_f;
     const int    pad_f   = fws->pad_f;
     const size_t n_f2    = fws->n_f2;
+    const size_t n_cam2  = fws->n_cam2;
     const int    n_wf2   = n_wf_f * n_wf_f;
     const double inv_n2f = fws->inv_n2f;
-    double      *amp_obs = (double *) malloc(n_f2 * sizeof(double));
-    for (size_t i = 0; i < n_f2; i++)
+    double      *amp_obs = (double *) malloc(n_cam2 * sizeof(double));
+    for (size_t i = 0; i < n_cam2; i++)
     {
         amp_obs[i] = sqrt(wr_full[i] > 0.0 ? wr_full[i] : 0.0);
     }
@@ -262,21 +330,54 @@ static double gs_reconstruct_pupil_from_wfsref(pywfs_cal_fft_t *fws,
         fftw_execute(fws->pf_inv);
 
         /* Modulus projection in WFS plane -> Adjoint back to entrance pupil */
-        for (size_t i = 0; i < n_f2; i++)
+        if (osamp == 2)
         {
-            double er  = fws->Ew0_f[i][0];
-            double ei  = fws->Ew0_f[i][1];
-            double mag = hypot(er, ei);
-            if (mag > 1e-12)
+            for (int yc = 0; yc < n_cam; yc++)
             {
-                double sc        = amp_obs[i] / mag;
-                fws->fb_in[i][0] = er * sc;
-                fws->fb_in[i][1] = ei * sc;
+                for (int xc = 0; xc < n_cam; xc++)
+                {
+                    size_t c   = (size_t) yc * (size_t) n_cam + (size_t) xc;
+                    size_t idx[4] = {
+                        (size_t) (2 * yc) * (size_t) n_f + (size_t) (2 * xc),
+                        (size_t) (2 * yc) * (size_t) n_f + (size_t) (2 * xc + 1),
+                        (size_t) (2 * yc + 1) * (size_t) n_f + (size_t) (2 * xc),
+                        (size_t) (2 * yc + 1) * (size_t) n_f + (size_t) (2 * xc + 1),
+                    };
+                    double e2 = 0.0;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        double er = fws->Ew0_f[idx[k]][0];
+                        double ei = fws->Ew0_f[idx[k]][1];
+                        e2 += er * er + ei * ei;
+                    }
+                    double mag = sqrt(e2);
+                    double sc  = (mag > 1e-12) ? (amp_obs[c] / mag) : 0.0;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        fws->fb_in[idx[k]][0] = fws->Ew0_f[idx[k]][0] * sc;
+                        fws->fb_in[idx[k]][1] = fws->Ew0_f[idx[k]][1] * sc;
+                    }
+                }
             }
-            else
+        }
+        else
+        {
+            for (size_t i = 0; i < n_f2; i++)
             {
-                fws->fb_in[i][0] = 0.0;
-                fws->fb_in[i][1] = 0.0;
+                double er  = fws->Ew0_f[i][0];
+                double ei  = fws->Ew0_f[i][1];
+                double mag = hypot(er, ei);
+                if (mag > 1e-12)
+                {
+                    double sc        = amp_obs[i] / mag;
+                    fws->fb_in[i][0] = er * sc;
+                    fws->fb_in[i][1] = ei * sc;
+                }
+                else
+                {
+                    fws->fb_in[i][0] = 0.0;
+                    fws->fb_in[i][1] = 0.0;
+                }
             }
         }
         fftw_execute(fws->pf_fwd);
@@ -683,9 +784,12 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
                                            uint32_t            n_inc_samples)
 {
     const int    n_f     = fws->n_f;
+    const int    n_cam   = fws->n_cam;
+    const int    osamp   = fws->osamp;
     const int    n_wf_f  = fws->n_wf_f;
     const int    pad_f   = fws->pad_f;
     const size_t n_f2    = fws->n_f2;
+    const size_t n_cam2  = fws->n_cam2;
     const double inv_n2f = fws->inv_n2f;
 
     /* Fine subpixel pyramid focal mask, flat-field pg_f, and incoherent halo i_inc_f */
@@ -712,33 +816,41 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
     }
     fftw_execute(fws->pf_inv);
 
+    pywfs_cal_ew_to_icamera(fws->Ew0_f, n_f, osamp, fws->I0_f_raw);
     double sum_i0f = 0.0;
-    for (size_t i = 0; i < n_f2; i++)
+    for (size_t i = 0; i < n_cam2; i++)
     {
-        fws->I0_f_raw[i] = fws->Ew0_f[i][0] * fws->Ew0_f[i][0] +
-                           fws->Ew0_f[i][1] * fws->Ew0_f[i][1];
         sum_i0f += fws->I0_f_raw[i];
     }
-    double sum_pgf = 0.0;
-    for (size_t i = 0; i < n_f2; i++)
+    int n_pup_f_cnt = 0;
+    for (int i = 0; i < n_wf_f * n_wf_f; i++)
     {
-        double i0u = fws->I0_f_raw[i] / (sum_i0f > 1e-18 ? sum_i0f : 1e-18);
-        double r   = wr_full[i] / (i0u > 1e-7 ? i0u : 1e-7);
+        if (pup_f[i] > 0.05) n_pup_f_cnt++;
+    }
+    const double n_pup_cam_cnt = (double) n_pup_f_cnt / (double) (osamp * osamp);
+    const double i0_typ_f      = 1.0 / (4.0 * (n_pup_cam_cnt > 1.0 ? n_pup_cam_cnt : 1.0));
+    const double reg_f         = 0.5 * i0_typ_f;
+    const double inv_si0f      = 1.0 / (sum_i0f > 1e-18 ? sum_i0f : 1e-18);
+    for (size_t i = 0; i < n_cam2; i++)
+    {
+        double i0u = fws->I0_f_raw[i] * inv_si0f;
+        double r   = (wr_full[i] + reg_f) / (i0u + reg_f);
         if (r < 0.5) r = 0.5;
-        if (r > 2.0) r = 2.0;
-        fws->pg_f[i] = r / (sum_i0f > 1e-18 ? sum_i0f : 1e-18);
-        sum_pgf     += fws->pg_f[i] * fws->I0_f_raw[i];
-    }
-    for (size_t i = 0; i < n_f2; i++)
-    {
-        fws->pg_f[i]    /= (sum_pgf > 1e-18 ? sum_pgf : 1e-18);
+        if (r > 1.5) r = 1.5;
+        fws->pg_f[i]     = r * inv_si0f;
         fws->I0_f_cal[i] = fws->pg_f[i] * fws->I0_f_raw[i];
+        fws->i_bg_f[i]   = wr_full[i] - fws->I0_f_cal[i];
     }
-    double corr_flat_f = pywfs_cal_pearson_corr(fws->I0_f_cal, wr_full, n_f2);
+    double corr_flat_f = pywfs_cal_pearson_corr(fws->I0_f_cal, wr_full, n_cam2);
+    for (size_t i = 0; i < n_cam2; i++)
+    {
+        fws->I0_f_cal[i] += fws->i_bg_f[i];
+    }
 
     /* Monte Carlo 4-fold symmetrized incoherent super-Nyquist halo template I_inc_f */
     uint64_t rng_st = 0x9E3779B97F4A7C15ULL ^ (uint64_t) n_f;
     uint32_t n_inc  = (n_inc_samples > 0u) ? n_inc_samples : 64u;
+    double  *i_tmp  = (double *) calloc(n_cam2, sizeof(double));
     for (uint32_t s = 0; s < n_inc; s++)
     {
         memset(fws->fb_in, 0, n_f2 * sizeof(fftw_complex));
@@ -749,11 +861,11 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
                 double a = pup_f[(size_t) y * (size_t) n_wf_f + (size_t) x];
                 if (a > 0.0)
                 {
-                    double ph             = rng_uniform_pm_pi(&rng_st);
-                    size_t dst_i          = (size_t) (pad_f + y) * (size_t) n_f +
-                                            (size_t) (pad_f + x);
-                    fws->fb_in[dst_i][0]  = a * cos(ph);
-                    fws->fb_in[dst_i][1]  = a * sin(ph);
+                    double ph            = rng_uniform_pm_pi(&rng_st);
+                    size_t dst_i         = (size_t) (pad_f + y) * (size_t) n_f +
+                                           (size_t) (pad_f + x);
+                    fws->fb_in[dst_i][0] = a * cos(ph);
+                    fws->fb_in[dst_i][1] = a * sin(ph);
                 }
             }
         }
@@ -768,35 +880,37 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
             fws->fb_out[i][1] = ar * mi + ai * mr;
         }
         fftw_execute(fws->pf_inv2);
-        for (size_t i = 0; i < n_f2; i++)
+        pywfs_cal_ew_to_icamera(fws->Ew_tmp, n_f, osamp, i_tmp);
+        for (size_t i = 0; i < n_cam2; i++)
         {
-            fws->i_inc_f[i] += fws->pg_f[i] * (fws->Ew_tmp[i][0] * fws->Ew_tmp[i][0] +
-                                               fws->Ew_tmp[i][1] * fws->Ew_tmp[i][1]);
+            fws->i_inc_f[i] += fws->pg_f[i] * i_tmp[i];
         }
     }
-    double *i_inc_sym = (double *) calloc(n_f2, sizeof(double));
+    free(i_tmp);
+    double *i_inc_sym = (double *) calloc(n_cam2, sizeof(double));
     double  sum_inc   = 0.0;
-    for (int y = 0; y < n_f; y++)
+    for (int y = 0; y < n_cam; y++)
     {
-        int yr = n_f - 1 - y;
-        for (int x = 0; x < n_f; x++)
+        int yr = n_cam - 1 - y;
+        for (int x = 0; x < n_cam; x++)
         {
-            int    xr = n_f - 1 - x;
-            double v  = 0.25 * (fws->i_inc_f[(size_t) y * (size_t) n_f + (size_t) x] +
-                                fws->i_inc_f[(size_t) yr * (size_t) n_f + (size_t) x] +
-                                fws->i_inc_f[(size_t) y * (size_t) n_f + (size_t) xr] +
-                                fws->i_inc_f[(size_t) yr * (size_t) n_f + (size_t) xr]);
-            i_inc_sym[(size_t) y * (size_t) n_f + (size_t) x] = v;
+            int    xr = n_cam - 1 - x;
+            double v  = 0.25 * (fws->i_inc_f[(size_t) y * (size_t) n_cam + (size_t) x] +
+                                fws->i_inc_f[(size_t) yr * (size_t) n_cam + (size_t) x] +
+                                fws->i_inc_f[(size_t) y * (size_t) n_cam + (size_t) xr] +
+                                fws->i_inc_f[(size_t) yr * (size_t) n_cam + (size_t) xr]);
+            i_inc_sym[(size_t) y * (size_t) n_cam + (size_t) x] = v;
             sum_inc += v;
         }
     }
-    for (size_t i = 0; i < n_f2; i++)
+    for (size_t i = 0; i < n_cam2; i++)
     {
         fws->i_inc_f[i] = i_inc_sym[i] / (sum_inc > 1e-18 ? sum_inc : 1e-18);
     }
     free(i_inc_sym);
 
-    /* Coarse 2x2 binned operator (when N % 4 == 0) */
+    /* Coarse operator: when osamp == 2, n_c == n_cam (1:1 camera match, no 2x2 binning);
+     * when osamp == 1, n_c == n_cam / 2 (2x2 binned camera). */
     cws->corr_flat_c = 0.0;
     if (cws->has_coarse)
     {
@@ -808,27 +922,41 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
         cws->mfoc_re_c = (double *) calloc(n_c2, sizeof(double));
         cws->mfoc_im_c = (double *) calloc(n_c2, sizeof(double));
         cws->pg_c      = (double *) calloc(n_c2, sizeof(double));
+        cws->i_bg_c    = (double *) calloc(n_c2, sizeof(double));
         cws->i_inc_c   = (double *) calloc(n_c2, sizeof(double));
         double *wr_c   = (double *) calloc(n_c2, sizeof(double));
 
         pywfs_cal_build_pyramid_mask_2d(n_c, sep_x, sep_y, fstop_frac, cws->mfoc_re_c,
                                         cws->mfoc_im_c);
         double sum_wrc = 0.0, sum_incc = 0.0;
-        for (int y = 0; y < n_c; y++)
+        if (n_c == n_cam)
         {
-            for (int x = 0; x < n_c; x++)
+            for (size_t i = 0; i < n_c2; i++)
             {
-                size_t i00 = (size_t) (2 * y) * (size_t) n_f + (size_t) (2 * x);
-                size_t i01 = i00 + 1u;
-                size_t i10 = i00 + (size_t) n_f;
-                size_t i11 = i10 + 1u;
-                double vw  = wr_full[i00] + wr_full[i01] + wr_full[i10] + wr_full[i11];
-                double vi  = fws->i_inc_f[i00] + fws->i_inc_f[i01] + fws->i_inc_f[i10] +
-                             fws->i_inc_f[i11];
-                wr_c[(size_t) y * (size_t) n_c + (size_t) x]         = vw;
-                cws->i_inc_c[(size_t) y * (size_t) n_c + (size_t) x] = vi;
-                sum_wrc                                             += vw;
-                sum_incc                                            += vi;
+                wr_c[i]         = wr_full[i];
+                cws->i_inc_c[i] = fws->i_inc_f[i];
+                sum_wrc        += wr_c[i];
+                sum_incc       += cws->i_inc_c[i];
+            }
+        }
+        else
+        {
+            for (int y = 0; y < n_c; y++)
+            {
+                for (int x = 0; x < n_c; x++)
+                {
+                    size_t i00 = (size_t) (2 * y) * (size_t) n_cam + (size_t) (2 * x);
+                    size_t i01 = i00 + 1u;
+                    size_t i10 = i00 + (size_t) n_cam;
+                    size_t i11 = i10 + 1u;
+                    double vw  = wr_full[i00] + wr_full[i01] + wr_full[i10] + wr_full[i11];
+                    double vi  = fws->i_inc_f[i00] + fws->i_inc_f[i01] + fws->i_inc_f[i10] +
+                                 fws->i_inc_f[i11];
+                    wr_c[(size_t) y * (size_t) n_c + (size_t) x]         = vw;
+                    cws->i_inc_c[(size_t) y * (size_t) n_c + (size_t) x] = vi;
+                    sum_wrc                                             += vw;
+                    sum_incc                                            += vi;
+                }
             }
         }
         for (size_t i = 0; i < n_c2; i++)
@@ -864,25 +992,29 @@ double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,
         fftw_execute(pc_inv);
         double *I0_c_raw = (double *) calloc(n_c2, sizeof(double));
         double *I0_c_cal = (double *) calloc(n_c2, sizeof(double));
-        double  sum_i0c = 0.0, sum_pgc = 0.0;
+        double  sum_i0c = 0.0;
         for (size_t i = 0; i < n_c2; i++)
         {
             I0_c_raw[i] = cb_in[i][0] * cb_in[i][0] + cb_in[i][1] * cb_in[i][1];
             sum_i0c    += I0_c_raw[i];
         }
-        for (size_t i = 0; i < n_c2; i++)
+        int n_pup_c_cnt = 0;
+        for (int i = 0; i < n_wf_c * n_wf_c; i++)
         {
-            double i0u = I0_c_raw[i] / (sum_i0c > 1e-18 ? sum_i0c : 1e-18);
-            double r   = wr_c[i] / (i0u > 1e-7 ? i0u : 1e-7);
-            if (r < 0.5) r = 0.5;
-            if (r > 2.0) r = 2.0;
-            cws->pg_c[i] = r / (sum_i0c > 1e-18 ? sum_i0c : 1e-18);
-            sum_pgc     += cws->pg_c[i] * I0_c_raw[i];
+            if (pup_c[i] > 0.05) n_pup_c_cnt++;
         }
+        const double i0_typ_c = 1.0 / (4.0 * (double) (n_pup_c_cnt > 1 ? n_pup_c_cnt : 1));
+        const double reg_c    = 0.5 * i0_typ_c;
+        const double inv_si0c = 1.0 / (sum_i0c > 1e-18 ? sum_i0c : 1e-18);
         for (size_t i = 0; i < n_c2; i++)
         {
-            cws->pg_c[i] /= (sum_pgc > 1e-18 ? sum_pgc : 1e-18);
-            I0_c_cal[i]   = cws->pg_c[i] * I0_c_raw[i];
+            double i0u = I0_c_raw[i] * inv_si0c;
+            double r   = (wr_c[i] + reg_c) / (i0u + reg_c);
+            if (r < 0.5) r = 0.5;
+            if (r > 1.5) r = 1.5;
+            cws->pg_c[i]   = r * inv_si0c;
+            I0_c_cal[i]    = cws->pg_c[i] * I0_c_raw[i];
+            cws->i_bg_c[i] = wr_c[i] - I0_c_cal[i];
         }
         cws->corr_flat_c = pywfs_cal_pearson_corr(I0_c_cal, wr_c, n_c2);
         fftw_destroy_plan(pc_fwd);

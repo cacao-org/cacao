@@ -672,9 +672,10 @@ int pywfs_fisher_init(pywfs_fisher_t        *f,
     f->eff_coarse = (f->mode == 1 && ctx->has_coarse) ? 1 : 0;
 
     /* Compute effective lit detector pixels (matches pywfs_ctx_init_rnull) */
-    f->n_det_lit = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
-                       ? ctx->rnull.n_det_lit
-                       : (4.0f * (float) ctx->fine.n_pup);
+    const float os2_f = (float) (ctx->fine.osamp * ctx->fine.osamp);
+    f->n_det_lit      = (ctx->rnull.active && ctx->rnull.n_det_lit > 1.0f)
+                            ? ctx->rnull.n_det_lit
+                            : (4.0f * (float) ctx->fine.n_pup / os2_f);
 
     /* Load/fallback unit-flux conditional m2p diagonal (exact denominator for radial OG probes)
      * and output diagonal (exact marginal 1/mode_nvar_m when marginal=1, else mode_fish_m). */
@@ -903,7 +904,8 @@ int pywfs_fisher_init(pywfs_fisher_t        *f,
     f->n_threads = nth;
     f->base_cpu  = base_cpu;
 
-    if (pywfs_fish_lvlstate_init(&f->st_blk, blk_lv, f->eff_coarse ? 4.0f : 1.0f) != 0)
+    float c_ron_sc2 = (f->eff_coarse && ctx->coarse.N < ctx->fine.N_cam) ? 4.0f : 1.0f;
+    if (pywfs_fish_lvlstate_init(&f->st_blk, blk_lv, c_ron_sc2) != 0)
     {
         if (own_src_f) free(blk_src_f);
         free(L_marg_f64);

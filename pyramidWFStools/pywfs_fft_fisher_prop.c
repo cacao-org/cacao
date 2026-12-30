@@ -378,37 +378,104 @@ void pywfs_fish_prop_1t(pywfs_fish_lvlstate_t *st,
 
             if (mode == 0)
             {
-                for (int y = 0; y < N; y++)
+                const __m512 vzero = _mm512_setzero_ps();
+                if (lv->osamp == 2)
                 {
-                    int    off  = (sx * N + y) * 16;
-                    __m512 er   = or_[y];
-                    __m512 ei   = oi_[y];
-                    __m512 pg0  = _mm512_load_ps(lv->pg_col + off);
-                    __m512 ic   = _mm512_mul_ps(pg0, _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei)));
-                    __m512 iinc = _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off));
-                    __m512 ih   = _mm512_fmadd_ps(vfc, ic, iinc);
-                    __m512 var  = _mm512_add_ps(_mm512_max_ps(ih, vfl), vron);
-                    __m512 sc   = _mm512_div_ps(_mm512_mul_ps(v2fc, pg0), _mm512_sqrt_ps(var));
-                    sc          = _mm512_maskz_mov_ps(xmask, sc);
-                    _mm512_store_ps(st->wsqrt_re + off, _mm512_mul_ps(sc, er));
-                    _mm512_store_ps(st->wsqrt_im + off, _mm512_mul_ps(sc, ei));
+                    for (int y = 0; y < N; y += 2)
+                    {
+                        int    off0 = (sx * N + y) * 16;
+                        int    off1 = off0 + 16;
+                        __m512 er0  = _mm512_maskz_mov_ps(xmask, or_[y]);
+                        __m512 ei0  = _mm512_maskz_mov_ps(xmask, oi_[y]);
+                        __m512 er1  = _mm512_maskz_mov_ps(xmask, or_[y + 1]);
+                        __m512 ei1  = _mm512_maskz_mov_ps(xmask, oi_[y + 1]);
+                        __m512 i2_0 = _mm512_fmadd_ps(er0, er0, _mm512_mul_ps(ei0, ei0));
+                        __m512 i2_1 = _mm512_fmadd_ps(er1, er1, _mm512_mul_ps(ei1, ei1));
+                        __m512 sy   = _mm512_add_ps(i2_0, i2_1);
+                        __m512 i2   = _mm512_add_ps(sy, _mm512_permute_ps(sy, 0xB1));
+                        __m512 pg0  = _mm512_load_ps(lv->pg_col + off0);
+                        __m512 ibg  = _mm512_load_ps(lv->i_bg_col + off0);
+                        __m512 ic   = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                        __m512 iinc = _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off0));
+                        __m512 ih   = _mm512_fmadd_ps(vfc, ic, iinc);
+                        __m512 var  = _mm512_add_ps(_mm512_max_ps(ih, vfl), vron);
+                        __m512 sc   = _mm512_div_ps(_mm512_mul_ps(v2fc, pg0), _mm512_sqrt_ps(var));
+                        sc          = _mm512_maskz_mov_ps(xmask, sc);
+                        _mm512_store_ps(st->wsqrt_re + off0, _mm512_mul_ps(sc, er0));
+                        _mm512_store_ps(st->wsqrt_im + off0, _mm512_mul_ps(sc, ei0));
+                        _mm512_store_ps(st->wsqrt_re + off1, _mm512_mul_ps(sc, er1));
+                        _mm512_store_ps(st->wsqrt_im + off1, _mm512_mul_ps(sc, ei1));
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < N; y++)
+                    {
+                        int    off  = (sx * N + y) * 16;
+                        __m512 er   = or_[y];
+                        __m512 ei   = oi_[y];
+                        __m512 pg0  = _mm512_load_ps(lv->pg_col + off);
+                        __m512 ibg  = _mm512_load_ps(lv->i_bg_col + off);
+                        __m512 i2   = _mm512_fmadd_ps(er, er, _mm512_mul_ps(ei, ei));
+                        __m512 ic   = _mm512_max_ps(vzero, _mm512_fmadd_ps(pg0, i2, ibg));
+                        __m512 iinc = _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off));
+                        __m512 ih   = _mm512_fmadd_ps(vfc, ic, iinc);
+                        __m512 var  = _mm512_add_ps(_mm512_max_ps(ih, vfl), vron);
+                        __m512 sc   = _mm512_div_ps(_mm512_mul_ps(v2fc, pg0), _mm512_sqrt_ps(var));
+                        sc          = _mm512_maskz_mov_ps(xmask, sc);
+                        _mm512_store_ps(st->wsqrt_re + off, _mm512_mul_ps(sc, er));
+                        _mm512_store_ps(st->wsqrt_im + off, _mm512_mul_ps(sc, ei));
+                    }
                 }
             }
             else
             {
-                for (int y = 0; y < N; y++)
+                if (lv->osamp == 2)
                 {
-                    int    off = (sx * N + y) * 16;
-                    __m512 wr  = _mm512_load_ps(st->wsqrt_re + off);
-                    __m512 wi  = _mm512_load_ps(st->wsqrt_im + off);
-                    __m512 jp  = _mm512_fmadd_ps(wr, or_[y], _mm512_mul_ps(wi, oi_[y]));
-                    if (j_out != NULL)
+                    const __m512 vhalf = _mm512_set1_ps(0.5f);
+                    for (int y = 0; y < N; y += 2)
                     {
-                        _mm512_store_ps(j_out + off, jp);
+                        int    off0 = (sx * N + y) * 16;
+                        int    off1 = off0 + 16;
+                        __m512 jp0  = _mm512_fmadd_ps(_mm512_load_ps(st->wsqrt_re + off0), or_[y],
+                                                      _mm512_mul_ps(_mm512_load_ps(st->wsqrt_im +
+                                                                                   off0),
+                                                                    oi_[y]));
+                        __m512 jp1 =
+                            _mm512_fmadd_ps(_mm512_load_ps(st->wsqrt_re + off1), or_[y + 1],
+                                            _mm512_mul_ps(_mm512_load_ps(st->wsqrt_im + off1),
+                                                          oi_[y + 1]));
+                        __m512 jpy = _mm512_add_ps(jp0, jp1);
+                        __m512 jph = _mm512_mul_ps(vhalf,
+                                                   _mm512_add_ps(jpy, _mm512_permute_ps(jpy, 0xB1)));
+                        if (j_out != NULL)
+                        {
+                            _mm512_store_ps(j_out + off0, jph);
+                            _mm512_store_ps(j_out + off1, jph);
+                        }
+                        if (norm2_out != NULL)
+                        {
+                            __m512 j2 = _mm512_mul_ps(jph, jph);
+                            vsum      = _mm512_add_ps(vsum, _mm512_add_ps(j2, j2));
+                        }
                     }
-                    if (norm2_out != NULL)
+                }
+                else
+                {
+                    for (int y = 0; y < N; y++)
                     {
-                        vsum = _mm512_fmadd_ps(jp, jp, vsum);
+                        int    off = (sx * N + y) * 16;
+                        __m512 wr  = _mm512_load_ps(st->wsqrt_re + off);
+                        __m512 wi  = _mm512_load_ps(st->wsqrt_im + off);
+                        __m512 jp  = _mm512_fmadd_ps(wr, or_[y], _mm512_mul_ps(wi, oi_[y]));
+                        if (j_out != NULL)
+                        {
+                            _mm512_store_ps(j_out + off, jp);
+                        }
+                        if (norm2_out != NULL)
+                        {
+                            vsum = _mm512_fmadd_ps(jp, jp, vsum);
+                        }
                     }
                 }
             }
@@ -460,37 +527,118 @@ void pywfs_fish_prop_1t(pywfs_fish_lvlstate_t *st,
         const float a_inc = (lv->has_i_inc && alpha > 0.0f) ? alpha : 0.0f;
         const float fc    = flux * (1.0f - a_inc);
         const float fi    = flux * a_inc;
-        for (int y = 0; y < N; y++)
+        if (lv->osamp == 2)
         {
-            for (int x = 0; x < N; x++)
+            const int Nc = lv->N_cam;
+            for (int yc = 0; yc < Nc; yc++)
             {
-                int    off        = ((x >> 4) * N + y) * 16 + (x & 15);
-                size_t idx        = (size_t) y * (size_t) N + (size_t) x;
-                float  er         = buf[idx][0];
-                float  ei         = buf[idx][1];
-                float  pg0        = lv->pg_col[off];
-                float  ic         = pg0 * (er * er + ei * ei);
-                float  ih         = fc * ic + fi * lv->i_inc_col[off];
-                float  var        = ((ih > floor_lv) ? ih : floor_lv) + ron2_lv;
-                float  sc         = (2.0f * fc * pg0) / sqrtf(var);
-                st->wsqrt_re[idx] = sc * er;
-                st->wsqrt_im[idx] = sc * ei;
+                for (int xc = 0; xc < Nc; xc++)
+                {
+                    int   y0   = 2 * yc;
+                    int   x0   = 2 * xc;
+                    int   off0 = ((x0 >> 4) * N + y0) * 16 + (x0 & 15);
+                    float i2   = 0.0f;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            size_t idx = (size_t) (y0 + dy) * (size_t) N + (size_t) (x0 + dx);
+                            i2 += buf[idx][0] * buf[idx][0] + buf[idx][1] * buf[idx][1];
+                        }
+                    }
+                    float pg0 = lv->pg_col[off0];
+                    float ic  = pg0 * i2 + lv->i_bg_col[off0];
+                    if (ic < 0.0f) ic = 0.0f;
+                    float ih  = fc * ic + fi * lv->i_inc_col[off0];
+                    float var = ((ih > floor_lv) ? ih : floor_lv) + ron2_lv;
+                    float sc  = (2.0f * fc * pg0) / sqrtf(var);
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            size_t idx        = (size_t) (y0 + dy) * (size_t) N + (size_t) (x0 + dx);
+                            st->wsqrt_re[idx] = sc * buf[idx][0];
+                            st->wsqrt_im[idx] = sc * buf[idx][1];
+                        }
+                    }
+                }
+            }
+        }
+        else
+        {
+            for (int y = 0; y < N; y++)
+            {
+                for (int x = 0; x < N; x++)
+                {
+                    int    off        = ((x >> 4) * N + y) * 16 + (x & 15);
+                    size_t idx        = (size_t) y * (size_t) N + (size_t) x;
+                    float  er         = buf[idx][0];
+                    float  ei         = buf[idx][1];
+                    float  pg0        = lv->pg_col[off];
+                    float  ic         = pg0 * (er * er + ei * ei) + lv->i_bg_col[off];
+                    if (ic < 0.0f) ic = 0.0f;
+                    float  ih         = fc * ic + fi * lv->i_inc_col[off];
+                    float  var        = ((ih > floor_lv) ? ih : floor_lv) + ron2_lv;
+                    float  sc         = (2.0f * fc * pg0) / sqrtf(var);
+                    st->wsqrt_re[idx] = sc * er;
+                    st->wsqrt_im[idx] = sc * ei;
+                }
             }
         }
     }
     else
     {
         double s2 = 0.0;
-        for (size_t i = 0; i < n2; i++)
+        if (lv->osamp == 2)
         {
-            float jp = st->wsqrt_re[i] * buf[i][0] + st->wsqrt_im[i] * buf[i][1];
-            if (j_out != NULL)
+            const int Nc = lv->N_cam;
+            for (int yc = 0; yc < Nc; yc++)
             {
-                j_out[i] = jp;
+                for (int xc = 0; xc < Nc; xc++)
+                {
+                    int   y0 = 2 * yc;
+                    int   x0 = 2 * xc;
+                    float jp = 0.0f;
+                    for (int dy = 0; dy < 2; dy++)
+                    {
+                        for (int dx = 0; dx < 2; dx++)
+                        {
+                            size_t idx = (size_t) (y0 + dy) * (size_t) N + (size_t) (x0 + dx);
+                            jp += st->wsqrt_re[idx] * buf[idx][0] + st->wsqrt_im[idx] * buf[idx][1];
+                        }
+                    }
+                    float jph = 0.5f * jp;
+                    if (j_out != NULL)
+                    {
+                        for (int dy = 0; dy < 2; dy++)
+                        {
+                            for (int dx = 0; dx < 2; dx++)
+                            {
+                                size_t idx = (size_t) (y0 + dy) * (size_t) N + (size_t) (x0 + dx);
+                                j_out[idx] = jph;
+                            }
+                        }
+                    }
+                    if (norm2_out != NULL)
+                    {
+                        s2 += (double) jp * (double) jp;
+                    }
+                }
             }
-            if (norm2_out != NULL)
+        }
+        else
+        {
+            for (size_t i = 0; i < n2; i++)
             {
-                s2 += (double) jp * (double) jp;
+                float jp = st->wsqrt_re[i] * buf[i][0] + st->wsqrt_im[i] * buf[i][1];
+                if (j_out != NULL)
+                {
+                    j_out[i] = jp;
+                }
+                if (norm2_out != NULL)
+                {
+                    s2 += (double) jp * (double) jp;
+                }
             }
         }
         if (norm2_out != NULL)

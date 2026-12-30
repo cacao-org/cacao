@@ -53,22 +53,26 @@ static void build_flat_fisher(pywfs_cal_fft_t       *fws,
                               pywfs_cal_rnull_out_t *rn)
 {
     const int    n_f     = fws->n_f;
+    const int    osamp   = fws->osamp;
     const int    n_wf_f  = fws->n_wf_f;
     const int    pad_f   = fws->pad_f;
     const size_t n_f2    = fws->n_f2;
+    const size_t n_cam2  = fws->n_cam2;
     const double inv_n2f = fws->inv_n2f;
 
     /* Exact unit-flux flat-reference Fisher matrix H_Q = J_Q J_Q^T in Q_dm basis */
-    float  *J_q     = (float *) calloc((size_t) n_mode * n_f2, sizeof(float));
-    double *inv_sqI = (double *) malloc(n_f2 * sizeof(double));
-    if (J_q == NULL || inv_sqI == NULL)
+    float  *J_q     = (float *) calloc((size_t) n_mode * n_cam2, sizeof(float));
+    double *inv_sqI = (double *) malloc(n_cam2 * sizeof(double));
+    double *di_cam  = (double *) malloc(n_cam2 * sizeof(double));
+    if (J_q == NULL || inv_sqI == NULL || di_cam == NULL)
     {
+        free(di_cam);
         free(inv_sqI);
         free(J_q);
         return;
     }
 
-    for (size_t i = 0; i < n_f2; i++)
+    for (size_t i = 0; i < n_cam2; i++)
     {
         inv_sqI[i] = (fws->I0_f_cal[i] > 1e-10) ? (1.0 / sqrt(fws->I0_f_cal[i])) : 0.0;
     }
@@ -94,15 +98,14 @@ static void build_flat_fisher(pywfs_cal_fft_t       *fws,
             fws->fb_out[i][1] = ar * mi + ai * mr;
         }
         fftw_execute(fws->pf_inv2);
-        float *jm = J_q + (size_t) m * n_f2;
-        for (size_t i = 0; i < n_f2; i++)
+        pywfs_cal_dew_to_dicamera(fws->Ew0_f, fws->Ew_tmp, fws->pg_f, n_f, osamp, di_cam);
+        float *jm = J_q + (size_t) m * n_cam2;
+        for (size_t i = 0; i < n_cam2; i++)
         {
-            double dI = 2.0 * fws->pg_f[i] *
-                        (fws->Ew0_f[i][0] * fws->Ew_tmp[i][0] +
-                         fws->Ew0_f[i][1] * fws->Ew_tmp[i][1]);
-            jm[i] = (float) (dI * inv_sqI[i]);
+            jm[i] = (float) (di_cam[i] * inv_sqI[i]);
         }
     }
+    free(di_cam);
     free(inv_sqI);
 
     float  *H_f32     = (float *) calloc((size_t) n_mode * (size_t) n_mode, sizeof(float));
@@ -111,8 +114,8 @@ static void build_flat_fisher(pywfs_cal_fft_t       *fws,
     rn->mode_nvar_m   = (double *) calloc((size_t) n_mode, sizeof(double));
     if (H_f32 && H_q && rn->mode_fish_tbl && rn->mode_nvar_m)
     {
-        cblas_ssyrk(CblasRowMajor, CblasUpper, CblasNoTrans, n_mode, (int) n_f2, 1.0f, J_q,
-                    (int) n_f2, 0.0f, H_f32, n_mode);
+        cblas_ssyrk(CblasRowMajor, CblasUpper, CblasNoTrans, n_mode, (int) n_cam2, 1.0f, J_q,
+                    (int) n_cam2, 0.0f, H_f32, n_mode);
         double tr_h   = 0.0;
         double hmin_d = 1e30, hmax_d = 0.0;
         for (int r = 0; r < n_mode; r++)
@@ -302,6 +305,101 @@ void pywfs_cal_build_rnull_and_fisher(pywfs_cal_fft_t       *fws,
     free(tau_lq);
     if (info_lq != 0)
     {
+        return;
+    }
+
+    /* For oversampled (osamp > 1) or large pupil grids (n_pup_f > 6000), skip dense N_pup x N_pup
+     * eigendecomposition and use exact Q-factorized R_null = (I - Q^T Q) L (I - Q^T Q) at runtime.
+     * Compute exact diag(R_null)[p] = deg[p] - 2*(Q^T LQ)_{pp} + (Q^T (Q L Q^T) Q)_{pp} in O(M^2*N). */
+    if (fws->osamp > 1 || n_pup_f > 6000)
+    {
+        int    *wf2p   = (int *) malloc((size_t) n_wf_f * (size_t) n_wf_f * sizeof(int));
+        int    *nb_cnt = (int *) calloc((size_t) n_pup_f, sizeof(int));
+        int    *nb_idx = (int *) calloc((size_t) n_pup_f * 4u, sizeof(int));
+        double *LQ     = (double *) calloc((size_t) n_mode * (size_t) n_pup_f, sizeof(double));
+        double *GL     = (double *) calloc((size_t) n_mode * (size_t) n_mode, sizeof(double));
+        double *W      = (double *) calloc((size_t) n_mode * (size_t) n_pup_f, sizeof(double));
+        rn->rnull_diag = (double *) calloc((size_t) n_pup_f, sizeof(double));
+        if (wf2p && nb_cnt && nb_idx && LQ && GL && W && rn->rnull_diag)
+        {
+            for (int i = 0; i < n_wf_f * n_wf_f; i++) wf2p[i] = -1;
+            for (int p = 0; p < n_pup_f; p++) wf2p[act_yx[p]] = p;
+            const int dy4[4] = { -1, 1, 0, 0 };
+            const int dx4[4] = { 0, 0, -1, 1 };
+            for (int p = 0; p < n_pup_f; p++)
+            {
+                int     yx  = act_yx[p];
+                int     py  = yx / n_wf_f;
+                int     px  = yx % n_wf_f;
+                uint8_t qp  = (uint8_t) ((mask_f[yx] >> 2) & 7u);
+                int     deg = 0;
+                for (int d = 0; d < 4; d++)
+                {
+                    int ny = py + dy4[d];
+                    int nx = px + dx4[d];
+                    if (ny < 0 || ny >= n_wf_f || nx < 0 || nx >= n_wf_f) continue;
+                    int nyx = ny * n_wf_f + nx;
+                    int q   = wf2p[nyx];
+                    if (q < 0) continue;
+                    uint8_t qq = (uint8_t) ((mask_f[nyx] >> 2) & 7u);
+                    if (qp == 0u || qq == 0u || qp == qq)
+                    {
+                        nb_idx[p * 4 + deg++] = q;
+                    }
+                }
+                nb_cnt[p] = deg;
+            }
+            for (int m = 0; m < n_mode; m++)
+            {
+                const double *qm  = rn->Q_dm + (size_t) m * (size_t) n_pup_f;
+                double       *lqm = LQ + (size_t) m * (size_t) n_pup_f;
+                for (int p = 0; p < n_pup_f; p++)
+                {
+                    int    deg = nb_cnt[p];
+                    double acc = (double) deg * qm[p];
+                    for (int k = 0; k < deg; k++) acc -= qm[nb_idx[p * 4 + k]];
+                    lqm[p] = acc;
+                }
+            }
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans, n_mode, n_mode, n_pup_f, 1.0,
+                        rn->Q_dm, n_pup_f, LQ, n_pup_f, 0.0, GL, n_mode);
+            cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, n_mode, n_pup_f, n_mode, 1.0,
+                        GL, n_mode, rn->Q_dm, n_pup_f, 0.0, W, n_pup_f);
+            for (int p = 0; p < n_pup_f; p++)
+            {
+                rn->rnull_diag[p] = (double) nb_cnt[p];
+            }
+            for (int m = 0; m < n_mode; m++)
+            {
+                const double *qm  = rn->Q_dm + (size_t) m * (size_t) n_pup_f;
+                const double *lqm = LQ + (size_t) m * (size_t) n_pup_f;
+                const double *wm  = W + (size_t) m * (size_t) n_pup_f;
+                for (int p = 0; p < n_pup_f; p++)
+                {
+                    rn->rnull_diag[p] += qm[p] * (wm[p] - 2.0 * lqm[p]);
+                }
+            }
+            for (int p = 0; p < n_pup_f; p++)
+            {
+                if (rn->rnull_diag[p] < 0.0) rn->rnull_diag[p] = 0.0;
+            }
+            rn->B_null        = NULL;
+            rn->n_null        = 0;
+            rn->rnull_err     = 0.0;
+            rn->rnull_nullity = 0.0;
+            rn->has_rnull     = 1;
+        }
+        free(wf2p);
+        free(nb_cnt);
+        free(nb_idx);
+        free(LQ);
+        free(GL);
+        free(W);
+        if (rn->has_rnull)
+        {
+            build_flat_fisher(fws, B_row, P_row, pup_f, act_yx, n_mode, n_pup_f, fish_blk_nmode,
+                              rn);
+        }
         return;
     }
 

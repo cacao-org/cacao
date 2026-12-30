@@ -157,7 +157,9 @@ static inline void pywfs_pool_run(pywfs_fft_pool_t *pool, int nth, pywfs_task_fn
 
 typedef struct
 {
-    int N;        /* FFT grid dimension (e.g. 160, 120, 80, 60, 256) */
+    int N;        /* Optical FFT grid dimension (e.g. 160, 120, 240, 320, 256) */
+    int N_cam;    /* Detector camera dimension (N / osamp; equals N when osamp == 1) */
+    int osamp;    /* Optical oversampling factor (1 or 2; 2 bins 2x2 intensity to N_cam) */
     int n_wf;     /* Pupil box width (N / 2) */
     int pad;      /* Pupil offset ((N - n_wf) / 2) */
     int n_strips; /* (N + 15) / 16 */
@@ -205,6 +207,17 @@ typedef struct
     uint16_t *m_U;        /* [n_chunks] 16-lane same-island up neighbor bitmask */
     uint16_t *m_D;        /* [n_chunks] 16-lane same-island down neighbor bitmask */
 
+    /* Generic multi-island spider-boundary junction SPD Laplacian (exact no-op on 1-island) */
+    int    has_junc_reg;
+    float  junc_lam_scale; /* per-frame Fisher-scaled weight (0 = inactive) */
+    float *junc_w;         /* [n_pup_pad] per-pixel junction corner weight in [0, 1] */
+    float *junc_diag;      /* [n_pup_pad] compact symmetric weighted degree */
+    float *junc_wL_2d;     /* [wf_size] symmetric 2D edge weight to left same-island neighbor */
+    float *junc_wR_2d;     /* [wf_size] symmetric 2D edge weight to right same-island neighbor */
+    float *junc_wU_2d;     /* [wf_size] symmetric 2D edge weight to up same-island neighbor */
+    float *junc_wD_2d;     /* [wf_size] symmetric 2D edge weight to down same-island neighbor */
+    float *junc_diag_2d;   /* [wf_size] wL + wR + wU + wD */
+
     /* 2D padded work vectors with 1 guard row above and below (allocated as *_raw) */
     float *phi_2d_raw, *Ep_re_2d_raw, *Ep_im_2d_raw;
     float *g_2d_raw, *d_2d_raw, *r_2d_raw, *z_2d_raw, *p_2d_raw, *Ap_2d_raw, *inv_diag_2d_raw;
@@ -218,12 +231,16 @@ typedef struct
     float *M_row_re;
     float *M_row_im;
 
-    /* Pre-packed pixel gain pg_unit, incoherent halo template I_inc, and flat-WF I_coh(0) [S*N*16] */
+    /* Pre-packed pixel gain pg, additive flat-WF diffraction floor i_bg, halo I_inc & I_coh(0) */
     float *pg_col;
+    float *i_bg_col;
     float *i_inc_col;
     float *I_coh0_col;
+    int    has_i_bg;
     int    has_i_inc;
     int    has_i_coh0;
+    float  var_floor;  /* symmetric bright-star variance floor (<=0 uses floor_ph) */
+    float  var_wscale; /* bright-pixel Hessian weight normalization (default 1.0) */
 
     /* Backend selector: 0 = 16-lane AVX-512 Stockham, 1 = portable single-precision FFTW3F */
     int            use_fftw;
@@ -274,6 +291,17 @@ typedef struct
     float *inv_dchi;
 } pywfs_fft_level_t;
 
+int pywfs_level_init_ex(
+    pywfs_fft_level_t *lv,
+    int                N,
+    int                N_cam,
+    const float       *pup_amp_2d,
+    const uint8_t     *pup_mask_2d,
+    const float       *mfoc_re_2d,
+    const float       *mfoc_im_2d,
+    const float       *pg_2d,
+    const float       *i_inc_2d);
+
 int pywfs_level_init(
     pywfs_fft_level_t *lv,
     int                N,
@@ -283,6 +311,8 @@ int pywfs_level_init(
     const float       *mfoc_im_2d,
     const float       *pg_2d,
     const float       *i_inc_2d);
+
+void pywfs_level_set_ibg(pywfs_fft_level_t *lv, const float *i_bg_2d);
 
 void pywfs_level_free(pywfs_fft_level_t *lv);
 
@@ -407,26 +437,58 @@ void pywfs_level_pack_y_bin2_mt(
 static inline void pywfs_level_pack_y(pywfs_fft_level_t *lv, const float *Y_2d, float *flux_out)
 {
     const int N    = lv->N;
+    const int Nc   = lv->N_cam;
     const int S    = lv->n_strips;
     double    fsum = 0.0;
-    for (int sx = 0; sx < S; sx++)
+    if (lv->osamp == 2)
     {
-        for (int y = 0; y < N; y++)
+        for (int sx = 0; sx < S; sx++)
         {
-            float *dy = &lv->Y_col[(sx * N + y) * 16];
-            for (int lx = 0; lx < 16; lx++)
+            const int x0 = sx * 16;
+            for (int yc = 0; yc < Nc; yc++)
             {
-                int x = sx * 16 + lx;
-                if (x < N)
+                float       *dy0 = &lv->Y_col[(sx * N + 2 * yc + 0) * 16];
+                float       *dy1 = &lv->Y_col[(sx * N + 2 * yc + 1) * 16];
+                const float *row = Y_2d + (size_t) yc * (size_t) Nc;
+                for (int lx = 0; lx < 16; lx += 2)
                 {
-                    float v = Y_2d[y * N + x];
-                    if (!isfinite(v)) v = 0.0f;
-                    dy[lx] = v;
-                    fsum += (double) v;
+                    int   xc = (x0 + lx) >> 1;
+                    float v  = 0.0f;
+                    if (xc < Nc)
+                    {
+                        v = row[xc];
+                        if (!isfinite(v)) v = 0.0f;
+                        fsum += (double) v;
+                    }
+                    dy0[lx]     = v;
+                    dy0[lx + 1] = v;
+                    dy1[lx]     = v;
+                    dy1[lx + 1] = v;
                 }
-                else
+            }
+        }
+    }
+    else
+    {
+        for (int sx = 0; sx < S; sx++)
+        {
+            for (int y = 0; y < N; y++)
+            {
+                float *dy = &lv->Y_col[(sx * N + y) * 16];
+                for (int lx = 0; lx < 16; lx++)
                 {
-                    dy[lx] = 0.0f;
+                    int x = sx * 16 + lx;
+                    if (x < N)
+                    {
+                        float v = Y_2d[y * N + x];
+                        if (!isfinite(v)) v = 0.0f;
+                        dy[lx] = v;
+                        fsum += (double) v;
+                    }
+                    else
+                    {
+                        dy[lx] = 0.0f;
+                    }
                 }
             }
         }
@@ -484,6 +546,7 @@ static inline void pywfs_level_solve(
 typedef struct
 {
     int       active;
+    int       use_q_rnull; /* 1: factorized R_null = (I - Q^T Q) L (I - Q^T Q), no dense B_null */
     int       n_pup;
     int       n_pup_pad;
     int       n_mode;
@@ -508,6 +571,8 @@ typedef struct
     /* Pre-allocated scratch buffers (zero heap allocations on real-time path) */
     float *v_comp;   /* [n_pup_pad] */
     float *w_comp;   /* [n_pup_pad] */
+    float *u_comp;   /* [n_pup_pad] Q-factorized R_null scratch u = (I - Q^T Q) v */
+    float *t_comp;   /* [n_pup_pad] Q-factorized R_null scratch t = L u */
     float *y_null;   /* [n_null_pad] */
     float *c_mode;   /* [n_mode_pad] */
     float *local_w;  /* [PYWFS_FFT_MAX_THREADS * n_pup_pad] */

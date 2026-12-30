@@ -371,7 +371,7 @@ static int pywfs_ctx_load_caldir(
     memset(ctx, 0, sizeof(*ctx));
     char path[FUNCTION_PARAMETER_STRMAXLEN + 64];
 
-    long nwf_x = 0, nwf_y = 0, nf_x = 0, nf_y = 0;
+    long nwf_x = 0, nwf_y = 0, nf_x = 0, nf_y = 0, pg_x = 0, pg_y = 0;
     snprintf(path, sizeof(path), "%s/pup_amp_f.fits", caldir);
     float *pup_f = pywfs_load_fits_f32(path, &nwf_x, &nwf_y);
     snprintf(path, sizeof(path), "%s/pup_mask_f.fits", caldir);
@@ -381,22 +381,35 @@ static int pywfs_ctx_load_caldir(
     snprintf(path, sizeof(path), "%s/mfoc_im_f.fits", caldir);
     float *mim_f = pywfs_load_fits_f32(path, NULL, NULL);
     snprintf(path, sizeof(path), "%s/pg_f.fits", caldir);
-    float *pg_f = pywfs_load_fits_f32(path, NULL, NULL);
+    float *pg_f = pywfs_load_fits_f32(path, &pg_x, &pg_y);
     snprintf(path, sizeof(path), "%s/i_inc_f.fits", caldir);
     float *iinc_f = pywfs_load_fits_f32(path, NULL, NULL);
 
-    if (!pup_f || !mask_f || !mre_f || !mim_f || !pg_f || nf_x != nf_y || nwf_x != nf_x / 2)
+    if (!pup_f || !mask_f || !mre_f || !mim_f || !pg_f || nf_x != nf_y || pg_x != pg_y ||
+        (nf_x != pg_x && nf_x != 2 * pg_x) || nwf_x != nf_x / 2)
     {
         fprintf(stderr, "[pyWFSfft] ERROR: invalid fine calibration files in '%s'\n", caldir);
         free(pup_f); free(mask_f); free(mre_f); free(mim_f); free(pg_f); free(iinc_f);
         return -1;
     }
-    int rc = pywfs_level_init(&ctx->fine, (int) nf_x, pup_f, mask_f, mre_f, mim_f, pg_f, iinc_f);
+    int rc = pywfs_level_init_ex(&ctx->fine, (int) nf_x, (int) pg_x, pup_f, mask_f, mre_f, mim_f,
+                                 pg_f, iinc_f);
     free(pup_f); free(mask_f); free(mre_f); free(mim_f); free(pg_f); free(iinc_f);
     if (rc != 0)
     {
-        fprintf(stderr, "[pyWFSfft] ERROR: unsupported fine grid N=%ld\n", nf_x);
+        fprintf(stderr, "[pyWFSfft] ERROR: unsupported fine grid N=%ld (cam=%ld)\n", nf_x, pg_x);
         return -1;
+    }
+    snprintf(path, sizeof(path), "%s/i_bg_f.fits", caldir);
+    if (access(path, R_OK) == 0)
+    {
+        long   bgx = 0, bgy = 0;
+        float *ibg_f = pywfs_load_fits_f32(path, &bgx, &bgy);
+        if (ibg_f != NULL && bgx == pg_x && bgy == pg_y)
+        {
+            pywfs_level_set_ibg(&ctx->fine, ibg_f);
+        }
+        free(ibg_f);
     }
 
     /* Load optional coarse 2x2 binned level */
@@ -418,6 +431,17 @@ static int pywfs_ctx_load_caldir(
         if (pywfs_level_init(&ctx->coarse, (int) nc_x, pup_c, mask_c, mre_c, mim_c, pg_c, iinc_c) ==
             0)
         {
+            snprintf(path, sizeof(path), "%s/i_bg_c.fits", caldir);
+            if (access(path, R_OK) == 0)
+            {
+                long   bgx = 0, bgy = 0;
+                float *ibg_c = pywfs_load_fits_f32(path, &bgx, &bgy);
+                if (ibg_c != NULL && bgx == nc_x && bgy == nc_y)
+                {
+                    pywfs_level_set_ibg(&ctx->coarse, ibg_c);
+                }
+                free(ibg_c);
+            }
             ctx->has_coarse = 1;
             pywfs_ctx_init_prolong_table(ctx);
         }
@@ -468,28 +492,35 @@ static int pywfs_ctx_load_caldir(
     free(m2p_raw);
     pywfs_ctx_init_lowprec(ctx);
 
-    /* Optionally load null-space regularizer R_null = B^T B and Fisher noise tables */
+    /* Optionally load null-space regularizer R_null (B_null or Q-factorized) & Fisher tables */
     char bpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
+    char qpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
     char dpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
     snprintf(bpath, sizeof(bpath), "%s/b_null.fits", caldir);
+    snprintf(qpath, sizeof(qpath), "%s/q_dm.fits", caldir);
     snprintf(dpath, sizeof(dpath), "%s/rnull_diag.fits", caldir);
-    if (access(bpath, R_OK) == 0 && access(dpath, R_OK) == 0)
+    if (access(dpath, R_OK) == 0 && (access(bpath, R_OK) == 0 || access(qpath, R_OK) == 0))
     {
-        long   bn_x = 0, bn_y = 0, rd_x = 0, rd_y = 0;
-        float *b_raw = pywfs_load_fits_f32(bpath, &bn_x, &bn_y);
+        long   bn_x = 0, bn_y = 0, rd_x = 0, rd_y = 0, qx = 0, qy = 0;
+        float *b_raw = (access(bpath, R_OK) == 0) ? pywfs_load_fits_f32(bpath, &bn_x, &bn_y) : NULL;
+        float *q_raw = (access(qpath, R_OK) == 0) ? pywfs_load_fits_f32(qpath, &qx, &qy) : NULL;
         float *rdiag = pywfs_load_fits_f32(dpath, &rd_x, &rd_y);
-        if (b_raw != NULL && rdiag != NULL && bn_x == np && bn_y > 0 && rd_x * rd_y >= np)
+        if (b_raw != NULL && (bn_x != np || bn_y <= 0))
         {
-            float *q_raw   = NULL;
+            free(b_raw);
+            b_raw = NULL;
+            bn_y  = 0;
+        }
+        if (q_raw != NULL && (qx != np || qy != nm))
+        {
+            free(q_raw);
+            q_raw = NULL;
+        }
+        if (rdiag != NULL && rd_x * rd_y >= np && (b_raw != NULL || q_raw != NULL))
+        {
             float *mfish_t = NULL;
             float *mnvar_m = NULL;
-            long   qx = 0, qy = 0, fx = 0, fy = 0, vx = 0, vy = 0;
-            snprintf(path, sizeof(path), "%s/q_dm.fits", caldir);
-            if (access(path, R_OK) == 0)
-            {
-                q_raw = pywfs_load_fits_f32(path, &qx, &qy);
-                if (q_raw != NULL && (qx != np || qy != nm)) { free(q_raw); q_raw = NULL; }
-            }
+            long   fx = 0, fy = 0, vx = 0, vy = 0;
             snprintf(path, sizeof(path), "%s/mode_fish.fits", caldir);
             if (access(path, R_OK) == 0)
             {
@@ -506,11 +537,11 @@ static int pywfs_ctx_load_caldir(
             const float *mnvar_q = (mfish_t != NULL && fy >= 2) ? (mfish_t + nm) : NULL;
             pywfs_ctx_init_rnull(ctx, b_raw, (int) bn_y, q_raw, rdiag, mfish_q, mnvar_q, mnvar_m,
                                  nthreads);
-            free(q_raw);
             free(mfish_t);
             free(mnvar_m);
         }
         free(b_raw);
+        free(q_raw);
         free(rdiag);
     }
 
@@ -527,7 +558,31 @@ static int pywfs_ctx_load_caldir(
     ctx->pf_del_cur  = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
     ctx->delta_c     = (float *) pywfs_aligned_calloc((size_t) nm, sizeof(float));
 
-    pywfs_pool_init(&ctx->pool, nthreads, base_cpu);
+    int eff_base_cpu = base_cpu;
+    if (eff_base_cpu == -1 && nthreads > 1)
+    {
+        /* Estimate FP16 modal + R_null working set; if it exceeds a single
+         * EPYC CCD L3 slice (~20 MB), leave threads unpinned so each thread's
+         * row slice stays resident across multiple L3 caches instead of
+         * thrashing a single CCD. */
+        size_t ws_bytes = (size_t) nm * (size_t) np_pad * 2u;
+        if (ctx->rnull.active)
+        {
+            const int rrows = ctx->rnull.use_q_rnull ? nm : ctx->rnull.n_null;
+            ws_bytes += (size_t) rrows * (size_t) np_pad * 2u;
+        }
+        if (ws_bytes > 20u * 1024u * 1024u)
+        {
+            eff_base_cpu = -2;
+        }
+        else
+        {
+            long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+            int  cand  = 32 + (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * 8u);
+            eff_base_cpu = (ncpus >= 48L && cand + nthreads <= (int) ncpus) ? cand : -2;
+        }
+    }
+    pywfs_pool_init(&ctx->pool, nthreads, eff_base_cpu);
     return 0;
 }
 
@@ -592,24 +647,9 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     DEBUG_TRACE_FSTART();
     errno_t ret = RETURN_SUCCESS;
 
-    int eff_base_cpu = p_base_cpu;
-    if (eff_base_cpu == -1 && p_nthreads > 1u)
-    {
-        /* Auto-pin only on large many-core hosts where the target CCD slice exists */
-        long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-        int  cand  = 32 + (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * 8u);
-        if (ncpus >= 48L && cand + (int) p_nthreads <= (int) ncpus)
-        {
-            eff_base_cpu = cand;
-        }
-        else
-        {
-            eff_base_cpu = -2;
-        }
-    }
     pywfs_fft_ctx_t ctx;
-    if (pywfs_ctx_load_caldir(&ctx, p_caldir, (int) p_nthreads, eff_base_cpu, (int) p_n_mode_hot) !=
-        0)
+    if (pywfs_ctx_load_caldir(&ctx, p_caldir, (int) p_nthreads, (int) p_base_cpu,
+                              (int) p_n_mode_hot) != 0)
     {
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
@@ -629,10 +669,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
 
     uint32_t wx = img_wfs.md->size[0];
     uint32_t wy = (img_wfs.md->naxis >= 2) ? img_wfs.md->size[1] : 1u;
-    if ((int) wx != ctx.fine.N || (int) wy != ctx.fine.N)
+    if ((int) wx != ctx.fine.N_cam || (int) wy != ctx.fine.N_cam)
     {
-        fprintf(stderr, "[pyWFSfft] ERROR: input stream '%s' (%ux%u) != cal N=%d\n",
-                p_inwfs, wx, wy, ctx.fine.N);
+        fprintf(stderr, "[pyWFSfft] ERROR: input stream '%s' (%ux%u) != cal N_cam=%d (N=%d)\n",
+                p_inwfs, wx, wy, ctx.fine.N_cam, ctx.fine.N);
         pywfs_ctx_free(&ctx);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
@@ -773,8 +813,9 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     (void) pywfs_try_attach_shm(p_inpfstat, &img_pfstat, dcimg, dcnimg);
     (void) pywfs_try_attach_shm(p_inmzpo, &img_mzpo, dcimg, dcnimg);
 
-    float *wfs_copy = (float *) pywfs_aligned_calloc((size_t) ctx.fine.N * (size_t) ctx.fine.N,
-                                                     sizeof(float));
+    float *wfs_copy =
+        (float *) pywfs_aligned_calloc((size_t) ctx.fine.N_cam * (size_t) ctx.fine.N_cam,
+                                       sizeof(float));
     float *out_buf     = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
     float *recgain_buf  = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
     float *recvar_buf   = (float *) pywfs_aligned_calloc((size_t) ctx.n_mode, sizeof(float));
@@ -851,7 +892,7 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         }
 
         /* Snapshot input WFS intensity frame */
-        const size_t npix = (size_t) ctx.fine.N * (size_t) ctx.fine.N;
+        const size_t npix = (size_t) ctx.fine.N_cam * (size_t) ctx.fine.N_cam;
         if (img_wfs.md->datatype == _DATATYPE_FLOAT)
         {
             memcpy(wfs_copy, img_wfs.im->array.F, npix * sizeof(float));
@@ -1053,12 +1094,15 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                     : ((p_gemv_prec == 2u && ctx.has_bf16)
                            ? "avx512+bf16"
                            : ((p_gemv_prec >= 1u && ctx.has_f16) ? "avx512+fp16" : "avx512"));
-            const char *rtag = (p_reg_mode == 1 && ctx.rnull.active) ? "+rnull" : "";
+            const char *rtag = (p_reg_mode == 1 && ctx.rnull.active)
+                                   ? (ctx.rnull.use_q_rnull ? "+rnullQ" : "+rnull")
+                                   : "";
             processinfo_WriteMessage_fmt(
                 processinfo,
-                "N=%d(%s%s%s) M=%d chi2=%.2f rms=%.2frad chi=%.2f cohSR=%.2f rg=%.2f cold=%lu dt=%.0fus",
-                ctx.fine.N, backend, rtag, p_solve_amp ? "+amp" : "", ctx.n_mode, o_chi2, o_rms_rad,
-                o_scint_rms, o_coh_sr, o_recgain_med, (unsigned long) o_n_cold, o_dt_us);
+                "N=%d(c%d,%s%s%s) M=%d chi2=%.2f rms=%.2frad chi=%.2f cohSR=%.2f rg=%.2f cold=%lu dt=%.0fus",
+                ctx.fine.N, ctx.fine.N_cam, backend, rtag, p_solve_amp ? "+amp" : "", ctx.n_mode,
+                o_chi2, o_rms_rad, o_scint_rms, o_coh_sr, o_recgain_med, (unsigned long) o_n_cold,
+                o_dt_us);
         }
     }
     MILK_PROCINFO_END(self)

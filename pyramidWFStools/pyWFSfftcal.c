@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "milk_runnable.h"
 #include "COREMOD_memory/COREMOD_memory.h"
@@ -57,7 +58,7 @@ static char     p_outcaldir[FUNCTION_PARAMETER_STRMAXLEN] = "./pywfsfft_cal";
 
 static double   p_lambda_um      = 1.00;
 static double   p_pup_sep        = 0.0; /* <=0: auto-detect from nomgeom or wfsref */
-static double   p_fstop_frac     = 0.45;
+static double   p_fstop_frac     = 0.50; /* full detector Nyquist unless physical stop is tighter */
 static double   p_dm_diam        = 0.95;
 static double   p_if_coupling    = 0.15;
 static double   p_plate_k2       = 0.0;
@@ -67,6 +68,7 @@ static double   p_proj_ridge     = 1e-4;
 static int64_t  p_seg_islands    = 1;
 static int64_t  p_gain_cal       = 1;
 static int64_t  p_null_islands   = 0;
+static int64_t  p_osamp          = 0; /* 0=auto (2 if inpup>=n_cam & n_cam<=192 else 1), 1, 2 */
 static uint32_t p_n_inc_samples  = 64;
 static uint32_t p_fish_blk_nmode = 128;
 
@@ -128,6 +130,8 @@ static float    o_cal_sec     = 0.0f;
     X(".null_islands", &p_null_islands, FPTYPE_ONOFF, 0,                                         \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "oblique island-piston nulling in p2m (only when DM modes do not null petals)")            \
+    X(".osamp", &p_osamp, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "optical grid oversampling: 0=auto (2 if inpup>=n_cam & n_cam<=192 else 1), 1=1x, 2=2x")   \
     X(".n_inc_samples", &p_n_inc_samples, FPTYPE_UINT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "Monte Carlo random-phase samples for incoherent halo template i_inc")                     \
@@ -167,20 +171,25 @@ MILK_PARAMS_DEFINE(pyWFSfftcal, FPS_PARAMS_PYWFSFFTCAL);
  * 2.  WORKSPACE & BUNDLE I/O HELPERS
  * ============================================================= */
 
-static void fft_ws_init(pywfs_cal_fft_t *fws, int n_f)
+static void fft_ws_init(pywfs_cal_fft_t *fws, int n_cam, int osamp)
 {
     memset(fws, 0, sizeof(*fws));
+    int n_f        = osamp * n_cam;
     fws->n_f       = n_f;
+    fws->n_cam     = n_cam;
+    fws->osamp     = osamp;
     fws->n_wf_f    = n_f / 2;
     fws->pad_f     = (n_f - fws->n_wf_f) / 2;
     fws->n_f2      = (size_t) n_f * (size_t) n_f;
+    fws->n_cam2    = (size_t) n_cam * (size_t) n_cam;
     fws->inv_n2f   = 1.0 / (double) fws->n_f2;
     fws->mfoc_re_f = (double *) calloc(fws->n_f2, sizeof(double));
     fws->mfoc_im_f = (double *) calloc(fws->n_f2, sizeof(double));
-    fws->pg_f      = (double *) calloc(fws->n_f2, sizeof(double));
-    fws->i_inc_f   = (double *) calloc(fws->n_f2, sizeof(double));
-    fws->I0_f_raw  = (double *) calloc(fws->n_f2, sizeof(double));
-    fws->I0_f_cal  = (double *) calloc(fws->n_f2, sizeof(double));
+    fws->pg_f      = (double *) calloc(fws->n_cam2, sizeof(double));
+    fws->i_bg_f    = (double *) calloc(fws->n_cam2, sizeof(double));
+    fws->i_inc_f   = (double *) calloc(fws->n_cam2, sizeof(double));
+    fws->I0_f_raw  = (double *) calloc(fws->n_cam2, sizeof(double));
+    fws->I0_f_cal  = (double *) calloc(fws->n_cam2, sizeof(double));
     fws->fb_in     = (fftw_complex *) fftw_malloc(fws->n_f2 * sizeof(fftw_complex));
     fws->fb_out    = (fftw_complex *) fftw_malloc(fws->n_f2 * sizeof(fftw_complex));
     fws->Ew0_f     = (fftw_complex *) fftw_malloc(fws->n_f2 * sizeof(fftw_complex));
@@ -204,6 +213,7 @@ static void fft_ws_free(pywfs_cal_fft_t *fws)
     free(fws->mfoc_re_f);
     free(fws->mfoc_im_f);
     free(fws->pg_f);
+    free(fws->i_bg_f);
     free(fws->i_inc_f);
     memset(fws, 0, sizeof(*fws));
 }
@@ -213,6 +223,7 @@ static void coarse_ws_free(pywfs_cal_coarse_t *cws)
     free(cws->mfoc_re_c);
     free(cws->mfoc_im_c);
     free(cws->pg_c);
+    free(cws->i_bg_c);
     free(cws->i_inc_c);
     memset(cws, 0, sizeof(*cws));
 }
@@ -305,9 +316,11 @@ static int write_cal_fits_bundle(const char                  *outcaldir,
     snprintf(path, sizeof(path), "%s/mfoc_im_f.fits", outcaldir);
     err |= pywfs_cal_save_fits_f32(path, fws->mfoc_im_f, fws->n_f, fws->n_f);
     snprintf(path, sizeof(path), "%s/pg_f.fits", outcaldir);
-    err |= pywfs_cal_save_fits_f32(path, fws->pg_f, fws->n_f, fws->n_f);
+    err |= pywfs_cal_save_fits_f32(path, fws->pg_f, fws->n_cam, fws->n_cam);
+    snprintf(path, sizeof(path), "%s/i_bg_f.fits", outcaldir);
+    err |= pywfs_cal_save_fits_f32(path, fws->i_bg_f, fws->n_cam, fws->n_cam);
     snprintf(path, sizeof(path), "%s/i_inc_f.fits", outcaldir);
-    err |= pywfs_cal_save_fits_f32(path, fws->i_inc_f, fws->n_f, fws->n_f);
+    err |= pywfs_cal_save_fits_f32(path, fws->i_inc_f, fws->n_cam, fws->n_cam);
 
     if (cws->has_coarse)
     {
@@ -321,6 +334,8 @@ static int write_cal_fits_bundle(const char                  *outcaldir,
         err |= pywfs_cal_save_fits_f32(path, cws->mfoc_im_c, cws->n_c, cws->n_c);
         snprintf(path, sizeof(path), "%s/pg_c.fits", outcaldir);
         err |= pywfs_cal_save_fits_f32(path, cws->pg_c, cws->n_c, cws->n_c);
+        snprintf(path, sizeof(path), "%s/i_bg_c.fits", outcaldir);
+        err |= pywfs_cal_save_fits_f32(path, cws->i_bg_c, cws->n_c, cws->n_c);
         snprintf(path, sizeof(path), "%s/i_inc_c.fits", outcaldir);
         err |= pywfs_cal_save_fits_f32(path, cws->i_inc_c, cws->n_c, cws->n_c);
     }
@@ -330,10 +345,17 @@ static int write_cal_fits_bundle(const char                  *outcaldir,
     snprintf(path, sizeof(path), "%s/m2p.fits", outcaldir);
     err |= pywfs_cal_save_fits_f32(path, B_row, n_pup_f, n_mode);
 
-    if (rn->has_rnull && rn->B_null != NULL && rn->Q_dm != NULL && rn->rnull_diag != NULL)
+    if (rn->has_rnull && rn->Q_dm != NULL && rn->rnull_diag != NULL)
     {
         snprintf(path, sizeof(path), "%s/b_null.fits", outcaldir);
-        err |= pywfs_cal_save_fits_f32(path, rn->B_null, n_pup_f, rn->n_null);
+        if (rn->B_null != NULL && rn->n_null > 0)
+        {
+            err |= pywfs_cal_save_fits_f32(path, rn->B_null, n_pup_f, rn->n_null);
+        }
+        else
+        {
+            (void) unlink(path); /* remove any stale b_null.fits when using Q-factorized R_null */
+        }
         snprintf(path, sizeof(path), "%s/q_dm.fits", outcaldir);
         err |= pywfs_cal_save_fits_f32(path, rn->Q_dm, n_pup_f, n_mode);
         snprintf(path, sizeof(path), "%s/rnull_diag.fits", outcaldir);
@@ -380,18 +402,17 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
 
-    /* 1. Load required flat-WF reference wfsref [N x N] and DM control modes [dmx x dmy x M] */
-    int     n_f = 0, ny_f = 0, nz_f = 0;
-    double *wr_full = pywfs_cal_load_array_f64(p_inwfsref, &n_f, &ny_f, &nz_f);
-    if (wr_full == NULL || n_f < 16 || n_f != ny_f || (n_f % 2) != 0)
+    /* 1. Load required flat-WF reference wfsref [N_cam x N_cam] and DM modes [dmx x dmy x M] */
+    int     n_cam = 0, ny_f = 0, nz_f = 0;
+    double *wr_full = pywfs_cal_load_array_f64(p_inwfsref, &n_cam, &ny_f, &nz_f);
+    if (wr_full == NULL || n_cam < 16 || n_cam != ny_f || (n_cam % 2) != 0)
     {
         fprintf(stderr, "[pyWFSfftcal] ERROR: invalid inwfsref '%s' (%dx%d; need even square N>=16)\n",
-                p_inwfsref, n_f, ny_f);
+                p_inwfsref, n_cam, ny_f);
         free(wr_full);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
     }
-    int has_coarse = ((n_f % 4) == 0 && n_f >= 32) ? 1 : 0;
 
     int     dmx = 0, dmy = 0, n_mode = 0;
     double *cm_dm = pywfs_cal_load_array_f64(p_indmmodes, &dmx, &dmy, &n_mode);
@@ -405,9 +426,9 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         return RETURN_FAILURE;
     }
 
-    size_t n_f2  = (size_t) n_f * (size_t) n_f;
-    double wr_sm = 0.0;
-    for (size_t i = 0; i < n_f2; i++)
+    size_t n_cam2 = (size_t) n_cam * (size_t) n_cam;
+    double wr_sm  = 0.0;
+    for (size_t i = 0; i < n_cam2; i++)
     {
         if (wr_full[i] < 0.0) wr_full[i] = 0.0;
         wr_sm += wr_full[i];
@@ -420,15 +441,27 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
     }
-    for (size_t i = 0; i < n_f2; i++) wr_full[i] /= wr_sm;
+    for (size_t i = 0; i < n_cam2; i++) wr_full[i] /= wr_sm;
+
+    /* Load optional entrance pupil before choosing optical oversampling factor osamp */
+    int     pup_nx    = 0, pup_ny = 0, pup_nz = 0;
+    double *pup_in    = pywfs_cal_load_array_f64(p_inpup, &pup_nx, &pup_ny, &pup_nz);
+    int     has_inpup = (pup_in != NULL && pup_nx == pup_ny && pup_nx >= 8) ? 1 : 0;
+    int     osamp     = (p_osamp == 2)
+                            ? 2
+                            : ((p_osamp == 1)
+                                   ? 1
+                                   : ((has_inpup && pup_nx >= n_cam && n_cam <= 192) ? 2 : 1));
+    int     n_f       = osamp * n_cam;
+    int     has_coarse = (osamp == 2) ? 1 : (((n_cam % 4) == 0 && n_cam >= 32) ? 1 : 0);
 
     /* 2. Resolve 4-pupil geometry & separation (explicit, from nomgeom, or auto-detected) */
     double sep_x = 0.0, sep_y = 0.0;
-    resolve_initial_sep(wr_full, n_f, n_f2, &sep_x, &sep_y);
+    resolve_initial_sep(wr_full, n_cam, n_cam2, &sep_x, &sep_y);
 
-    /* 3. Allocate fine (n_wf_f = N/2) and coarse (n_wf_c = N/4) pupils, FFT plans & masks */
+    /* 3. Allocate fine (n_wf_f = n_f/2) and coarse (n_wf_c = n_f/4) pupils, FFT plans & masks */
     pywfs_cal_fft_t fws;
-    fft_ws_init(&fws, n_f);
+    fft_ws_init(&fws, n_cam, osamp);
 
     pywfs_cal_coarse_t cws;
     memset(&cws, 0, sizeof(cws));
@@ -442,9 +475,6 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     double   *pup_f  = (double *) calloc((size_t) n_wf_f * (size_t) n_wf_f, sizeof(double));
     double   *pup_c  = (double *) calloc((size_t) n_wf_c * (size_t) n_wf_c, sizeof(double));
 
-    int     pup_nx    = 0, pup_ny = 0, pup_nz = 0;
-    double *pup_in    = pywfs_cal_load_array_f64(p_inpup, &pup_nx, &pup_ny, &pup_nz);
-    int     has_inpup = (pup_in != NULL && pup_nx == pup_ny && pup_nx >= 8) ? 1 : 0;
     if (has_inpup)
     {
         pywfs_cal_bin_2d_exact(pup_in, pup_nx, pup_f, n_wf_f);
@@ -594,6 +624,8 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         fprintf(fp,
                 "{\n"
                 "  \"unit\": \"cacao-fpsexec-pywfsfftcal\",\n"
+                "  \"n_cam\": %d,\n"
+                "  \"osamp\": %d,\n"
                 "  \"n_fft_f\": %d,\n"
                 "  \"n_wf_f\": %d,\n"
                 "  \"n_pup_f\": %d,\n"
@@ -627,11 +659,11 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                 "  \"n_fish_blk\": %d,\n"
                 "  \"calib_sec\": %.3f\n"
                 "}\n",
-                n_f, n_wf_f, n_pup_f, cws.n_c, n_wf_c, n_pup_c, n_mode, n_isl_f, p_lambda_um, dmx,
-                dmy, p_dm_diam, p_if_coupling, p_plate_k2, p_plate_k4, sep_x, sep_y, p_fstop_frac,
-                corr_flat_f, cws.corr_flat_c, g_min, g_med, g_max, p_null_islands ? n_isl_f : 0,
-                rn.has_rnull, rn.n_null, rn.rnull_err, rn.rnull_nullity, rn.cond_h_dm, rn.min_h_dm,
-                rn.n_fish_blk, dt_s);
+                n_cam, osamp, n_f, n_wf_f, n_pup_f, cws.n_c, n_wf_c, n_pup_c, n_mode, n_isl_f,
+                p_lambda_um, dmx, dmy, p_dm_diam, p_if_coupling, p_plate_k2, p_plate_k4, sep_x,
+                sep_y, p_fstop_frac, corr_flat_f, cws.corr_flat_c, g_min, g_med, g_max,
+                p_null_islands ? n_isl_f : 0, rn.has_rnull, rn.n_null, rn.rnull_err,
+                rn.rnull_nullity, rn.cond_h_dm, rn.min_h_dm, rn.n_fish_blk, dt_s);
         fclose(fp);
     }
 
@@ -654,11 +686,11 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         fpsresync_modvar_to_fps(dcfpsptr, dcfpsbindings, dcfpsnbindings);
     }
 
-    printf("[pyWFSfftcal] Calibrated in %.2fs: N=%d/%d, n_pup=%d, islands=%d, M=%d, "
-           "rnull=%d(K=%d,derr=%.1e,null=%.1e), sep=(%.4f,%.4f), flat_corr=%.5f, "
+    printf("[pyWFSfftcal] Calibrated in %.2fs: N=%d/%d (cam=%d,osamp=%d), n_pup=%d, islands=%d, "
+           "M=%d, rnull=%d(K=%d,derr=%.1e,null=%.1e), sep=(%.4f,%.4f), flat_corr=%.5f, "
            "g_cal=%.3f..%.3f -> %s\n",
-           dt_s, n_f, cws.n_c, n_pup_f, n_isl_f, n_mode, rn.has_rnull, rn.n_null, rn.rnull_err,
-           rn.rnull_nullity, sep_x, sep_y, corr_flat_f, g_min, g_max, p_outcaldir);
+           dt_s, n_f, cws.n_c, n_cam, osamp, n_pup_f, n_isl_f, n_mode, rn.has_rnull, rn.n_null,
+           rn.rnull_err, rn.rnull_nullity, sep_x, sep_y, corr_flat_f, g_min, g_max, p_outcaldir);
 
     pywfs_cal_rnull_free(&rn);
     coarse_ws_free(&cws);
