@@ -49,6 +49,8 @@ static char     p_outfishdiag[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_outfishblk[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char     p_outphi[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_outamp[FUNCTION_PARAMETER_STRMAXLEN]     = "";
+static char     p_outres[FUNCTION_PARAMETER_STRMAXLEN]     = "";
+static char     p_inresmask[FUNCTION_PARAMETER_STRMAXLEN]  = "";
 static char     p_indm[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char     p_inpf[FUNCTION_PARAMETER_STRMAXLEN]       = "";
 static char     p_inpfstat[FUNCTION_PARAMETER_STRMAXLEN]   = "";
@@ -89,6 +91,8 @@ static float    p_chi2_cold_thr     = 2.5f;
 static int64_t  p_pub_phi           = 0;
 static int64_t  p_solve_amp         = 0;
 static int64_t  p_pub_amp           = 0;
+static int64_t  p_pub_res           = 0;
+static int64_t  p_res_fresh_fwd     = 0;
 static int64_t  p_use_alpha         = 1;
 static int64_t  p_flux_conserve     = 1;
 static float    p_alpha_ema         = 0.04f;
@@ -143,6 +147,10 @@ static float    o_fish_og_med  = 1.0f;
       "optional 2D reconstructed pupil phase stream [rad]")                                      \
     X(".outamp", p_outamp, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "optional 2D reconstructed pupil beam amplitude stream (A0*exp(chi))")                     \
+    X(".outres", p_outres, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "optional 2D signed normalized monochromatic WFS residual stream (Y_norm - I_hat_norm)")   \
+    X(".inresmask", p_inresmask, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
+      "optional WFS detector mask stream (e.g. aol1_wfsmask) for outres normalization")          \
     X(".indm", p_indm, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
       "optional DM modal stream (aolN_modevalDM) for PSOL hot-start")                            \
     X(".inpf", p_inpf, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
@@ -239,6 +247,12 @@ static float    o_fish_og_med  = 1.0f;
       "jointly solve pupil beam amplitude/scintillation chi alongside phase")                    \
     X(".pub_amp", &p_pub_amp, FPTYPE_ONOFF, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "publish 2D outamp stream")     \
+    X(".pub_res", &p_pub_res, FPTYPE_ONOFF, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "publish 2D signed monochromatic residual outres stream (after modevalWFS)")               \
+    X(".res_fresh_fwd", &p_res_fresh_fwd, FPTYPE_ONOFF, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "recompute exact post-solve forward FFT for outres (OFF=0 extra FFTs in RTI mode)")        \
     X(".use_alpha", &p_use_alpha, FPTYPE_ONOFF, 0,                                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "jointly fit incoherent super-Nyquist halo alpha (restores HF OG & eliminates bias)")      \
@@ -843,9 +857,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         free(m2p_all);
     }
 
-    /* Optional 2D phase and beam amplitude streams */
-    IMGID img_phi = { .ID = -1 };
-    IMGID img_amp = { .ID = -1 };
+    /* Optional 2D phase, beam amplitude, and monochromatic residual streams */
+    IMGID img_phi     = { .ID = -1 };
+    IMGID img_amp     = { .ID = -1 };
+    IMGID img_res     = { .ID = -1 };
+    IMGID img_resmask = { .ID = -1 };
     if (p_outphi[0] != '\0')
     {
         img_phi = stream_connect_create_2Df32(p_outphi, (uint32_t) ctx.fine.n_wf,
@@ -856,6 +872,12 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         img_amp = stream_connect_create_2Df32(p_outamp, (uint32_t) ctx.fine.n_wf,
                                               (uint32_t) ctx.fine.n_wf);
     }
+    if (p_outres[0] != '\0')
+    {
+        img_res = stream_connect_create_2Df32(p_outres, (uint32_t) ctx.fine.N_cam,
+                                              (uint32_t) ctx.fine.N_cam);
+    }
+    (void) pywfs_try_attach_shm(p_inresmask, &img_resmask, dcimg, dcnimg);
 
     /* Optional DM / EOF / modal-ZPO streams (attach via SHM if already present) */
     IMGID img_dm     = { .ID = -1 };
@@ -884,6 +906,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                                                         sizeof(float));
     float *amp_2d   = (float *) pywfs_aligned_calloc((size_t) ctx.fine.n_wf * (size_t) ctx.fine.n_wf,
                                                      sizeof(float));
+    float *res_2d   = (img_res.ID != -1)
+                          ? (float *) pywfs_aligned_calloc(
+                                (size_t) ctx.fine.N_cam * (size_t) ctx.fine.N_cam, sizeof(float))
+                          : NULL;
 
     o_nframes     = 0u;
     o_n_cold      = 0u;
@@ -946,6 +972,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             if (img_mzpo.ID == -1 && p_inmzpo[0] != '\0')
             {
                 (void) pywfs_try_attach_shm(p_inmzpo, &img_mzpo, dcimg, dcnimg);
+            }
+            if (img_resmask.ID == -1 && p_inresmask[0] != '\0')
+            {
+                (void) pywfs_try_attach_shm(p_inresmask, &img_resmask, dcimg, dcnimg);
             }
         }
 
@@ -1126,6 +1156,21 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             processinfo_update_output_stream(processinfo, img_amp.im, img_wfs.im);
         }
 
+        /* Optional 2D signed normalized monochromatic WFS residual (runs AFTER modevalWFS!) */
+        if (p_pub_res && img_res.ID != -1 && res_2d != NULL)
+        {
+            const float *rmask =
+                (img_resmask.ID != -1 && img_resmask.md->datatype == _DATATYPE_FLOAT &&
+                 (size_t) img_resmask.md->nelement >= npix)
+                    ? img_resmask.im->array.F
+                    : NULL;
+            pywfs_fft_compute_residual_2d(&ctx, wfs_copy, rmask, (int) p_res_fresh_fwd,
+                                          (int) p_use_alpha, (int) p_solve_amp, p_ron_e, res_2d);
+            img_res.md->write = 1;
+            memcpy(img_res.im->array.F, res_2d, npix * sizeof(float));
+            processinfo_update_output_stream(processinfo, img_res.im, img_wfs.im);
+        }
+
         o_nframes++;
         if (stats.used_cold)
         {
@@ -1206,6 +1251,7 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     free(fishblk_buf);
     free(phi_2d);
     free(amp_2d);
+    free(res_2d);
     pywfs_dict_free(&dict);
     ctx.dict = NULL;
     pywfs_ctx_free(&ctx);

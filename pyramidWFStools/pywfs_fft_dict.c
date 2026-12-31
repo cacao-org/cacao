@@ -417,8 +417,10 @@ int pywfs_dict_query_warmstart(
     if (nth_knn < 1) nth_knn = 1;
     if (nth_knn > ctx->pool.nthreads) nth_knn = ctx->pool.nthreads;
     if (nth_knn > 8) nth_knn = 8;
-    if (!dict->is_exact_fast || dict->n_dict < 2048)
+    if (!dict->is_exact_fast || dict->n_dict <= 16384)
     {
+        /* Single-thread AVX-512/AVX2 exact scan takes ~10-20 us for N<=16k and avoids
+         * multi-process worker-pool wakeup/futex contention under full AO load. */
         nth_knn = 1;
     }
 

@@ -1176,45 +1176,56 @@ void pywfs_fft_solve_frame_ex(
             lam_c = (use_rnull ? 8.0f : (cfg->lam_lap * 3.5f)) * fscale_c;
             ron_c = coarse_bin2 ? (2.0f * cfg->ron_e) : cfg->ron_e;
 
-            /* Optional in-process libgric dictionary warm-start + OOD-safe coarse-chi2 gate */
+            /* Optional in-process libgric dictionary warm-start + zero-FFT c2_zero pre-gate.
+             * Compute c2_zero FIRST (zero FFTs via I_coh0_col, ~1 us): in hotstart_mode=0, skip
+             * the dictionary completely on quiet linear-basin frames (e.g. testOL pokes / flat WF)
+             * so small-signal calibration & quiet closed-loop incur 0 us overhead and 0 bias. */
             pywfs_dict_t *dict_p = (pywfs_dict_t *) ctx->dict;
             if (cfg->use_dict && dict_p != NULL && dict_p->active)
             {
-                if (pywfs_dict_query_warmstart(dict_p, ctx, Y_fine_2d, nth, cfg->dict_k,
+                const float ron_c2 = ron_c * ron_c;
+                ctx->coarse.ep_use_chi = 0;
+
+                float c2_zero;
+                if (ctx->coarse.has_i_coh0)
+                {
+                    const int    n_soa = ctx->coarse.n_strips * ctx->coarse.N * 16;
+                    const float  fc0   = flux_c * (1.0f - alpha_c);
+                    const float  fi0   = flux_c * alpha_c;
+                    const float *ic0   = ctx->coarse.I_coh0_col;
+                    const float *iinc0 = ctx->coarse.i_inc_col;
+                    const float *ibg0  = ctx->coarse.i_bg_col;
+                    for (int p = 0; p < n_soa; p++)
+                    {
+                        float ih = fc0 * ic0[p];
+                        if (ctx->coarse.has_i_inc) ih += fi0 * iinc0[p];
+                        if (ctx->coarse.has_i_bg) ih += flux_c * ibg0[p];
+                        ctx->coarse.I_hat[p] = ih;
+                    }
+                    c2_zero = pywfs_level_compute_chi2(&ctx->coarse, ron_c2, 0.25f);
+                }
+                else
+                {
+                    memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
+                    pywfs_level_build_ep(&ctx->coarse);
+                    pywfs_level_run_prop(&ctx->pool, nth_c, &ctx->coarse, 0, flux_c, alpha_c,
+                                         ron_c2, 0.25f, NULL, NULL);
+                    c2_zero = pywfs_level_compute_chi2(&ctx->coarse, ron_c2, 0.25f);
+                }
+
+                const float i_bar_c =
+                    flux_c / (float) ((ctx->coarse.N_cam > 0)
+                                          ? ((size_t) ctx->coarse.N_cam * (size_t) ctx->coarse.N_cam)
+                                          : 1u);
+                const float c2_dict_entry = 1.0f + 1.2f * (1.0f + 0.25f * i_bar_c);
+                const int   allow_dict    = (cfg->hotstart_mode != 0) ||
+                                            (isfinite(c2_zero) && c2_zero > c2_dict_entry);
+
+                if (allow_dict &&
+                    pywfs_dict_query_warmstart(dict_p, ctx, Y_fine_2d, nth, cfg->dict_k,
                                                cfg->dict_max_dist, ctx->coarse.d_vec, &dict_dist1,
                                                &dict_dt_us))
                 {
-                    const float ron_c2 = ron_c * ron_c;
-                    ctx->coarse.ep_use_chi = 0;
-
-                    /* Baseline coarse chi2 at phi = 0 (zero-FFT via precomputed I_coh0_col!) */
-                    float c2_zero;
-                    if (ctx->coarse.has_i_coh0)
-                    {
-                        const int    n_soa = ctx->coarse.n_strips * ctx->coarse.N * 16;
-                        const float  fc0   = flux_c * (1.0f - alpha_c);
-                        const float  fi0   = flux_c * alpha_c;
-                        const float *ic0   = ctx->coarse.I_coh0_col;
-                        const float *iinc0 = ctx->coarse.i_inc_col;
-                        const float *ibg0  = ctx->coarse.i_bg_col;
-                        for (int p = 0; p < n_soa; p++)
-                        {
-                            float ih = fc0 * ic0[p];
-                            if (ctx->coarse.has_i_inc) ih += fi0 * iinc0[p];
-                            if (ctx->coarse.has_i_bg) ih += flux_c * ibg0[p];
-                            ctx->coarse.I_hat[p] = ih;
-                        }
-                        c2_zero = pywfs_level_compute_chi2(&ctx->coarse, ron_c2, 0.25f);
-                    }
-                    else
-                    {
-                        memset(ctx->coarse.phi, 0, (size_t) ctx->coarse.n_pup_pad * sizeof(float));
-                        pywfs_level_build_ep(&ctx->coarse);
-                        pywfs_level_run_prop(&ctx->pool, nth_c, &ctx->coarse, 0, flux_c, alpha_c,
-                                             ron_c2, 0.25f, NULL, NULL);
-                        c2_zero = pywfs_level_compute_chi2(&ctx->coarse, ron_c2, 0.25f);
-                    }
-
                     /* Candidate coarse chi2 at phi_dict_c (leaves Ep & I_hat ready for reuse!) */
                     memcpy(ctx->coarse.phi, ctx->coarse.d_vec,
                            (size_t) ctx->coarse.n_pup_pad * sizeof(float));
@@ -1241,7 +1252,7 @@ void pywfs_fft_solve_frame_ex(
                     }
                     float c2_dict = pywfs_level_compute_chi2(&ctx->coarse, ron_c2, 0.25f);
 
-                    if (isfinite(c2_dict) && c2_dict < 0.95f * c2_zero)
+                    if (isfinite(c2_dict) && c2_dict < 0.80f * c2_zero)
                     {
                         used_dict   = 1;
                         reuse_c_fwd = cand_reuse;
@@ -1287,11 +1298,34 @@ void pywfs_fft_solve_frame_ex(
                                  skip_amp0, lam_lap_amp, lam_l2_amp);
         }
 
-        /* Monotonic safety fallback: if WarmMG ended with high chi2, run full Cold TURBO and
-         * keep whichever solution achieved lower reduced chi2. */
-        float c2_warm_rescue = 1.0f + 3.0f * (1.0f + 0.55f * i_bar_sol);
-        if (used_dict && ctx->has_coarse && chi2_final > c2_warm_rescue &&
-            (n_gn_c_eff < cfg->n_gn_c || n_gn_f_eff < cfg->n_gn_f_cold))
+        /* Adaptive fine-GN polish: if WarmMG stopped early (n_gn_f_warm < n_gn_f_cold) before
+         * high-order fine modes converged, continue directly in the WarmMG basin before considering
+         * a full Cold TURBO restart. Preserves 4-island petal recovery AND full closed-loop Strehl. */
+        if (used_dict && n_gn_f_eff < cfg->n_gn_f_cold && chi2_final > 1.25f)
+        {
+            int n_extra = cfg->n_gn_f_cold - n_gn_f_eff;
+            if (use_rnull)
+            {
+                pywfs_rnull_solve_ex(&ctx->pool, nth_fft, nth, cfg->gemv_prec, &ctx->fine,
+                                     &ctx->rnull, flux_sol, cfg->ron_e, lam_null, lam_l2_rnull,
+                                     lam_mod_ptr, n_extra, cfg->n_cg_f_cold, 0, cfg->use_alpha,
+                                     instant_alpha, &alpha_cur, &chi2_final, solve_amp, 0,
+                                     lam_lap_amp, lam_l2_amp);
+            }
+            else
+            {
+                pywfs_level_solve_ex(&ctx->pool, nth_fft, &ctx->fine, flux_sol, cfg->ron_e,
+                                     cfg->lam_lap, lam_l2_lap, n_extra, cfg->n_cg_f_cold, 0,
+                                     cfg->use_alpha, instant_alpha, &alpha_cur, &chi2_final,
+                                     solve_amp, 0, lam_lap_amp, lam_l2_amp);
+            }
+            n_gn_f_eff = cfg->n_gn_f_cold;
+        }
+
+        /* Monotonic safety fallback: if WarmMG still ended with high chi2, run full Cold TURBO
+         * and keep whichever solution achieved lower reduced chi2. */
+        float c2_warm_rescue = 1.0f + 1.5f * (1.0f + 0.35f * i_bar_sol);
+        if (used_dict && ctx->has_coarse && chi2_final > c2_warm_rescue)
         {
             float chi2_warm = chi2_final;
             memcpy(ctx->fine.d_vec, ctx->fine.phi, (size_t) ctx->fine.n_pup_pad * sizeof(float));
@@ -1590,5 +1624,94 @@ void pywfs_fft_solve_frame_ex(
         stats_out->flux_ph     = flux_f;
         stats_out->coh_sr      = 1.0f - alpha_cur;
         stats_out->recgain_med = rg_med;
+    }
+}
+
+void pywfs_fft_compute_residual_2d(
+    pywfs_fft_ctx_t *ctx,
+    const float     *Y_fine_2d,
+    const float     *mask_2d,
+    int              fresh_fwd,
+    int              use_alpha,
+    int              solve_amp,
+    float            ron_e,
+    float           *out_res_2d)
+{
+    if (ctx == NULL || Y_fine_2d == NULL || out_res_2d == NULL)
+    {
+        return;
+    }
+
+    if (fresh_fwd)
+    {
+        int nth_fft = ctx->pool.nthreads;
+        if (nth_fft > ctx->fine.n_strips) nth_fft = ctx->fine.n_strips;
+        if (nth_fft < 1) nth_fft = 1;
+        float alpha_r = (use_alpha && ctx->fine.has_i_inc) ? ctx->alpha_ema : 0.0f;
+        ctx->fine.ep_use_chi = solve_amp ? 1 : 0;
+        pywfs_level_build_ep(&ctx->fine);
+        pywfs_level_run_prop(&ctx->pool, nth_fft, &ctx->fine, 0, 1.0f, alpha_r, ron_e * ron_e,
+                             0.25f, NULL, NULL);
+    }
+
+    const size_t npix = (size_t) ctx->fine.N_cam * (size_t) ctx->fine.N_cam;
+    pywfs_level_unpack_ihat_2d(&ctx->fine, out_res_2d);
+
+    /* Keep Y strictly signed (NO max(Y, 0) pixel clamping!) to avoid RON rectification loss in
+     * dark spider troughs; mask both sums identically to acquireWFSim's aol1_imWFS2 normalization. */
+    double sum_y = 0.0;
+    double sum_i = 0.0;
+    if (mask_2d != NULL)
+    {
+        for (size_t i = 0; i < npix; i++)
+        {
+            float m = mask_2d[i];
+            if (m > 0.0f)
+            {
+                float yv = isfinite(Y_fine_2d[i]) ? Y_fine_2d[i] : 0.0f;
+                float iv = (isfinite(out_res_2d[i]) && out_res_2d[i] > 0.0f) ? out_res_2d[i] : 0.0f;
+                sum_y += (double) (m * yv);
+                sum_i += (double) (m * iv);
+            }
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < npix; i++)
+        {
+            float yv = isfinite(Y_fine_2d[i]) ? Y_fine_2d[i] : 0.0f;
+            float iv = (isfinite(out_res_2d[i]) && out_res_2d[i] > 0.0f) ? out_res_2d[i] : 0.0f;
+            sum_y += (double) yv;
+            sum_i += (double) iv;
+        }
+    }
+
+    const double inv_y = (sum_y > 1e-12) ? (1.0 / sum_y) : 0.0;
+    const double inv_i = (sum_i > 1e-12) ? (1.0 / sum_i) : 0.0;
+    if (mask_2d != NULL)
+    {
+        for (size_t i = 0; i < npix; i++)
+        {
+            float m = mask_2d[i];
+            if (m > 0.0f)
+            {
+                float yv = isfinite(Y_fine_2d[i]) ? Y_fine_2d[i] : 0.0f;
+                float iv = (isfinite(out_res_2d[i]) && out_res_2d[i] > 0.0f) ? out_res_2d[i] : 0.0f;
+                out_res_2d[i] = (float) ((double) m * ((double) yv * inv_y - (double) iv * inv_i));
+            }
+            else
+            {
+                out_res_2d[i] = 0.0f;
+            }
+        }
+    }
+    else
+    {
+        for (size_t i = 0; i < npix; i++)
+        {
+            float yv = isfinite(Y_fine_2d[i]) ? Y_fine_2d[i] : 0.0f;
+            float iv = (isfinite(out_res_2d[i]) && out_res_2d[i] > 0.0f) ? out_res_2d[i] : 0.0f;
+            out_res_2d[i] = (float) ((double) yv * inv_y - (double) iv * inv_i);
+        }
     }
 }

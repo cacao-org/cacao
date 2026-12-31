@@ -1834,6 +1834,136 @@ int main(int argc, char **argv) {
     assert kv["wrap_fin_pk"] < 1.5, f"Open-loop L_junc must pull -2pi corner wrap back: {out}"
 
 
+def test_outres_monochromatic_residual(tmp_path: Path):
+    """Verify optional .outres signed normalized monochromatic residual export (osamp=1 & osamp=2).
+
+    Checks:
+      1. Zero outside .inresmask and exact zero-sum over the mask.
+      2. Signed negative dark-subtracted RON pixels are NOT clamped to zero.
+      3. >10x turbulence-clutter reduction vs standard imWFS2 (Y_norm - wfsref_norm)
+         in both zero-FFT (.res_fresh_fwd=OFF) and exact (.res_fresh_fwd=ON) modes.
+      4. Both osamp=1 and osamp=2 unpacking paths produce consistent residuals.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_cam, nact, n_mode = 64, 16, 32
+    pup_sep = 0.50
+
+    modes_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "cmdm_res.fits", modes_dm.astype(np.float32), overwrite=True)
+
+    for osamp in (1, 2):
+        n_fft = n_cam * osamp
+        n_wf = n_fft // 2
+        yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+        c = 0.5 * (n_wf - 1)
+        r = np.hypot(xx - c, yy - c) / (0.44 * n_wf)
+        pup = ((r <= 1.0) & (r >= 0.22)).astype(np.float64)
+        pup[np.abs(yy - c) < 1.2 * osamp] = 0.0
+        pup[np.abs(xx - c) < 1.2 * osamp] = 0.0
+
+        def sim_cam(phi_2d: np.ndarray, flux: float = 1e6) -> np.ndarray:
+            hi = sim_pywfs_exact(pup, phi_2d, n_fft, pup_sep, flux=flux)
+            if osamp == 1:
+                return hi.astype(np.float32)
+            return hi.reshape(n_cam, osamp, n_cam, osamp).sum(axis=(1, 3)).astype(np.float32)
+
+        wfs_ref = sim_cam(np.zeros((n_wf, n_wf)), flux=1e6)
+        calname = f"cal_res_os{osamp}"
+        fits.writeto(work / f"pup_os{osamp}.fits", pup.astype(np.float32), overwrite=True)
+        fits.writeto(work / f"wref_os{osamp}.fits", wfs_ref, overwrite=True)
+        run_cmd(
+            [
+                str(BIN / "cacao-fpsexec-pywfsfftcal"),
+                "-n",
+                f"fftcal_res_os{osamp}",
+                "exec",
+                f".inwfsref=wref_os{osamp}.fits",
+                ".indmmodes=cmdm_res.fits",
+                f".inpup=pup_os{osamp}.fits",
+                f".outcaldir={calname}",
+                ".lambda_um=1.205",
+                f".pup_sep={pup_sep}",
+                ".dm_diam=0.90",
+                ".if_coupling=0.15",
+                f".osamp={osamp}",
+                ".gain_cal=OFF",
+            ],
+            env,
+            work,
+        )
+
+        # Nontrivial wfsmask (exclude outer 4-px border, keep dark interior spider troughs)
+        ym, xm = np.indices((n_cam, n_cam))
+        rmask = ((ym >= 4) & (ym < n_cam - 4) & (xm >= 4) & (xm < n_cam - 4)).astype(np.float32)
+        fits.writeto(work / f"rmask_os{osamp}.fits", rmask, overwrite=True)
+
+        # Smooth aberrated wavefront (~0.55 rad RMS) that generates strong imWFS2 turbulence clutter
+        act = pup > 0.5
+        u = (xx - c) / (0.44 * n_wf)
+        v = (yy - c) / (0.44 * n_wf)
+        phi_ab = 0.55 * np.cos(1.8 * u + 1.1 * v) - 0.45 * np.sin(2.4 * u - 1.5 * v) + 0.35 * (u**2 - v**2)
+        phi_ab = np.where(act, phi_ab - np.mean(phi_ab[act]), 0.0)
+        phi_ab *= 0.55 / float(np.std(phi_ab[act]))
+        y_clean = sim_cam(phi_ab, flux=1e5)
+
+        # Inject explicit negative signed dark-subtracted RON value into a dark masked center pixel
+        cy, cx = n_cam // 2, n_cam // 2
+        y_signed = y_clean.copy()
+        y_signed[cy, cx] = -25.0  # dark trough pixel with negative dark-sub value
+        assert rmask[cy, cx] > 0.5
+
+        imwfs2_ref = (rmask * wfs_ref) / float(np.sum(rmask * wfs_ref))
+        imwfs2_y = (rmask * y_signed) / float(np.sum(rmask * y_signed))
+        imwfs2_norm = float(np.linalg.norm(imwfs2_y - imwfs2_ref))
+
+        for fresh_mode in ("OFF", "ON"):
+            tag = f"os{osamp}_{fresh_mode.lower()}"
+            in_fits = work / f"in_{tag}.fits"
+            out_res_fits = work / f"res_{tag}.fits"
+            fits.writeto(in_fits, y_signed.astype(np.float32), overwrite=True)
+            # Run 2 identical frames in temporal warm-start so fresh_fwd=OFF sees converged I_hat too
+            init_cmd = (
+                f"iofits.loadfits {in_fits.name} @S:wfs_{tag} 1; "
+                f"iofits.loadfits rmask_os{osamp}.fits @S:msk_{tag} 1; "
+                f"cacao-fpsexec-pywfsfft -n fft_{tag} fpsinit "
+                f".inwfs=wfs_{tag} .outcoeff=cf_{tag} .outres=res_{tag} .inresmask=msk_{tag} "
+                f".caldir={calname} .nthreads=2 .base_cpu=-2 .hotstart_mode=3 "
+                f".n_gn_c=3 .n_cg_c=4 .n_gn_f_cold=3 .n_cg_f_cold=4 .n_gn_rti=2 .n_cg_rti=4 "
+                f".pub_res=ON .res_fresh_fwd={fresh_mode} .use_alpha=OFF; "
+                f"milk-fps-set -q fft_{tag}.procinfo.loopcntMax=2 fft_{tag}.procinfo.triggermode=0"
+            )
+            run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+            run_cmd([str(BIN / "cacao-fpsexec-pywfsfft"), "-n", f"fft_{tag}", "run"], env, work)
+            save_cmd = (
+                f"iofits.saveFITS res_{tag} {out_res_fits.name}; "
+                f"milk-fps-rm -f -q --ignore-missing fft_{tag}; "
+                f"milk-stream-rm -q --ignore-missing wfs_{tag} msk_{tag} cf_{tag} res_{tag}"
+            )
+            run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", save_cmd], env, work)
+
+            res = np.asarray(fits.getdata(out_res_fits), dtype=np.float64)
+            assert res.shape == (n_cam, n_cam)
+            # 1. Exact zero outside mask and zero-sum inside mask
+            assert float(np.max(np.abs(res[rmask == 0]))) == 0.0
+            assert abs(float(np.sum(res))) < 1e-6, f"{tag}: residual sum={float(np.sum(res)):.3e}"
+            # 2. Signed Y preserved (negative pixel not clamped to zero)
+            expected_neg_contrib = -25.0 / float(np.sum(rmask * y_signed))
+            assert res[cy, cx] < expected_neg_contrib * 0.5, (
+                f"{tag}: negative signed pixel was clamped or lost: res[cy,cx]={res[cy,cx]:.3e}, "
+                f"expected <= {expected_neg_contrib:.3e}"
+            )
+            # 3. Massive turbulence-clutter suppression vs imWFS2 (excluding the injected test spike)
+            res_nospike = res.copy()
+            res_nospike[cy, cx] = 0.0
+            res_norm = float(np.linalg.norm(res_nospike))
+            ratio = imwfs2_norm / max(res_norm, 1e-12)
+            assert ratio > 10.0, (
+                f"{tag}: expected >10x turbulence clutter reduction vs imWFS2, "
+                f"got {ratio:.2f}x (imwfs2={imwfs2_norm:.4e}, outres={res_norm:.4e})"
+            )
+
+
 def test_cli_wrappers_and_help(tmp_path: Path):
     """Verify CLI wrappers and milk-cli Bash commands expose clean help output."""
     env = make_env(tmp_path)

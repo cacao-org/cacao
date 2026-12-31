@@ -505,6 +505,7 @@ static inline void pywfs_level_pack_y(pywfs_fft_level_t *lv, const float *Y_2d, 
 
 float pywfs_level_compute_chi2(const pywfs_fft_level_t *lv, float ron2, float floor_ph);
 float pywfs_level_ihat_sum(const pywfs_fft_level_t *lv);
+void  pywfs_level_unpack_ihat_2d(const pywfs_fft_level_t *lv, float *out_2d);
 
 void pywfs_level_solve_ex(
     pywfs_fft_pool_t  *pool,
@@ -767,5 +768,15 @@ static inline void pywfs_fft_solve_frame(
     pywfs_fft_solve_frame_ex(ctx, Y_fine_2d, dm_modes_cur, pf_modes_cur, pf_stat_cur, cfg,
                              out_mval_wfs, NULL, NULL, stats_out);
 }
+
+void pywfs_fft_compute_residual_2d(
+    pywfs_fft_ctx_t *ctx,
+    const float     *Y_fine_2d,
+    const float     *mask_2d,   /* NULL (all 1s) or [N_cam * N_cam] detector mask (e.g. wfsmask) */
+    int              fresh_fwd, /* 0=reuse existing ctx->fine.I_hat (0 FFTs), 1=fresh post-solve fwd */
+    int              use_alpha,
+    int              solve_amp,
+    float            ron_e,
+    float           *out_res_2d); /* [N_cam * N_cam] signed normalized monochromatic residual */
 
 #endif /* PYWFS_FFT_CORE_H */

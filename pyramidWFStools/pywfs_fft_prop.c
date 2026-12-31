@@ -1806,3 +1806,44 @@ float pywfs_level_ihat_sum(const pywfs_fft_level_t *lv)
 #endif
     return (float) (acc / (double) (lv->osamp * lv->osamp));
 }
+
+/* Unpack predicted detector intensity I_hat from strip-SoA layout into [N_cam x N_cam] row-major */
+void pywfs_level_unpack_ihat_2d(const pywfs_fft_level_t *lv, float *out_2d)
+{
+    const int N  = lv->N;
+    const int Nc = lv->N_cam;
+    const int os = lv->osamp;
+    if (os == 1)
+    {
+        const int S = lv->n_strips;
+        for (int sx = 0; sx < S; sx++)
+        {
+            const int    x0   = sx * 16;
+            const int    xend = (x0 + 16 < Nc) ? 16 : (Nc - x0);
+            const float *base = lv->I_hat + (size_t) sx * (size_t) N * 16u;
+            for (int y = 0; y < Nc; y++)
+            {
+                const float *src = base + (size_t) y * 16u;
+                float       *dst = out_2d + (size_t) y * (size_t) Nc + x0;
+                for (int lx = 0; lx < xend; lx++)
+                {
+                    dst[lx] = src[lx];
+                }
+            }
+        }
+    }
+    else
+    {
+        for (int yc = 0; yc < Nc; yc++)
+        {
+            const int y   = yc * os;
+            float    *dst = out_2d + (size_t) yc * (size_t) Nc;
+            for (int xc = 0; xc < Nc; xc++)
+            {
+                const int x   = xc * os;
+                const int off = ((x >> 4) * N + y) * 16 + (x & 15);
+                dst[xc]       = lv->I_hat[off];
+            }
+        }
+    }
+}
