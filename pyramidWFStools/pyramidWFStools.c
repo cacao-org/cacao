@@ -19,6 +19,9 @@
 static const MILK_RUNNABLE *const runnables[] = { &runnable_pyramidWFStools_pyWFSgridmatch,
                                                   &runnable_pyramidWFStools_pyWFStlm,
                                                   &runnable_pyramidWFStools_pyWFSfft,
-                                                  &runnable_pyramidWFStools_pyWFSfftcal };
+                                                  &runnable_pyramidWFStools_pyWFSfftcal,
+                                                  &runnable_pyramidWFStools_pyWFSdictcal,
+                                                  &runnable_pyramidWFStools_pyWFSpetalcal,
+                                                  &runnable_pyramidWFStools_pyWFSpetal };
 
 MILK_MODULE_RUNNABLES(pyramidWFStools, NULL, runnables);

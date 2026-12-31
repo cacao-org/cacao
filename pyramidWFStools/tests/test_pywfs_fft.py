@@ -1964,11 +1964,207 @@ def test_outres_monochromatic_residual(tmp_path: Path):
             )
 
 
+def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
+    """Verify pupil-agnostic C pywfsdictcal, pywfspetalcal & pywfspetal across 3-, 4-, and 6-island pupils.
+
+    Tests automatic Voronoi spider-edge graph discovery (K=3/4/6, M=3/4/6), zero-sum K-island DM
+    modes, polychromatic Even+Odd matched-filter discrimination, live MILK SHM unwrapping on
+    arbitrary islands (3-island and 6-island ELT-like), and pure-C GRIC dict build on 6 islands.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 96, 48, 16, 24
+    pup_sep = 0.50
+    lam0 = 1.22
+    bw_frac = 0.20
+    chrom_sep = -0.035
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    c = 0.5 * (n_wf - 1)
+    dx, dy = xx - c, yy - c
+    rr = np.hypot(dx, dy) / (0.44 * n_wf)
+    ang = np.arctan2(dy, dx)
+    modes_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "cmdm_k.fits", modes_dm.astype(np.float32), overwrite=True)
+
+    def make_k_spider_pupil(k_arms: int) -> np.ndarray:
+        p = ((rr <= 1.0) & (rr >= 0.24)).astype(np.float64)
+        for j in range(k_arms):
+            th = (j + 0.5) * (2.0 * math.pi / k_arms)
+            # Distance from half-ray at angle th
+            ux, uy = math.cos(th), math.sin(th)
+            proj = dx * ux + dy * uy
+            perp = np.abs(-dx * uy + dy * ux)
+            p[(proj > 0.0) & (perp < 1.45)] = 0.0
+        return p
+
+    def sim_poly_pywfs(pup_2d: np.ndarray, opd_um: np.ndarray) -> np.ndarray:
+        l_lo = lam0 * (1.0 - 0.5 * bw_frac)
+        l_hi = lam0 * (1.0 + 0.5 * bw_frac)
+        dl = (l_hi - l_lo) / 5.0
+        lams = np.array([l_lo + (i + 0.5) * dl for i in range(5)], dtype=np.float64)
+        pad = (n_fft - n_wf) // 2
+        out = np.zeros((n_fft, n_fft), dtype=np.float64)
+        for l in lams:
+            sc = 1.0 + chrom_sep * ((l - lam0) / lam0)
+            mfoc = build_pyr_mask(n_fft, pup_sep * sc, fstop_frac=0.45)
+            E = np.zeros((n_fft, n_fft), dtype=np.complex128)
+            E[pad : pad + n_wf, pad : pad + n_wf] = pup_2d * np.exp(1j * (2.0 * math.pi / l) * opd_um)
+            Ew = np.fft.ifft2(np.fft.fft2(E) * mfoc)
+            out += (Ew.real**2 + Ew.imag**2) / len(lams)
+        return (out * (1e6 / max(float(np.sum(out)), 1e-18))).astype(np.float32)
+
+    wfsmask = np.ones((n_fft, n_fft), dtype=np.float32)
+    fits.writeto(work / "wfsmask_k.fits", wfsmask, overwrite=True)
+
+    for k_isl in (3, 4, 6):
+        pup = make_k_spider_pupil(k_isl)
+        wref = sim_poly_pywfs(pup, np.zeros_like(pup))
+        fits.writeto(work / f"pup_{k_isl}.fits", pup.astype(np.float32), overwrite=True)
+        fits.writeto(work / f"wref_{k_isl}.fits", wref, overwrite=True)
+
+        caldir = work / f"cal_{k_isl}isl"
+        run_cmd(
+            [
+                str(BIN / "cacao-fpsexec-pywfsfftcal"),
+                "-n", f"fftcal_k{k_isl}", "exec",
+                f".inwfsref=wref_{k_isl}.fits",
+                ".indmmodes=cmdm_k.fits",
+                f".inpup=pup_{k_isl}.fits",
+                f".outcaldir={caldir.name}",
+                f".lambda_um={lam0}",
+                f".pup_sep={pup_sep}",
+                ".fstop_frac=0.45",
+                ".dm_diam=0.90",
+                ".if_coupling=0.15",
+                ".gain_cal=OFF",
+            ],
+            env,
+            work,
+        )
+        assert (caldir / "island_id_f.fits").exists()
+        assert (caldir / "island_id_c.fits").exists()
+
+        # Verify pure-C pywfsdictcal on 6-island ELT-style pupil
+        if k_isl == 6:
+            dictdir6 = work / "dict_6isl"
+            run_cmd(
+                [
+                    str(BIN / "cacao-pyrwfs-dictbuild"),
+                    "--caldir", str(caldir),
+                    "--outdir", str(dictdir6),
+                    "--n-petals", "400",
+                    "--n-gusts", "200",
+                    "--bin", "4",
+                    "--pca-dim", "32",
+                    "--maxcl", "64",
+                    "--ncpu", "2",
+                    "--seed", "11",
+                ],
+                env,
+                work,
+            )
+            dmeta = json.loads((dictdir6 / "dict_meta.json").read_text(encoding="utf-8"))
+            assert dmeta["n_islands"] == 6
+            assert dmeta["n_dict"] == 600
+            assert (dictdir6 / "features.bin").exists()
+            assert (dictdir6 / "clusterdat").is_dir()
+
+        # Calibrate generic K-island petal filters via pure-C cacao-pyrwfs-petalcal
+        pcaldir = work / f"pcal_{k_isl}isl"
+        run_cmd(
+            [
+                str(BIN / "cacao-pyrwfs-petalcal"),
+                "--caldir", str(caldir),
+                "--wfsref", str(work / f"wref_{k_isl}.fits"),
+                "--wfsmask", str(work / "wfsmask_k.fits"),
+                "--cm-dm", str(work / "cmdm_k.fits"),
+                "--outdir", str(pcaldir),
+                "--lambda-um", f"{lam0}",
+                "--bw-frac", f"{bw_frac}",
+                "--n-lam", "5",
+                "--chrom-sep", f"{chrom_sep}",
+                "--gopt", "1.0",
+            ],
+            env,
+            work,
+        )
+        pmeta = json.loads((pcaldir / "petal_meta.json").read_text(encoding="utf-8"))
+        assert pmeta["n_islands"] == k_isl, f"Expected K={k_isl} islands, got {pmeta}"
+        assert pmeta["n_edges"] == k_isl, f"Expected M={k_isl} spider edges, got {pmeta}"
+        assert pmeta["wfsref_corr"] > 0.995, f"Low poly wfsref corr for K={k_isl}: {pmeta}"
+        assert 0.85 * lam0 <= pmeta["p_eq_um"] <= 1.15 * lam0
+        assert pmeta["use_sign_recommended"] == 1
+
+        # Verify K-island DM modes are zero-sum across all K islands
+        dm_m = np.asarray(fits.getdata(pcaldir / "petal_dm_modes.fits"), dtype=np.float64)
+        assert dm_m.shape == (k_isl, nact, nact)
+        assert float(np.max(np.abs(dm_m.sum(axis=0)))) < 1e-5
+
+        # Verify matched filter response & live SHM pyWFSpetal unwrapper on K=3 and K=6
+        W_all = np.asarray(fits.getdata(pcaldir / "petal_wfs_M.fits"), dtype=np.float64)
+        R_ev = np.asarray(fits.getdata(pcaldir / "petal_resp_ev.fits"), dtype=np.float64)
+        k_ev = int(pmeta["k_ev"])
+        assert W_all.shape == (k_ev + k_isl, n_fft * n_fft)
+        assert R_ev.shape == (k_ev, k_isl)
+
+        vor = np.asarray(fits.getdata(pcaldir / "petal_voronoi.fits"), dtype=np.uint8)
+        ref_n = wref.astype(np.float64) / float(np.sum(wref))
+        p_eq = float(pmeta["p_eq_um"])
+
+        # Probe target island p_tgt with +1 p_eq and -1 p_eq wraps
+        p_tgt = k_isl - 1
+        for sign_w in (+1, -1):
+            opd_w = np.where(vor == (p_tgt + 1), sign_w * p_eq, 0.0)
+            i_w = sim_poly_pywfs(pup, opd_w).astype(np.float64)
+            imwfs2 = (i_w / float(np.sum(i_w)) - ref_n).astype(np.float32)
+
+            proj = W_all @ imwfs2.ravel()
+            ev_v = proj[:k_ev]
+            sg_v = proj[k_ev:]
+            a_ev = [(float(R_ev[:, q] @ ev_v) / max(float(R_ev[:, q] @ R_ev[:, q]), 1e-12)) for q in range(k_isl)]
+            assert a_ev[p_tgt] > 0.70, f"K={k_isl} sign={sign_w}: weak a_ev[{p_tgt}]={a_ev}"
+            assert int(np.argmax(a_ev)) == p_tgt, f"K={k_isl} sign={sign_w}: wrong peak island {a_ev}"
+            assert sign_w * sg_v[p_tgt] > 0.70, f"K={k_isl} sign={sign_w}: wrong chromatic sign {sg_v}"
+
+            if k_isl in (3, 6):
+                # Run live cacao-fpsexec-pywfspetal over real MILK SHM for 60 frames
+                tag = f"pet_k{k_isl}_{'p' if sign_w > 0 else 'm'}"
+                fits.writeto(work / f"{tag}_in.fits", imwfs2, overwrite=True)
+                init_cmd = (
+                    f"iofits.loadfits {tag}_in.fits @S:{tag}_wfs 1; "
+                    f"cacao-fpsexec-pywfspetal -n {tag} fpsinit "
+                    f".caldir={pcaldir.name} .inwfs={tag}_wfs .outdm={tag}_dm .outcmd={tag}_cmd "
+                    f".enable=ON .use_sign=1 .alpha=0.10 .min_warmup=25 .settle_fr=5 "
+                    f".th_even=0.60 .th_sign=0.50 .base_alpha=0.0; "
+                    f"milk-fps-set -q {tag}.procinfo.loopcntMax=45 {tag}.procinfo.triggermode=0"
+                )
+                run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+                run_cmd([str(BIN / "cacao-fpsexec-pywfspetal"), "-n", tag, "run"], env, work)
+                save_cmd = (
+                    f"iofits.saveFITS {tag}_cmd {tag}_cmd.fits; "
+                    f"iofits.saveFITS {tag}_dm {tag}_dm.fits; "
+                    f"milk-fps-rm -f -q --ignore-missing {tag}; "
+                    f"milk-stream-rm -q --ignore-missing {tag}_wfs {tag}_dm {tag}_cmd"
+                )
+                run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", save_cmd], env, work)
+                cmd_v = np.asarray(fits.getdata(work / f"{tag}_cmd.fits"), dtype=np.float64).ravel()
+                assert int(round(cmd_v[p_tgt])) == sign_w, (
+                    f"K={k_isl} live pyWFSpetal failed jump: expected w[{p_tgt}]={sign_w}, got cmd={cmd_v}"
+                )
+                assert int(round(cmd_v[k_isl])) >= 1  # n_jumps >= 1
+                dm_out = np.asarray(fits.getdata(work / f"{tag}_dm.fits"), dtype=np.float64)
+                assert np.allclose(dm_out, sign_w * dm_m[p_tgt], atol=1e-4)
+
+
 def test_cli_wrappers_and_help(tmp_path: Path):
     """Verify CLI wrappers and milk-cli Bash commands expose clean help output."""
     env = make_env(tmp_path)
     work = tmp_path / "work"
     for tool in ("cacao-fpsexec-pywfsfftcal", "cacao-fpsexec-pywfsfft",
-                 "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft", "cacao-pyrwfs-dictbuild"):
+                 "cacao-fpsexec-pywfsdictcal", "cacao-fpsexec-pywfspetalcal",
+                 "cacao-fpsexec-pywfspetal",
+                 "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft", "cacao-pyrwfs-dictbuild",
+                 "cacao-pyrwfs-petalcal", "cacao-pyrwfs-petal"):
         out = run_cmd([str(BIN / tool), "-h"], env, work).stdout
         assert len(out.strip()) > 20

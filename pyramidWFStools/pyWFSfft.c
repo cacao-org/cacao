@@ -733,6 +733,21 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     /* Output modal stream aol<N>_modevalWFS [n_mode x 1] */
     IMGID img_out = stream_connect_create_2Df32(p_outcoeff, (uint32_t) ctx.n_mode, 1u);
 
+    /* Optional full uint8 coarse island ID map (supports K > 7 islands in CircIDW) */
+    if (ctx.has_coarse && ctx.coarse.wf_quad != NULL)
+    {
+        char f_islc[FUNCTION_PARAMETER_STRMAXLEN + 64];
+        snprintf(f_islc, sizeof(f_islc), "%s/island_id_c.fits", p_caldir);
+        long     ix = 0, iy = 0;
+        uint8_t *islc = pywfs_load_fits_u8(f_islc, &ix, &iy);
+        if (islc != NULL && ix == ctx.coarse.n_wf && iy == ctx.coarse.n_wf)
+        {
+            memcpy(ctx.coarse.wf_quad, islc,
+                   (size_t) ctx.coarse.n_wf * (size_t) ctx.coarse.n_wf * sizeof(uint8_t));
+        }
+        free(islc);
+    }
+
     /* Optional in-process libgric shock / petal-ambiguity warm-start dictionary */
     pywfs_dict_t dict;
     memset(&dict, 0, sizeof(dict));

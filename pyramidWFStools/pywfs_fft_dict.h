@@ -24,7 +24,7 @@ extern "C" {
 #endif
 
 #define PYWFS_DICT_MAX_K       32
-#define PYWFS_DICT_MAX_ISLANDS 8
+#define PYWFS_DICT_MAX_ISLANDS 64
 
 typedef struct pywfs_dict
 {

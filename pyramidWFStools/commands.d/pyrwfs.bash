@@ -723,3 +723,214 @@ pyrwfs.fft_status() {
     printf '[%s] n=%s cold=%s | chi2_pred=%.2f chi2=%.2f | rms=%.3f rad chi=%.3f | flux=%.0f ph | cohSR=%.3f | dt=%.0f us\n' \
         "${_fps}" "${_n}" "${_nc}" "${_cp}" "${_c2}" "${_rms}" "${_sc}" "${_fl}" "${_sr}" "${_dt}"
 }
+
+# Build a pupil-agnostic libgric shock/petal warm-start dictionary in pure C
+# (cacao-fpsexec-pywfsdictcal). Supports arbitrary K-island pupils (up to 64 islands)
+# and gust-only dictionaries (n_petals=0).
+pyrwfs.dictbuild() {
+    @args 'caldir:str:pyWFSfftcal calibration directory' \
+          'outdir:str:output GRIC dictionary directory' \
+          'n_petals:int=6000:synthetic multi-island petal frames (0 = gust-only)' \
+          'n_gusts:int=2000:synthetic strong von Karman gust frames' \
+          'bin_fac:int=4:spatial binning factor dividing N_cam' \
+          'pca_dim:int=64:PCA descriptor dimensionality' \
+          'maxcl:int=512:max GRIC Pass-1 clusters' \
+          'rlim:float=0.0:GRIC clustering radius (<=0: auto 20th percentile)' \
+          'flux:float=20000.0:simulated WFS flux [ph/frame]' \
+          'ron:float=0.8:simulated WFS readout noise [e-/px]' \
+          'petal_max_rad:float=2.8:max random island piston [rad]' \
+          'gust_lo_rad:float=0.5:min von Karman gust RMS [rad]' \
+          'gust_hi_rad:float=2.5:max von Karman gust RMS [rad]' \
+          'ncpu:int=8:worker threads' \
+          'seed:int=42:deterministic PRNG seed' \
+          'fpsname:str=:optional FPS unit name (default pywfsdictcal-<seq>)' -- "$@"
+
+    local _seq=$((++__PYRWFS_SEQ))
+    local _fps="${fpsname:-pywfsdictcal-${_seq}}"
+    local -a _links=()
+    local _sc _so
+    mkdir -p "${outdir}" || return 1
+    __pyrwfs_short_path _sc "${caldir}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _so "${outdir}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+
+    local _rc=0
+    cacao-fpsexec-pywfsdictcal -n "${_fps}" exec \
+        ".caldir=${_sc}" ".outdir=${_so}" \
+        ".n_petals=${n_petals}" ".n_gusts=${n_gusts}" \
+        ".bin_fac=${bin_fac}" ".pca_dim=${pca_dim}" \
+        ".maxcl=${maxcl}" ".rlim=${rlim}" \
+        ".flux=${flux}" ".ron=${ron}" \
+        ".petal_max_rad=${petal_max_rad}" \
+        ".gust_lo_rad=${gust_lo_rad}" ".gust_hi_rad=${gust_hi_rad}" \
+        ".ncpu=${ncpu}" ".seed=${seed}" || _rc=$?
+    milk-fps-rm -f -q --ignore-missing "${_fps}" >/dev/null 2>&1 || true
+    __pyrwfs_cleanup_links _links
+    return "${_rc}"
+}
+
+# Calibrate generic K-island broadband PyWFS petal-unwrap filters & DM modes in pure C
+# (cacao-fpsexec-pywfspetalcal). Auto-discovers any K-island spider topology (2 <= K <= 32).
+pyrwfs.petalcal() {
+    @args 'caldir:str:pyWFSfftcal calibration directory' \
+          'wfsref:str:flat-WF reference WFS image (FITS path or SHM stream)' \
+          'wfsmask:str:active WFS pixel mask (FITS path or SHM stream)' \
+          'outdir:str=./pywfspetal_cal:output petal calibration directory' \
+          'cm_dm:str=:optional DM1 control mode cube CMmodesDM (FITS or SHM)' \
+          'cm_wfs:str=:optional empirical WFS modal RM cube CMmodesWFS (FITS or SHM)' \
+          'dm2:str=:optional secondary DM mode/shape FITS for Vernier projector' \
+          'lambda_um:float=0.0:central wavelength [um] (<=0: from cal_meta.json)' \
+          'bw_frac:float=0.20:fractional spectral bandwidth' \
+          'n_lam:int=5:spectral wavelength samples' \
+          'teff_k:float=9600.0:stellar effective temperature [K]' \
+          'chrom_sep:float=0.0:prism chromatic separation slope (0=achromatic, -0.031=Subaru NIR)' \
+          'mod_rad:float=0.0:PyWFS modulation radius [l/D]' \
+          'gopt:float=1.0:on-sky optical-gain normalization scale' \
+          'opd_preshaped:bool=0:DM1 uses a static-plate OPD pre-shaper' \
+          'fpsname:str=:optional FPS unit name (default pywfspetalcal-<seq>)' -- "$@"
+
+    local _seq=$((++__PYRWFS_SEQ))
+    local _fps="${fpsname:-pywfspetalcal-${_seq}}"
+    local _opd_s="OFF"
+    (( opd_preshaped )) && _opd_s="ON"
+
+    local -a _links=()
+    local _sc _sw _sm _so _sdm _scw _sd2
+    mkdir -p "${outdir}" || return 1
+    __pyrwfs_short_path _sc "${caldir}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _sw "${wfsref}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _sm "${wfsmask}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+    __pyrwfs_short_path _so "${outdir}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
+
+    local -a _args=(
+        ".caldir=${_sc}"
+        ".inwfsref=${_sw}"
+        ".inwfsmask=${_sm}"
+        ".outdir=${_so}"
+        ".lambda_um=${lambda_um}"
+        ".bw_frac=${bw_frac}"
+        ".n_lam=${n_lam}"
+        ".teff_k=${teff_k}"
+        ".chrom_sep=${chrom_sep}"
+        ".mod_rad=${mod_rad}"
+        ".gopt=${gopt}"
+        ".opd_preshaped=${_opd_s}"
+    )
+    if [[ -n "${cm_dm}" ]]; then
+        __pyrwfs_short_path _sdm "${cm_dm}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".indmmodes=${_sdm}")
+    fi
+    if [[ -n "${cm_wfs}" ]]; then
+        __pyrwfs_short_path _scw "${cm_wfs}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".incmwfs=${_scw}")
+    fi
+    if [[ -n "${dm2}" ]]; then
+        __pyrwfs_short_path _sd2 "${dm2}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".indm2=${_sd2}")
+    fi
+
+    local _rc=0
+    cacao-fpsexec-pywfspetalcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
+    milk-fps-rm -f -q --ignore-missing "${_fps}" >/dev/null 2>&1 || true
+    __pyrwfs_cleanup_links _links
+    return "${_rc}"
+}
+
+# Start generic real-time K-island petal-unwrap & LWE-offload controller (cacao-fpsexec-pywfspetal).
+pyrwfs.petal_start() {
+    @args 'loop:int=1:AO loop index' \
+          'caldir:str=../conf/pywfspetal:pyWFSpetalcal calibration directory' \
+          'inwfs:str=:input WFS residual stream (default aol<loop>_fft_res if present else aol<loop>_imWFS2)' \
+          'outdm:str=:output atomic integer-wave DM channel (default dm0<loop>disp06)' \
+          'outdmoff:str=:optional continuous-DM slow LWE offload channel' \
+          'indmc:str=:optional closed-loop DM stream for LWE offload' \
+          'inv2:str=:optional secondary Vernier stream' \
+          'enable:bool=1:arm petal jumps immediately' \
+          'use_sign:int=1:1=odd chromatic sign, 0=achromatic trial-and-verify' \
+          'use_v2:int=0:0=off, 1=WFS2 Vernier, 2=DM2 Vernier coincidence' \
+          'alpha:float=0.0018:slow EMA smoothing alpha' \
+          'min_warmup:int=900:slow branch warmup frames' \
+          'th_even:float=0.72:slow branch Even match threshold [waves]' \
+          'th_sign:float=0.65:slow branch Odd chromatic sign threshold [waves]' \
+          'base_alpha:float=0.0008:quiescent baseline EMA alpha' \
+          'off_gain:float=0.0:continuous-DM slow LWE offload gain (0=off)' \
+          'fpsname:str=:FPS unit name (default petal-<loop>)' -- "$@"
+
+    local _fps="${fpsname:-petal-${loop}}"
+    local _shmdir="${MILK_SHM_DIR:-/milk/shm}"
+    [[ -d "${_shmdir}" ]] || _shmdir="/dev/shm"
+
+    local _wfs="${inwfs}"
+    if [[ -z "${_wfs}" ]]; then
+        if [[ -e "${_shmdir}/aol${loop}_fft_res.im.shm" ]]; then
+            _wfs="aol${loop}_fft_res"
+        else
+            _wfs="aol${loop}_imWFS2"
+        fi
+    fi
+    local _dm="${outdm:-dm0${loop}disp06}"
+    local _en_s="OFF"
+    (( enable )) && _en_s="ON"
+
+    local _cal="${caldir}"
+    if (( ${#_cal} > 54 )); then
+        local _abs
+        _abs="$(realpath -m "${_cal}")" || return 1
+        _cal="/tmp/pyr_petal_${_fps}"
+        ln -snf "${_abs}" "${_cal}" || return 1
+    fi
+
+    local -a _args=(
+        ".caldir=${_cal}"
+        ".inwfs=${_wfs}"
+        ".outdm=${_dm}"
+        ".outraw=aol${loop}_petal_raw"
+        ".outema=aol${loop}_petal_ema"
+        ".outcmd=aol${loop}_petal_cmd"
+        ".outv2=aol${loop}_petal_v2"
+        ".outoff=aol${loop}_petal_off"
+        ".enable=${_en_s}"
+        ".use_sign=${use_sign}"
+        ".use_v2=${use_v2}"
+        ".alpha=${alpha}"
+        ".min_warmup=${min_warmup}"
+        ".th_even=${th_even}"
+        ".th_sign=${th_sign}"
+        ".base_alpha=${base_alpha}"
+        ".off_gain=${off_gain}"
+    )
+    [[ -n "${outdmoff}" ]] && _args+=(".outdmoff=${outdmoff}")
+    [[ -n "${indmc}" ]]    && _args+=(".indmc=${indmc}")
+    [[ -n "${inv2}" ]]     && _args+=(".inv2=${inv2}")
+
+    cacao-fpsexec-pywfspetal -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    cacao-fpsexec-pywfspetal -n "${_fps}" runstart || return 1
+    declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
+    printf 'pyrwfs.petal_start: running %s on %s -> %s (caldir=%s)\n' \
+        "${_fps}" "${_wfs}" "${_dm}" "${caldir}"
+}
+
+pyrwfs.petal_stop() {
+    @args 'loop:int=1:AO loop index' \
+          'fpsname:str=:FPS unit name (default petal-<loop>)' -- "$@"
+
+    local _fps="${fpsname:-petal-${loop}}"
+    cacao-fpsexec-pywfspetal -n "${_fps}" runstop || return 1
+}
+
+pyrwfs.petal_status() {
+    @args 'loop:int=1:AO loop index' \
+          'fpsname:str=:FPS unit name (default petal-<loop>)' -- "$@"
+
+    local _fps="${fpsname:-petal-${loop}}"
+    local _k _n _nj _nv _na _nr _lp _ld _ev _sg _dt
+    @calc -v _k,_n,_nj,_nv,_na,_nr,_lp,_ld,_ev,_sg,_dt "
+        f.${_fps}.out.n_islands; f.${_fps}.out.nframes;
+        f.${_fps}.out.n_jumps; f.${_fps}.out.n_v2_jumps;
+        f.${_fps}.out.n_aborts; f.${_fps}.out.n_rollbacks;
+        f.${_fps}.out.last_petal; f.${_fps}.out.last_dir;
+        f.${_fps}.out.max_ev; f.${_fps}.out.max_sg; f.${_fps}.out.dt_us
+    " || return 1
+    printf '[%s] K=%s n=%s | jumps=%s (v2=%s) aborts=%s rb=%s | last=(p=%s,d=%+d) | max_ev=%.2f max_sg=%.2f | dt=%.1f us\n' \
+        "${_fps}" "${_k}" "${_n}" "${_nj}" "${_nv}" "${_na}" "${_nr}" \
+        "${_lp}" "${_ld}" "${_ev}" "${_sg}" "${_dt}"
+}

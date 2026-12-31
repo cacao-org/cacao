@@ -215,22 +215,22 @@ int pywfs_dict_load(pywfs_dict_t *dict, const pywfs_fft_ctx_t *ctx, const char *
     free(mat_raw);
 
     /* Build compact coarse-pupil island mapping for Circular/Phasor Island IDW (CircIDW) */
-    int q_map[16];
+    int q_map[256];
     int q_cnt[PYWFS_DICT_MAX_ISLANDS];
-    for (int i = 0; i < 16; i++) q_map[i] = -1;
+    for (int i = 0; i < 256; i++) q_map[i] = -1;
     for (int i = 0; i < PYWFS_DICT_MAX_ISLANDS; i++) q_cnt[i] = 0;
     int n_isl = 0;
 
     for (int p = 0; p < dict->n_pup_c; p++)
     {
         uint8_t raw_q = (ctx->coarse.wf_quad != NULL) ? ctx->coarse.wf_quad[ctx->coarse.pup_yx[p]] : 0u;
-        int     idx   = (raw_q < 16u) ? q_map[raw_q] : -1;
+        int     idx   = q_map[raw_q];
         if (idx < 0)
         {
             if (n_isl < PYWFS_DICT_MAX_ISLANDS)
             {
-                idx = n_isl++;
-                if (raw_q < 16u) q_map[raw_q] = idx;
+                idx          = n_isl++;
+                q_map[raw_q] = idx;
             }
             else
             {

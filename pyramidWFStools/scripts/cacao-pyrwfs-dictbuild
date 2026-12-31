@@ -1,422 +1,119 @@
-#!/usr/bin/env python3
+#!/usr/bin/env bash
 # SPDX-FileCopyrightText: 2026 Olivier Guyon et al
-#
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Build a GRIC k-NN shock / petal-ambiguity warm-start dictionary for cacao-fpsexec-pywfsfft.
+#
+# Thin Bash CLI wrapper around pure-C `cacao-fpsexec-pywfsdictcal` (zero Python dependency).
 
-Reads a calibrated pyWFSfft calibration directory (`caldir`), synthesizes a diverse shock bank
-combining multi-island petal jumps in [-pi, pi] + turbulence and strong Kolmogorov seeing gusts,
-computes flux-normalized Anscombe/Hellinger binned WFS features compressed via PCA, writes a
-native GRIC `.bin` feature file, runs `gric-cluster` to build the Pass-1 cluster/graph index
-(`clusterdat/`), and saves `dict_pca_mean.fits`, `dict_pca_mat.fits`, `dict_phi_c.fits`, and
-`dict_feat.fits` for zero-IPC in-process loading via `libgric` inside `pyWFSfft.c`.
-"""
-from __future__ import annotations
+set -euo pipefail
 
-import argparse
-import json
-import math
-import shutil
-import struct
-import subprocess
-import sys
-import time
-from pathlib import Path
+case "${1-}" in
+    -h1|--help-oneline)
+        echo "build a calibrated libgric k-NN shock/petal warm-start dictionary (cacao-fpsexec-pywfsdictcal)"
+        exit 0
+        ;;
+    -h2|--help-description)
+        echo "Synthesize a pupil-agnostic multi-island petal + seeing-gust shock bank from a pyWFSfft caldir in pure C/AVX-512/LAPACKE, index in-process via libgric, and export dict_*.fits + features.bin + clusterdat/."
+        exit 0
+        ;;
+    -h|--help|-hm|--help-mono)
+        cat <<'EOF'
+Usage: cacao-pyrwfs-dictbuild --caldir <dir> --outdir <dir> [options...]
+   or: cacao-pyrwfs-dictbuild .caldir=<dir> .outdir=<dir> [.key=val ...]
 
-import numpy as np
-from astropy.io import fits
+Options:
+  --caldir <dir>         pyWFSfftcal calibration directory (required)
+  --outdir <dir>         Output dictionary directory (required)
+  --n-petals <n>         Synthetic multi-island petal frames (default: 6000; 0 = gust-only)
+  --n-gusts <n>          Synthetic strong von Karman gust frames (default: 2000)
+  --bin <n>              Spatial binning factor dividing N_cam (default: 4)
+  --pca-dim <n>          PCA descriptor dimensionality (default: 64)
+  --maxcl <n>            Max GRIC Pass-1 clusters (default: 512)
+  --rlim <f>             GRIC clustering radius (<=0: auto 20th percentile)
+  --flux <f>             Simulated WFS flux [ph/frame] (default: 20000)
+  --ron <f>              Simulated WFS readout noise [e-/px] (default: 0.8)
+  --petal-max-rad <f>    Max random island piston [rad] (default: 2.8)
+  --gust-lo-rad <f>      Min von Karman gust RMS [rad] (default: 0.5)
+  --gust-hi-rad <f>      Max von Karman gust RMS [rad] (default: 2.5)
+  --ncpu <n>             Worker threads (default: 8)
+  --seed <n>             Deterministic PRNG seed (default: 42)
+  --fpsname <name>       Optional FPS instance name (default: pywfsdictcal_$$)
+EOF
+        exit 0
+        ;;
+esac
 
+fps_name="pywfsdictcal_$$"
+fps_args=()
 
-GRIC_BIN_MAGIC = b"GRIC"
-GRIC_BIN_VERSION = 1
-GRIC_BIN_TYPE_COORDINATES = 6
-GRIC_BIN_DTYPE_FLOAT32 = 1
-GRIC_BIN_ENDIAN_LITTLE = 1
-GRIC_BIN_FLAG_ROW_MAJOR = 1
+while (( $# > 0 )); do
+    case "$1" in
+        --caldir)         fps_args+=(".caldir=$2"); shift 2 ;;
+        --outdir)         fps_args+=(".outdir=$2"); shift 2 ;;
+        --n-petals)       fps_args+=(".n_petals=$2"); shift 2 ;;
+        --n-gusts)        fps_args+=(".n_gusts=$2"); shift 2 ;;
+        --bin|--bin-fac)  fps_args+=(".bin_fac=$2"); shift 2 ;;
+        --pca-dim)        fps_args+=(".pca_dim=$2"); shift 2 ;;
+        --maxcl)          fps_args+=(".maxcl=$2"); shift 2 ;;
+        --rlim)           fps_args+=(".rlim=$2"); shift 2 ;;
+        --flux)           fps_args+=(".flux=$2"); shift 2 ;;
+        --ron)            fps_args+=(".ron=$2"); shift 2 ;;
+        --petal-max-rad)  fps_args+=(".petal_max_rad=$2"); shift 2 ;;
+        --gust-lo-rad)    fps_args+=(".gust_lo_rad=$2"); shift 2 ;;
+        --gust-hi-rad)    fps_args+=(".gust_hi_rad=$2"); shift 2 ;;
+        --ncpu)           fps_args+=(".ncpu=$2"); shift 2 ;;
+        --seed)           fps_args+=(".seed=$2"); shift 2 ;;
+        --fpsname)        fps_name="$2"; shift 2 ;;
+        --no-gric)        shift ;;
+        .*=*)             fps_args+=("$1"); shift ;;
+        *)
+            echo "[cacao-pyrwfs-dictbuild] Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
+# MILK FPS DIRNAME strings have a 63-char limit: if a path is long, create short relative
+# symlinks inside a temporary working directory so absolute paths of any length work seamlessly.
+tmp_wdir=""
+cleanup_tmp() { if [[ -n "${tmp_wdir}" ]]; then rm -rf "${tmp_wdir}"; fi; }
+trap cleanup_tmp EXIT
 
-def write_gric_bin_f32(path: Path, data: np.ndarray) -> None:
-    """Write a native 64-byte-header GRIC binary float32 matrix [N_frames, D]."""
-    arr = np.ascontiguousarray(data, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError(f"Expected 2D array for GRIC .bin, got shape {arr.shape}")
-    n_frames, ndim = arr.shape
-    header = struct.pack(
-        "<4sBBBBHHIQQQQQQ",
-        GRIC_BIN_MAGIC,
-        GRIC_BIN_VERSION,
-        GRIC_BIN_TYPE_COORDINATES,
-        GRIC_BIN_DTYPE_FLOAT32,
-        GRIC_BIN_ENDIAN_LITTLE,
-        64,
-        2,
-        GRIC_BIN_FLAG_ROW_MAJOR,
-        n_frames * ndim,
-        n_frames * ndim * 4,
-        n_frames,
-        ndim,
-        0,
-        0,
-    )
-    assert len(header) == 64
-    with open(path, "wb") as fp:
-        fp.write(header)
-        fp.write(arr.tobytes())
+norm_args=()
+cal_real=""
+out_real=""
+for a in "${fps_args[@]}"; do
+    case "${a}" in
+        .caldir=*)
+            v="${a#.caldir=}"
+            if (( ${#v} > 55 )); then
+                cal_real="$(realpath -m "${v}")"
+                norm_args+=(".caldir=__cal")
+            else
+                norm_args+=("${a}")
+            fi
+            ;;
+        .outdir=*)
+            v="${a#.outdir=}"
+            if (( ${#v} > 55 )); then
+                out_real="$(realpath -m "${v}")"
+                mkdir -p "${out_real}"
+                norm_args+=(".outdir=__out")
+            else
+                norm_args+=("${a}")
+            fi
+            ;;
+        *)
+            norm_args+=("${a}")
+            ;;
+    esac
+done
 
+if [[ -n "${cal_real}" || -n "${out_real}" ]]; then
+    tmp_wdir="$(mktemp -d "${TMPDIR:-/tmp}/pywfsdict.XXXXXX")"
+    [[ -n "${cal_real}" ]] && ln -sfn "${cal_real}" "${tmp_wdir}/__cal"
+    [[ -n "${out_real}" ]] && ln -sfn "${out_real}" "${tmp_wdir}/__out"
+    cd "${tmp_wdir}"
+fi
 
-def generate_kolmogorov_batch(
-    n_wf: int,
-    pup_mask: np.ndarray,
-    n_frames: int,
-    rms_lo: float,
-    rms_hi: float,
-    rng: np.random.Generator,
-    l0_pix: float = 120.0,
-) -> np.ndarray:
-    """Generate zero-mean Kolmogorov/von-Karman phase screens [n_frames, n_wf, n_wf]."""
-    if n_frames <= 0:
-        return np.zeros((0, n_wf, n_wf), dtype=np.float32)
-    ng = max(64, 1 << (2 * n_wf - 1).bit_length())
-    fy = np.fft.fftfreq(ng)
-    fx = np.fft.fftfreq(ng)
-    f2 = fx[None, :] ** 2 + fy[:, None] ** 2
-    psd_sqrt = (f2 + (1.0 / l0_pix) ** 2) ** (-11.0 / 12.0)
-    psd_sqrt[0, 0] = 0.0
-    pm = pup_mask > 0
-    out = np.empty((n_frames, n_wf, n_wf), dtype=np.float32)
-    for i in range(n_frames):
-        wn = rng.normal(size=(ng, ng)) + 1j * rng.normal(size=(ng, ng))
-        scr = np.fft.ifft2(wn * psd_sqrt).real[:n_wf, :n_wf]
-        v = scr[pm]
-        scr -= float(np.mean(v))
-        sd = float(np.std(scr[pm]))
-        target_rms = float(rng.uniform(rms_lo, rms_hi))
-        if sd > 1e-12:
-            scr *= target_rms / sd
-        out[i] = (scr * pm).astype(np.float32)
-    return out
-
-
-def downsample_phi_island_aware(
-    phi_f: np.ndarray,
-    pup_amp_f: np.ndarray,
-    act_f: np.ndarray,
-    quad_f: np.ndarray,
-    act_c: np.ndarray,
-    quad_c: np.ndarray,
-) -> np.ndarray:
-    """Island-isolated 2x2 downsampling from fine [N, n_wf_f, n_wf_f] -> coarse [N, n_pup_c]."""
-    n_fr, n_wf_f, _ = phi_f.shape
-    n_wf_c = act_c.shape[0]
-    ratio = n_wf_f // n_wf_c
-    cy, cx = np.where(act_c)
-    n_pup_c = len(cy)
-
-    # Precompute per-coarse-pixel gather indices & weights (same-island strict)
-    idx_list = []
-    w_list = []
-    for k in range(n_pup_c):
-        yc, xc = int(cy[k]), int(cx[k])
-        q = int(quad_c[yc, xc])
-        y0, x0 = yc * ratio, xc * ratio
-        a_sub = pup_amp_f[y0 : y0 + ratio, x0 : x0 + ratio]
-        m_act = act_f[y0 : y0 + ratio, x0 : x0 + ratio]
-        q_sub = quad_f[y0 : y0 + ratio, x0 : x0 + ratio]
-        same = m_act & (q_sub == q) & (a_sub > 0.0)
-        if not np.any(same):
-            same = m_act & (a_sub > 0.0)
-        ys, xs = np.where(same)
-        ws = a_sub[ys, xs].astype(np.float64)
-        wsum = float(np.sum(ws))
-        if wsum > 1e-12:
-            ws /= wsum
-        else:
-            ws = np.full(len(ys), 1.0 / max(len(ys), 1), dtype=np.float64)
-        idx_list.append((y0 + ys) * n_wf_f + (x0 + xs))
-        w_list.append(ws.astype(np.float32))
-
-    phi_flat = phi_f.reshape(n_fr, n_wf_f * n_wf_f)
-    out = np.empty((n_fr, n_pup_c), dtype=np.float32)
-    for k in range(n_pup_c):
-        out[:, k] = phi_flat[:, idx_list[k]] @ w_list[k]
-    return out
-
-
-def forward_pywfs_batch(
-    phi_batch: np.ndarray,
-    pup_amp_f: np.ndarray,
-    mfoc_c: np.ndarray,
-    pg_f: np.ndarray,
-    osamp: int,
-    bin_fac: int,
-    flux: float,
-    ron: float,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    """Propagate a batch of fine phase screens to flux-normalized Hellinger binned features."""
-    n_fr, n_wf, _ = phi_batch.shape
-    n_fft = mfoc_c.shape[0]
-    n_cam = n_fft // osamp
-    n_bin = n_cam // bin_fac
-    pad = (n_fft - n_wf) // 2
-
-    feats = np.empty((n_fr, n_bin * n_bin), dtype=np.float32)
-    chunk = 64
-    for i0 in range(0, n_fr, chunk):
-        i1 = min(i0 + chunk, n_fr)
-        m = i1 - i0
-        E = np.zeros((m, n_fft, n_fft), dtype=np.complex64)
-        E[:, pad : pad + n_wf, pad : pad + n_wf] = pup_amp_f[None, :, :] * np.exp(
-            1j * phi_batch[i0:i1]
-        )
-        Ew = np.fft.ifft2(np.fft.fft2(E, axes=(-2, -1)) * mfoc_c[None, :, :], axes=(-2, -1))
-        I = (Ew.real * Ew.real + Ew.imag * Ew.imag).astype(np.float32)
-        if osamp == 2:
-            I = I.reshape(m, n_cam, 2, n_cam, 2).sum(axis=(2, 4))
-        I *= pg_f[None, :, :]
-        fsum = np.maximum(I.sum(axis=(1, 2), keepdims=True), 1e-12)
-        I *= flux / fsum
-        if flux > 0.0 and flux < 1e9:
-            I = rng.poisson(np.maximum(I, 0.0)).astype(np.float32)
-            if ron > 0.0:
-                I += rng.normal(0.0, ron, size=I.shape).astype(np.float32)
-        I = np.maximum(I, 0.0)
-        Ib = I.reshape(m, n_bin, bin_fac, n_bin, bin_fac).sum(axis=(2, 4))
-        bsum = np.maximum(Ib.sum(axis=(1, 2), keepdims=True), 1e-12)
-        feats[i0:i1] = np.sqrt(Ib / bsum).reshape(m, n_bin * n_bin)
-    return feats
-
-
-def run_gric_cluster_index(
-    feat_bin: Path,
-    clusterdat_dir: Path,
-    rlim: float,
-    maxcl: int,
-    ncpu: int,
-    n_frames: int,
-) -> dict:
-    """Invoke `gric-cluster` on features.bin with adaptive rlim retry to guarantee full coverage."""
-    gric_bin = shutil.which("gric-cluster")
-    if gric_bin is None:
-        return {"ran": False, "reason": "gric-cluster not found on PATH"}
-
-    cur_rlim = float(rlim)
-    for attempt in range(6):
-        if clusterdat_dir.exists():
-            shutil.rmtree(clusterdat_dir)
-        cmd = [
-            gric_bin,
-            f"{cur_rlim:.6g}",
-            str(feat_bin),
-            "-outdir",
-            str(clusterdat_dir),
-            "-maxcl",
-            str(maxcl),
-            "-ncpu",
-            str(ncpu),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode != 0:
-            return {"ran": False, "reason": f"gric-cluster rc={proc.returncode}: {proc.stderr[-300:]}"}
-
-        # Verify all frames were clustered (not stopped early at maxcl)
-        stats_f = clusterdat_dir / "stats.txt"
-        n_proc = n_frames
-        if stats_f.exists():
-            for line in stats_f.read_text().splitlines():
-                if line.startswith("STATS_FRAMES"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        n_proc = int(parts[1])
-        if n_proc >= n_frames:
-            return {"ran": True, "rlim": cur_rlim, "attempts": attempt + 1, "frames": n_proc}
-        cur_rlim *= 1.35
-
-    return {"ran": True, "rlim": cur_rlim, "attempts": 6, "frames": n_proc, "warning": "partial"}
-
-
-def print_help_flag(argv: list[str]) -> bool:
-    if len(argv) >= 2:
-        if argv[1] in ("-h1", "--help-oneline"):
-            print("build a calibrated libgric k-NN shock/petal warm-start dictionary for pyWFSfft")
-            return True
-        if argv[1] in ("-h2", "--help-description"):
-            print(
-                "Synthesize a multi-island petal + seeing-gust shock bank from a pyWFSfft caldir, "
-                "fit PCA on flux-normalized Hellinger WFS descriptors, index via gric-cluster, and "
-                "export dict_*.fits + features.bin + clusterdat/ for in-process libgric loading."
-            )
-            return True
-    return False
-
-
-def main() -> int:
-    if print_help_flag(sys.argv):
-        return 0
-
-    ap = argparse.ArgumentParser(
-        prog="cacao-pyrwfs-dictbuild",
-        description="Build a calibrated GRIC k-NN warm-start dictionary for cacao-fpsexec-pywfsfft.",
-    )
-    ap.add_argument("--caldir", required=True, help="Input pyWFSfft calibration directory")
-    ap.add_argument("--outdir", required=True, help="Output dictionary directory")
-    ap.add_argument("--n-petals", type=int, default=6000, help="Petal-jump + turbulence samples")
-    ap.add_argument("--n-gusts", type=int, default=4000, help="Strong Kolmogorov gust samples")
-    ap.add_argument("--bin", dest="bin_fac", type=int, default=4, help="WFS spatial bin factor")
-    ap.add_argument("--pca-dim", type=int, default=64, help="PCA descriptor dimensionality")
-    ap.add_argument("--flux", type=float, default=5e4, help="Synthesis flux [e-/frame] (0=noiseless)")
-    ap.add_argument("--ron", type=float, default=0.5, help="Readout noise [e- RMS]")
-    ap.add_argument("--rlim", type=float, default=0.0, help="gric-cluster rlim (0=auto 25th pct)")
-    ap.add_argument("--maxcl", type=int, default=512, help="gric-cluster max clusters")
-    ap.add_argument("--ncpu", type=int, default=4, help="Threads for gric-cluster")
-    ap.add_argument("--skip-cluster", action="store_true", help="Skip gric-cluster Pass-1 indexing")
-    ap.add_argument("--seed", type=int, default=42, help="Random seed")
-    args = ap.parse_args()
-
-    t0 = time.monotonic()
-    caldir = Path(args.caldir)
-    outdir = Path(args.outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    pup_amp_f = np.asarray(fits.getdata(caldir / "pup_amp_f.fits"), dtype=np.float32)
-    mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
-    mfoc_re = np.asarray(fits.getdata(caldir / "mfoc_re_f.fits"), dtype=np.float32)
-    mfoc_im = np.asarray(fits.getdata(caldir / "mfoc_im_f.fits"), dtype=np.float32)
-    pg_f = np.asarray(fits.getdata(caldir / "pg_f.fits"), dtype=np.float32)
-    mask_c = np.asarray(fits.getdata(caldir / "pup_mask_c.fits"), dtype=np.uint8)
-
-    n_fft = mfoc_re.shape[0]
-    n_cam = pg_f.shape[0]
-    osamp = n_fft // n_cam
-    n_wf_f = pup_amp_f.shape[0]
-    mfoc_c = (mfoc_re + 1j * mfoc_im).astype(np.complex64)
-
-    if n_cam % args.bin_fac != 0:
-        raise ValueError(f"N_cam={n_cam} is not divisible by --bin={args.bin_fac}")
-
-    # Decode pyWFSfft pup_mask bitfield: bit0 = active pixel, bits[2..4] = island ID (1..7)
-    act_f = (mask_f & 1) != 0
-    quad_f = (mask_f >> 2) & 7
-    act_c = (mask_c & 1) != 0
-    quad_c = (mask_c >> 2) & 7
-    islands = [int(q) for q in np.unique(quad_f[act_f]) if q > 0]
-    n_isl = len(islands)
-    rng = np.random.default_rng(args.seed)
-
-    print(
-        f"[dictbuild] caldir={caldir} N_fft={n_fft} N_cam={n_cam} osamp={osamp} "
-        f"islands={n_isl} n_pup_c={int(np.sum(act_c))}"
-    )
-
-    n_pet = args.n_petals if n_isl >= 2 else 0
-    n_gust = args.n_gusts + (args.n_petals if n_isl < 2 else 0)
-    n_tot = n_pet + n_gust
-
-    # 1. Synthesize fine phase bank: (a) multi-island petals + turb, (b) Kolmogorov gusts
-    phi_parts = []
-    if n_pet > 0:
-        phi_pet = generate_kolmogorov_batch(n_wf_f, act_f, n_pet, 0.20, 0.75, rng)
-        isl_masks = [act_f & (quad_f == q) for q in islands]
-        for i in range(n_pet):
-            mode_u = float(rng.random())
-            if mode_u < 0.35:
-                # Single-island petal jump in [-pi, pi]
-                q_pick = int(rng.integers(0, n_isl))
-                phi_pet[i, isl_masks[q_pick]] += float(rng.uniform(-math.pi, math.pi))
-            else:
-                # Full multi-island independent petal jumps in [-pi, pi] (island 0 reference)
-                for q in range(1, n_isl):
-                    phi_pet[i, isl_masks[q]] += float(rng.uniform(-math.pi, math.pi))
-            phi_pet[i, act_f] -= float(np.mean(phi_pet[i, act_f]))
-        phi_parts.append(phi_pet)
-
-    if n_gust > 0:
-        phi_gst = generate_kolmogorov_batch(n_wf_f, act_f, n_gust, 0.50, 2.80, rng)
-        if n_isl >= 2:
-            # Add modest random petal jitter to 30% of gusts for smooth manifold bridging
-            isl_masks = [act_f & (quad_f == q) for q in islands]
-            n_bridge = int(0.30 * n_gust)
-            for i in range(n_bridge):
-                for q in range(1, n_isl):
-                    phi_gst[i, isl_masks[q]] += float(rng.uniform(-1.5, 1.5))
-                phi_gst[i, act_f] -= float(np.mean(phi_gst[i, act_f]))
-        phi_parts.append(phi_gst)
-
-    phi_f = np.concatenate(phi_parts, axis=0)
-    perm = rng.permutation(n_tot)
-    phi_f = phi_f[perm]
-
-    print(f"[dictbuild] Synthesizing {n_tot} WFS frames & island-aware coarse phase targets...")
-    feats_in = forward_pywfs_batch(
-        phi_f, pup_amp_f, mfoc_c, pg_f, osamp, args.bin_fac, args.flux, args.ron, rng
-    )
-    phi_c = downsample_phi_island_aware(phi_f, pup_amp_f, act_f, quad_f, act_c, quad_c)
-    del phi_f
-
-    # 2. Fit PCA on centered flux-normalized Hellinger features
-    d_in = feats_in.shape[1]
-    d_pca = min(args.pca_dim, d_in, n_tot - 1)
-    pca_mean = feats_in.mean(axis=0, dtype=np.float64).astype(np.float32)
-    X_c = (feats_in - pca_mean[None, :]).astype(np.float64)
-    # Covariance SVD (D_in <= 1600 -> < 0.1 s)
-    cov = (X_c.T @ X_c) / max(n_tot - 1, 1)
-    evals, evecs = np.linalg.eigh(cov)
-    order = np.argsort(evals)[::-1]
-    evals = evals[order]
-    pca_mat = evecs[:, order[:d_pca]].T.astype(np.float32)  # [d_pca, d_in]
-    var_exp = float(np.sum(evals[:d_pca]) / max(float(np.sum(evals)), 1e-18))
-    feats_pca = (X_c @ pca_mat.T.astype(np.float64)).astype(np.float32)
-
-    print(f"[dictbuild] PCA-{d_pca} (from D_in={d_in}, bin={args.bin_fac}): variance explained = {var_exp*100:.1f}%")
-
-    # 3. Export FITS bundles + native GRIC .bin
-    fits.writeto(outdir / "dict_pca_mean.fits", pca_mean, overwrite=True)
-    fits.writeto(outdir / "dict_pca_mat.fits", pca_mat, overwrite=True)
-    fits.writeto(outdir / "dict_phi_c.fits", phi_c, overwrite=True)
-    fits.writeto(outdir / "dict_feat.fits", feats_pca, overwrite=True)
-
-    feat_bin = outdir / "features.bin"
-    write_gric_bin_f32(feat_bin, feats_pca)
-
-    # 4. Run gric-cluster to produce Pass-1 clusterdat/ index
-    cl_info: dict = {"ran": False}
-    if not args.skip_cluster:
-        rlim = args.rlim
-        if rlim <= 0.0:
-            # Auto-estimate rlim from pairwise distance distribution on a 500-sample subset
-            sub = feats_pca[: min(500, n_tot)]
-            dmat = np.linalg.norm(sub[:, None, :] - sub[None, :, :], axis=-1)
-            tri = dmat[np.triu_indices(len(sub), k=1)]
-            rlim = float(np.percentile(tri, 20.0))
-        cl_info = run_gric_cluster_index(
-            feat_bin, outdir / "clusterdat", rlim, args.maxcl, args.ncpu, n_tot
-        )
-        print(f"[dictbuild] gric-cluster: {cl_info}")
-
-    dt = time.monotonic() - t0
-    meta = {
-        "caldir": str(caldir.resolve()),
-        "n_dict": n_tot,
-        "n_petals": n_pet,
-        "n_gusts": n_gust,
-        "n_fft": n_fft,
-        "n_cam": n_cam,
-        "osamp": osamp,
-        "bin_fac": args.bin_fac,
-        "d_in": d_in,
-        "d_pca": d_pca,
-        "pca_var_explained": round(var_exp, 5),
-        "n_pup_c": int(phi_c.shape[1]),
-        "n_islands": n_isl,
-        "flux": args.flux,
-        "ron": args.ron,
-        "gric_cluster": cl_info,
-        "build_sec": round(dt, 2),
-    }
-    (outdir / "dict_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-    print(f"[dictbuild] Done in {dt:.1f}s -> {outdir}")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+cacao-fpsexec-pywfsdictcal -n "${fps_name}" exec "${norm_args[@]}"
+milk-fps-rm -f -q --ignore-missing "${fps_name}" >/dev/null 2>&1 || true

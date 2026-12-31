@@ -485,16 +485,18 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     pywfs_cal_refine_sep_and_pupil(&fws, wr_full, has_inpup, has_coarse, p_pup_sep, p_fstop_frac,
                                    &sep_x, &sep_y, pup_f, pup_c, n_wf_c);
 
-    uint8_t *mask_f  = (uint8_t *) calloc((size_t) n_wf_f * (size_t) n_wf_f, sizeof(uint8_t));
-    uint8_t *mask_c  = (uint8_t *) calloc((size_t) n_wf_c * (size_t) n_wf_c, sizeof(uint8_t));
-    int      n_pup_f = 0;
-    int      n_pup_c = 0;
-    int      n_isl_f =
-        pywfs_cal_build_pup_mask_generic(pup_f, n_wf_f, (int) p_seg_islands, mask_f, &n_pup_f);
+    uint8_t *mask_f      = (uint8_t *) calloc((size_t) n_wf_f * (size_t) n_wf_f, sizeof(uint8_t));
+    uint8_t *mask_c      = (uint8_t *) calloc((size_t) n_wf_c * (size_t) n_wf_c, sizeof(uint8_t));
+    uint8_t *island_id_f = (uint8_t *) calloc((size_t) n_wf_f * (size_t) n_wf_f, sizeof(uint8_t));
+    uint8_t *island_id_c = (uint8_t *) calloc((size_t) n_wf_c * (size_t) n_wf_c, sizeof(uint8_t));
+    int      n_pup_f     = 0;
+    int      n_pup_c     = 0;
+    int      n_isl_f = pywfs_cal_build_pup_mask_ex(pup_f, n_wf_f, (int) p_seg_islands, 64, mask_f,
+                                                   island_id_f, &n_pup_f);
     if (has_coarse)
     {
-        pywfs_cal_derive_coarse_mask_from_fine(pup_c, n_wf_c, mask_f, n_wf_f,
-                                               p_seg_islands ? n_isl_f : 1, mask_c, &n_pup_c);
+        pywfs_cal_derive_coarse_mask_ex(pup_c, n_wf_c, mask_f, island_id_f, n_wf_f,
+                                        p_seg_islands ? n_isl_f : 1, mask_c, island_id_c, &n_pup_c);
     }
 
     if (n_pup_f < 16)
@@ -507,6 +509,8 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         free(pup_c);
         free(mask_f);
         free(mask_c);
+        free(island_id_f);
+        free(island_id_c);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
     }
@@ -567,6 +571,8 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         free(pup_c);
         free(mask_f);
         free(mask_c);
+        free(island_id_f);
+        free(island_id_c);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
     }
@@ -601,12 +607,24 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
         free(pup_c);
         free(mask_f);
         free(mask_c);
+        free(island_id_f);
+        free(island_id_c);
         DEBUG_TRACE_FEXIT();
         return RETURN_FAILURE;
     }
 
     int err = write_cal_fits_bundle(p_outcaldir, &fws, &cws, pup_f, mask_f, pup_c, mask_c, P_row,
                                     B_row, n_pup_f, n_mode, &rn);
+    {
+        char isl_path[FUNCTION_PARAMETER_STRMAXLEN + 64];
+        snprintf(isl_path, sizeof(isl_path), "%s/island_id_f.fits", p_outcaldir);
+        err |= pywfs_cal_save_fits_u8(isl_path, island_id_f, n_wf_f, n_wf_f);
+        if (has_coarse)
+        {
+            snprintf(isl_path, sizeof(isl_path), "%s/island_id_c.fits", p_outcaldir);
+            err |= pywfs_cal_save_fits_u8(isl_path, island_id_c, n_wf_c, n_wf_c);
+        }
+    }
     err |= pywfs_cal_write_dm2m(p_outcaldir, P_row, n_mode, n_pup_f, dmx, dmy, st_idx, st_w, st_cnt,
                                 dm_scale);
     free(st_idx);
@@ -704,6 +722,8 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
     free(pup_c);
     free(mask_f);
     free(mask_c);
+    free(island_id_f);
+    free(island_id_c);
 
     DEBUG_TRACE_FEXIT();
     return (err == 0) ? RETURN_SUCCESS : RETURN_FAILURE;

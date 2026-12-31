@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# Thin Bash CLI wrapper around pure-C `cacao-fpsexec-pywfspetal` (zero Python dependency).
+
+set -euo pipefail
+
+case "${1-}" in
+    -h1|--help-oneline)
+        echo "run generic real-time K-island PyWFS petal-unwrap controller (cacao-fpsexec-pywfspetal)"
+        exit 0
+        ;;
+    -h2|--help-description)
+        echo "Start or execute the pupil-agnostic real-time K-island broadband petal-unwrap and LWE-offload FPS controller driven by pyWFSfft's .outres or imWFS2 stream."
+        exit 0
+        ;;
+    -h|--help|-hm|--help-mono)
+        cat <<'EOF'
+Usage: cacao-pyrwfs-petal [-n <fpsname>] <fpsinit|runstart|runstop|run|exec> [.key=val ...]
+
+Key parameters:
+  .caldir=<dir>     pyWFSpetalcal calibration directory
+  .inwfs=<stream>   Input WFS stream (aol1_fft_res or aol1_imWFS2)
+  .outdm=<stream>   Output atomic integer-wave DM channel (e.g. dm01disp06)
+  .outdmoff=<strm>  Optional continuous LWE offload DM channel (e.g. dm01disp07)
+  .inv2=<stream>    Optional secondary Vernier stream (e.g. dm02disp)
+  .enable=ON|OFF    Arm/disarm jumps and offload
+EOF
+        exit 0
+        ;;
+esac
+
+exec cacao-fpsexec-pywfspetal "$@"

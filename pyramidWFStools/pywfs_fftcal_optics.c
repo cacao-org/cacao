@@ -522,13 +522,19 @@ void pywfs_cal_refine_sep_and_pupil(pywfs_cal_fft_t *fws,
     *sep_y_io = sep_y;
 }
 
-/* Generic 4-neighbor BFS connected-components pupil island segmentation (1..7 islands) */
-int pywfs_cal_build_pup_mask_generic(const double *pup_amp,
-                                     int           n_wf,
-                                     int           seg_islands,
-                                     uint8_t      *mask_out,
-                                     int          *n_pup_out)
+/* Generic 4-neighbor BFS connected-components pupil island segmentation (up to 64 islands).
+ * Populates both legacy pup_mask bitfield (bits 2..4 = id & 7 for backward compat) and optional
+ * full uint8 island_id_out (0=inactive, 1..K sorted by area, supporting K > 7). */
+int pywfs_cal_build_pup_mask_ex(const double *pup_amp,
+                                int           n_wf,
+                                int           seg_islands,
+                                int           max_islands,
+                                uint8_t      *mask_out,
+                                uint8_t      *island_id_out,
+                                int          *n_pup_out)
 {
+    if (max_islands < 1) max_islands = 7;
+    if (max_islands > 64) max_islands = 64;
     int      n2    = n_wf * n_wf;
     int      n_pup = 0;
     uint8_t *qid   = (uint8_t *) calloc((size_t) n2, sizeof(uint8_t));
@@ -604,14 +610,14 @@ int pywfs_cal_build_pup_mask_generic(const double *pup_amp,
             c_size[cid] = tail;
         }
 
-        /* 2. Keep up to 7 significant islands (>= 2% of active pupil area), sorted by size */
-        int min_sz = n_pup / 50;
+        /* 2. Keep up to max_islands significant islands (>= 0.5% for K>7, >= 2% for K<=7), sorted by size */
+        int min_sz = (max_islands > 7) ? (n_pup / 200) : (n_pup / 50);
         if (min_sz < 4)
         {
             min_sz = 4;
         }
-        int kept[8];
-        for (int k = 0; k < 7; k++)
+        int kept[64];
+        for (int k = 0; k < max_islands; k++)
         {
             int best    = -1;
             int best_sz = min_sz - 1;
@@ -692,9 +698,17 @@ int pywfs_cal_build_pup_mask_generic(const double *pup_amp,
         if (pup_amp[i] > 0.40) m |= 2u;
         if (seg_islands && n_isl > 1)
         {
-            m |= (uint8_t) ((qid[i] & 7u) << 2);
+            uint8_t q7 = (qid[i] <= 7u) ? qid[i] : (uint8_t) (1u + ((qid[i] - 1u) % 7u));
+            m |= (uint8_t) ((q7 & 7u) << 2);
         }
-        mask_out[i] = m;
+        if (mask_out != NULL)
+        {
+            mask_out[i] = m;
+        }
+        if (island_id_out != NULL)
+        {
+            island_id_out[i] = (pup_amp[i] > 0.05) ? ((seg_islands && n_isl > 1) ? qid[i] : 1u) : 0u;
+        }
     }
 
     free(qid);
@@ -707,16 +721,28 @@ int pywfs_cal_build_pup_mask_generic(const double *pup_amp,
     return (n_isl > 0) ? n_isl : 1;
 }
 
-/* Derive coarse mask [n_wf_c x n_wf_c] inheriting 2x2 majority island IDs from fine mask_f
- * so coarse/fine island labels match 1:1 even when thin spiders alias at N/4 resolution. */
-void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
-                                            int            n_wf_c,
-                                            const uint8_t *mask_f,
-                                            int            n_wf_f,
-                                            int            n_isl_f,
-                                            uint8_t       *mask_c_out,
-                                            int           *n_pup_c_out)
+int pywfs_cal_build_pup_mask_generic(const double *pup_amp,
+                                     int           n_wf,
+                                     int           seg_islands,
+                                     uint8_t      *mask_out,
+                                     int          *n_pup_out)
 {
+    return pywfs_cal_build_pup_mask_ex(pup_amp, n_wf, seg_islands, 7, mask_out, NULL, n_pup_out);
+}
+
+/* Derive coarse mask [n_wf_c x n_wf_c] inheriting 2x2 majority island IDs from fine mask_f /
+ * island_id_f so coarse/fine island labels match 1:1 even when thin spiders alias at N/4. */
+void pywfs_cal_derive_coarse_mask_ex(const double  *pup_c,
+                                     int            n_wf_c,
+                                     const uint8_t *mask_f,
+                                     const uint8_t *island_id_f,
+                                     int            n_wf_f,
+                                     int            n_isl_f,
+                                     uint8_t       *mask_c_out,
+                                     uint8_t       *island_id_c_out,
+                                     int           *n_pup_c_out)
+{
+    int max_q   = (n_isl_f > 64) ? 64 : ((n_isl_f < 1) ? 1 : n_isl_f);
     int n_pup_c = 0;
     for (int yc = 0; yc < n_wf_c; yc++)
     {
@@ -724,6 +750,7 @@ void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
         {
             int     ic = yc * n_wf_c + xc;
             uint8_t m  = 0u;
+            uint8_t q_out = 0u;
             if (pup_c[ic] > 0.05)
             {
                 m |= 1u;
@@ -735,7 +762,8 @@ void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
             }
             if ((m & 1u) && n_isl_f > 1)
             {
-                int votes[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+                int votes[65];
+                memset(votes, 0, sizeof(votes));
                 for (int dy = 0; dy < 2; dy++)
                 {
                     int yf = 2 * yc + dy;
@@ -744,17 +772,19 @@ void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
                     {
                         int xf = 2 * xc + dx;
                         if (xf >= n_wf_f) continue;
-                        uint8_t mf = mask_f[yf * n_wf_f + xf];
+                        int     ifine = yf * n_wf_f + xf;
+                        uint8_t mf    = mask_f[ifine];
                         if (mf & 1u)
                         {
-                            int q = (int) ((mf >> 2) & 7u);
-                            if (q >= 1 && q <= 7) votes[q]++;
+                            int q = (island_id_f != NULL) ? (int) island_id_f[ifine]
+                                                          : (int) ((mf >> 2) & 7u);
+                            if (q >= 1 && q <= max_q) votes[q]++;
                         }
                     }
                 }
                 int best_q = 1;
                 int best_v = -1;
-                for (int q = 1; q <= 7; q++)
+                for (int q = 1; q <= max_q; q++)
                 {
                     if (votes[q] > best_v)
                     {
@@ -762,15 +792,34 @@ void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
                         best_q = q;
                     }
                 }
-                m |= (uint8_t) ((best_q & 7u) << 2);
+                q_out = (uint8_t) best_q;
+                uint8_t q7 = (q_out <= 7u) ? q_out : (uint8_t) (1u + ((q_out - 1u) % 7u));
+                m |= (uint8_t) ((q7 & 7u) << 2);
             }
-            mask_c_out[ic] = m;
+            else if (m & 1u)
+            {
+                q_out = 1u;
+            }
+            if (mask_c_out != NULL) mask_c_out[ic] = m;
+            if (island_id_c_out != NULL) island_id_c_out[ic] = q_out;
         }
     }
     if (n_pup_c_out)
     {
         *n_pup_c_out = n_pup_c;
     }
+}
+
+void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
+                                            int            n_wf_c,
+                                            const uint8_t *mask_f,
+                                            int            n_wf_f,
+                                            int            n_isl_f,
+                                            uint8_t       *mask_c_out,
+                                            int           *n_pup_c_out)
+{
+    pywfs_cal_derive_coarse_mask_ex(pup_c, n_wf_c, mask_f, NULL, n_wf_f, n_isl_f, mask_c_out, NULL,
+                                    n_pup_c_out);
 }
 
 double pywfs_cal_build_fine_and_coarse_ops(pywfs_cal_fft_t    *fws,

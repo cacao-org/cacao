@@ -125,11 +125,29 @@ void pywfs_cal_refine_sep_and_pupil(pywfs_cal_fft_t *fws,
                                     double          *pup_c,
                                     int              n_wf_c);
 
+int  pywfs_cal_build_pup_mask_ex(const double *pup_amp,
+                                 int           n_wf,
+                                 int           seg_islands,
+                                 int           max_islands,
+                                 uint8_t      *mask_out,
+                                 uint8_t      *island_id_out,
+                                 int          *n_pup_out);
+
 int  pywfs_cal_build_pup_mask_generic(const double *pup_amp,
                                       int           n_wf,
                                       int           seg_islands,
                                       uint8_t      *mask_out,
                                       int          *n_pup_out);
+
+void pywfs_cal_derive_coarse_mask_ex(const double  *pup_c,
+                                     int            n_wf_c,
+                                     const uint8_t *mask_f,
+                                     const uint8_t *island_id_f,
+                                     int            n_wf_f,
+                                     int            n_isl_f,
+                                     uint8_t       *mask_c_out,
+                                     uint8_t       *island_id_c_out,
+                                     int           *n_pup_c_out);
 
 void pywfs_cal_derive_coarse_mask_from_fine(const double  *pup_c,
                                             int            n_wf_c,

@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# Thin Bash CLI wrapper around pure-C `cacao-fpsexec-pywfspetalcal` (zero Python dependency).
+
+set -euo pipefail
+
+case "${1-}" in
+    -h1|--help-oneline)
+        echo "calibrate generic K-island broadband PyWFS petal-unwrap filters (cacao-fpsexec-pywfspetalcal)"
+        exit 0
+        ;;
+    -h2|--help-description)
+        echo "Auto-discover any K-island spider topology from a pyWFSfft caldir in pure C/FFTW3f/LAPACKE and calibrate nuisance-orthogonal Even/Odd chromatic spider-fringe matched filters and DM petal modes."
+        exit 0
+        ;;
+    -h|--help|-hm|--help-mono)
+        cat <<'EOF'
+Usage: cacao-pyrwfs-petalcal --caldir <dir> --wfsref <fits> --wfsmask <fits> --outdir <dir> [options...]
+   or: cacao-pyrwfs-petalcal .caldir=<dir> .inwfsref=<fits> .inwfsmask=<fits> .outdir=<dir> [.key=val ...]
+
+Options:
+  --caldir <dir>      pyWFSfftcal calibration directory (required)
+  --wfsref <path>     Flat-WF reference image (FITS or SHM, required)
+  --wfsmask <path>    Active WFS detector mask (FITS or SHM, required)
+  --outdir <dir>      Output petal calibration directory (required)
+  --cm-dm <path>      DM1 control mode cube CMmodesDM (optional)
+  --cm-wfs <path>     WFS modal RM cube CMmodesWFS (optional)
+  --dm2 <path>        Secondary DM mode/shape FITS for Vernier projector (optional)
+  --lambda-um <f>     Central wavelength [um] (<=0: from cal_meta.json)
+  --bw-frac <f>       Fractional spectral bandwidth (default: 0.20)
+  --n-lam <n>         Spectral channels (default: 5)
+  --teff-k <f>        Stellar effective temperature [K] (default: 9600)
+  --chrom-sep <f>     Prism chromatic separation slope (0=achromatic, -0.031=Subaru NIR)
+  --mod-rad <f>       PyWFS modulation radius [l/D] (default: 0.0)
+  --gopt <f>          On-sky optical-gain normalization scale (default: 1.0)
+  --opd-preshaped     DM1 uses a static-plate OPD pre-shaper
+  --fpsname <name>    Optional FPS instance name (default: pywfspetalcal_$$)
+EOF
+        exit 0
+        ;;
+esac
+
+fps_name="pywfspetalcal_$$"
+fps_args=()
+
+while (( $# > 0 )); do
+    case "$1" in
+        --caldir)         fps_args+=(".caldir=$2"); shift 2 ;;
+        --wfsref)         fps_args+=(".inwfsref=$2"); shift 2 ;;
+        --wfsmask)        fps_args+=(".inwfsmask=$2"); shift 2 ;;
+        --outdir)         fps_args+=(".outdir=$2"); shift 2 ;;
+        --cm-dm)          fps_args+=(".indmmodes=$2"); shift 2 ;;
+        --cm-wfs)         fps_args+=(".incmwfs=$2"); shift 2 ;;
+        --dm2)            fps_args+=(".indm2=$2"); shift 2 ;;
+        --lambda-um)      fps_args+=(".lambda_um=$2"); shift 2 ;;
+        --bw-frac)        fps_args+=(".bw_frac=$2"); shift 2 ;;
+        --n-lam)          fps_args+=(".n_lam=$2"); shift 2 ;;
+        --teff-k)         fps_args+=(".teff_k=$2"); shift 2 ;;
+        --chrom-sep)      fps_args+=(".chrom_sep=$2"); shift 2 ;;
+        --mod-rad)        fps_args+=(".mod_rad=$2"); shift 2 ;;
+        --gopt)           fps_args+=(".gopt=$2"); shift 2 ;;
+        --dm-diam)        fps_args+=(".dm_diam=$2"); shift 2 ;;
+        --if-coupling)    fps_args+=(".if_coupling=$2"); shift 2 ;;
+        --plate-k2)       fps_args+=(".plate_k2=$2"); shift 2 ;;
+        --plate-k4)       fps_args+=(".plate_k4=$2"); shift 2 ;;
+        --opd-preshaped)  fps_args+=(".opd_preshaped=ON"); shift ;;
+        --dm2-diam)       fps_args+=(".dm2_diam=$2"); shift 2 ;;
+        --dm2-if)         fps_args+=(".dm2_if=$2"); shift 2 ;;
+        --lam-v2-um)      fps_args+=(".lam_v2_um=$2"); shift 2 ;;
+        --fpsname)        fps_name="$2"; shift 2 ;;
+        .*=*)             fps_args+=("$1"); shift ;;
+        *)
+            echo "[cacao-pyrwfs-petalcal] Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Short symlink trampoline if any file/dir arg exceeds MILK's 63-char FPTYPE_FILENAME limit
+tmp_wdir=""
+cleanup_tmp() { if [[ -n "${tmp_wdir}" ]]; then rm -rf "${tmp_wdir}"; fi; }
+trap cleanup_tmp EXIT
+
+need_tmp=0
+for a in "${fps_args[@]}"; do
+    case "${a}" in
+        .caldir=*|.inwfsref=*|.inwfsmask=*|.outdir=*|.indmmodes=*|.incmwfs=*|.indm2=*)
+            v="${a#*=}"
+            (( ${#v} > 55 )) && need_tmp=1
+            ;;
+    esac
+done
+
+norm_args=()
+if (( need_tmp )); then
+    tmp_wdir="$(mktemp -d "${TMPDIR:-/tmp}/pywfspetalcal.XXXXXX")"
+    idx=0
+    for a in "${fps_args[@]}"; do
+        case "${a}" in
+            .caldir=*|.inwfsref=*|.inwfsmask=*|.indmmodes=*|.incmwfs=*|.indm2=*)
+                k="${a%%=*}"
+                v="${a#*=}"
+                if [[ -e "${v}" ]]; then
+                    idx=$(( idx + 1 ))
+                    ln -sfn "$(realpath "${v}")" "${tmp_wdir}/__in${idx}"
+                    norm_args+=("${k}=__in${idx}")
+                else
+                    norm_args+=("${a}")
+                fi
+                ;;
+            .outdir=*)
+                v="${a#*=}"
+                out_r="$(realpath -m "${v}")"
+                mkdir -p "${out_r}"
+                ln -sfn "${out_r}" "${tmp_wdir}/__out"
+                norm_args+=(".outdir=__out")
+                ;;
+            *)
+                norm_args+=("${a}")
+                ;;
+        esac
+    done
+    cd "${tmp_wdir}"
+else
+    norm_args=("${fps_args[@]}")
+fi
+
+cacao-fpsexec-pywfspetalcal -n "${fps_name}" exec "${norm_args[@]}"
+milk-fps-rm -f -q --ignore-missing "${fps_name}" >/dev/null 2>&1 || true
