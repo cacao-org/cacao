@@ -487,7 +487,10 @@ int eofpf_trans_phys_init(EOFPF_TRANS_PHYS *tp,
     free(M_pup);
     free(ix_m);
     free(iy_m);
-    tp->ready = 1;
+    tp->up_bw_hz = 0.0;
+    tp->up_lat_s = 0.0025;
+    tp->up_floor = 0.04;
+    tp->ready    = 1;
     return 1;
 #else
     (void) pup_diam;
@@ -495,6 +498,59 @@ int eofpf_trans_phys_init(EOFPF_TRANS_PHYS *tp,
     (void) l0_m;
     return -1;
 #endif
+}
+
+void eofpf_trans_phys_set_upstream(EOFPF_TRANS_PHYS *tp, double up_bw_hz, double up_lat_s)
+{
+    if (tp == NULL)
+    {
+        return;
+    }
+    if (!isfinite(up_bw_hz) || up_bw_hz <= 0.5)
+    {
+        tp->up_bw_hz = 0.0;
+    }
+    else
+    {
+        tp->up_bw_hz = (up_bw_hz > 500.0) ? 500.0 : up_bw_hz;
+    }
+    if (!isfinite(up_lat_s) || up_lat_s < 0.0)
+    {
+        tp->up_lat_s = 0.0025;
+    }
+    else
+    {
+        tp->up_lat_s = (up_lat_s > 0.05) ? 0.05 : up_lat_s;
+    }
+    if (tp->up_floor <= 1.0e-4 || tp->up_floor > 0.5)
+    {
+        tp->up_floor = 0.04;
+    }
+}
+
+/* Upstream Stage-1 closed-loop rejection power |S_1(nu)|^2 + floor at Taylor freq nu = f.v */
+static inline double tp_upstream_rej_pwr(double nu_hz,
+                                         double fc_hz,
+                                         double tau_s,
+                                         double floor_p)
+{
+    if (fc_hz <= 0.0)
+    {
+        return 1.0;
+    }
+    double nu = fabs(nu_hz);
+    if (nu < 1.0e-6)
+    {
+        return floor_p;
+    }
+    double g     = fc_hz / nu;
+    double theta = 2.0 * TP_PI * nu * tau_s;
+    double re    = 1.0 - g * sin(theta);
+    double im    = -g * cos(theta);
+    double den   = re * re + im * im;
+    /* Cap Stage-1 waterbed overshoot cleanly at +4 dB (2.5x power) */
+    double s2 = (den > 0.4) ? (1.0 / den) : 2.5;
+    return floor_p + s2;
 }
 
 static int tp_compute_lag_covs(EOFPF_TRANS_PHYS *tp,
@@ -530,6 +586,10 @@ static int tp_compute_lag_covs(EOFPF_TRANS_PHYS *tp,
         taus[P + k] = lat + (double) k;
     }
 
+    double up_bw = tp->up_bw_hz;
+    double up_lt = tp->up_lat_s;
+    double up_fl = (tp->up_floor > 1.0e-4) ? tp->up_floor : 0.04;
+
 #pragma omp parallel for schedule(static)
     for (uint32_t t = 0u; t < two_p; t++)
     {
@@ -545,9 +605,12 @@ static int tp_compute_lag_covs(EOFPF_TRANS_PHYS *tp,
             double ms  = 0.0;
             for (int l = 0; l < n_tot; l++)
             {
-                double ang = 2.0 * TP_PI * tau * (fxf * vx[l] + fyf * vy[l]) * dt;
-                cs        += wt[l] * cos(ang);
-                ms        -= wt[l] * sin(ang);
+                double nu  = fxf * vx[l] + fyf * vy[l];
+                double sl  = tp_upstream_rej_pwr(nu, up_bw, up_lt, up_fl);
+                double wl  = wt[l] * sl;
+                double ang = 2.0 * TP_PI * tau * nu * dt;
+                cs        += wl * cos(ang);
+                ms        -= wl * sin(ang);
             }
             rc[f] = (float) (env * cs);
             rs[f] = (float) (env * ms);
@@ -619,6 +682,30 @@ static int tp_compute_lag_covs(EOFPF_TRANS_PHYS *tp,
     }
     cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans, (int) M, (int) two_p, (int) nf, 1.0f,
                 tp->sm_unit, (int) nf, k_work, (int) nf, 0.0f, tp->c_yy, (int) two_p);
+
+    /* Renormalize each mode to unit lag-0 residual variance when upstream S_1(f.v) is active */
+    if (up_bw > 0.0)
+    {
+#pragma omp parallel for schedule(static)
+        for (uint32_t m = 0u; m < M; m++)
+        {
+            size_t off = (size_t) m * two_p;
+            float  c0  = tp->c_ss[off];
+            if (c0 > 1.0e-18f && isfinite(c0))
+            {
+                float inv = 1.0f / c0;
+                for (uint32_t t = 0u; t < two_p; t++)
+                {
+                    tp->c_ss[off + t] *= inv;
+                    tp->c_sx[off + t] *= inv;
+                    tp->c_sy[off + t] *= inv;
+                    tp->c_xx[off + t] *= inv;
+                    tp->c_xy[off + t] *= inv;
+                    tp->c_yy[off + t] *= inv;
+                }
+            }
+        }
+    }
 
     free(k_work);
     free(k_msin);

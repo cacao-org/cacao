@@ -127,6 +127,10 @@ extern "C"
         double   v_std;
         double   static_frac;
         int      n_layers;
+        /* Optional upstream Stage-1 closed-loop rejection weighting (0=off / open-loop vK) */
+        double   up_bw_hz;
+        double   up_lat_s;
+        double   up_floor;
     } EOFPF_TRANS_PHYS;
 
     /* ---- eofpf_trans.c: RKHS analytical continuation & sparse (Dx, Dy) I/O + apply ---- */
@@ -178,6 +182,7 @@ extern "C"
                                float             dm_dx,
                                float             l0_m);
     void eofpf_trans_phys_free(EOFPF_TRANS_PHYS *tp);
+    void eofpf_trans_phys_set_upstream(EOFPF_TRANS_PHYS *tp, double up_bw_hz, double up_lat_s);
     int  eofpf_trans_phys_update_layers(EOFPF_TRANS_PHYS *tp,
                                         const float      *wl_tbl,
                                         uint32_t          ncol,
@@ -242,6 +247,7 @@ extern "C"
                               double                  lo_perp_mult,
                               float                  *w_stage_out,
                               float                  *w_lo_stage_out,
+                              float                  *w_vel_stage_out,
                               EOFPF_SOLVE_STATS      *stats_out);
 
     int eofpf_trans_eval_oos(const EOFPF_SOLVER_CFG *cfg,

@@ -435,8 +435,8 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
             }
         }
 
-        int vel_ready = (!trans_mode) && pf_ready && (p_mr_enable == 1) &&
-                        (imgPFmat_vel.md[0].cnt0 > 0) && (imgPFmat_vel.md[0].size[0] == stride) &&
+        int vel_ready = pf_ready && (p_mr_enable == 1) && (imgPFmat_vel.md[0].cnt0 > 0) &&
+                        (imgPFmat_vel.md[0].size[0] == stride) &&
                         (imgPFmat_vel.md[0].size[1] == NBmode);
 
         if (pf_ready && eff_modes > 0)
@@ -546,6 +546,28 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
                         }
                     }
                     out_buf[m] = acc;
+
+                    if (pf_w_vel != NULL)
+                    {
+                        const float *restrict vrow    = &pf_w_vel[(size_t) m * stride];
+                        const float *restrict w_vself = vrow;
+                        const float *restrict w_vgx   = vrow + P;
+                        const float *restrict w_vgy   = vrow + 2u * P;
+                        float vacc                    = w_vself[0] * a_in[m] + w_vgx[0] * gxm +
+                                                        w_vgy[0] * gym;
+                        for (uint32_t k = 1u; k < P; k++)
+                        {
+                            size_t off = slot_off[k] + m;
+                            vacc      += w_vself[k] * hist_ring[off] +
+                                         w_vgx[k] * hist_gx_ring[off] +
+                                         w_vgy[k] * hist_gy_ring[off];
+                        }
+                        for (uint32_t t = 0; t < diag_tail; t++)
+                        {
+                            vacc += vrow[3u * P + t] * hist_ring[slot_off[P + t] + m];
+                        }
+                        out_vel_buf[m] = vacc;
+                    }
                 }
             }
             else

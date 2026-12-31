@@ -102,6 +102,9 @@ static uint32_t p_trans_nlo                                = 16;
 static float    p_trans_lo_perp                            = 15.0f;
 static char     p_trans_dmmask[FUNCTION_PARAMETER_STRMAXLEN] = "";
 static char     p_trans_ops[FUNCTION_PARAMETER_STRMAXLEN]    = "";
+static float    p_up_bw_hz                                   = 0.0f;
+static float    p_up_lat_ms                                  = 2.5f;
+static char     p_up_bw_stream[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
 static uint64_t o_n_updates      = 0;
 static uint64_t o_n_eof_updates  = 0;
@@ -287,6 +290,15 @@ static uint32_t o_reghist_rows   = 0;
     X(".trans_ops", p_trans_ops, FPTYPE_FITSFILENAME, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
       "optional cached sparse [K,M,3] (Dx,Dy) operators FITS file")                               \
+    X(".up_bw_hz", &p_up_bw_hz, FPTYPE_FLOAT32, 0,                                                \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "upstream Stage-1 closed-loop 0 dB bandwidth [Hz] for Stage-2 residual-PSD prior (0=off)")  \
+    X(".up_lat_ms", &p_up_lat_ms, FPTYPE_FLOAT32, 0,                                              \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "upstream Stage-1 loop latency [ms] for Stage-2 residual-PSD prior")                        \
+    X(".up_bw_stream", p_up_bw_stream, FPTYPE_STREAMNAME, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
+      "optional live upstream modalopt bandwidth SHM stream (e.g. aol1_mopt_bw)")                 \
     X(".out.n_updates", &o_n_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                    \
       "total published filter updates")                                                           \
     X(".out.n_eof_updates", &o_n_eof_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,            \
@@ -466,7 +478,7 @@ static void snapshot_solver_cfg(EOFPF_SOLVER_CFG       *cfg,
     cfg->use_diff_basis = trans_active ? 1 : use_diff_basis;
     int use_diff_lo = (!trans_active && !use_diff_basis && p_diff_nmode > 0u && P_diff_cfg >= 2u);
     cfg->n_diff_eff = use_diff_lo ? ((p_diff_nmode < eff_modes) ? p_diff_nmode : eff_modes) : 0u;
-    cfg->mr_on          = (!trans_active && p_mr_enable == 1);
+    cfg->mr_on          = (p_mr_enable == 1);
     cfg->zoh_ridge      = (p_zoh_ridge != 0);
     cfg->zoh_decay      = (double) p_zoh_decay;
     cfg->oos_guard      = (p_oos_guard != 0);
@@ -640,7 +652,46 @@ static uint32_t ingest_psol_slice(const IMGID           *imgin,
     return n_added;
 }
 
+/* Read live median upstream bandwidth [Hz] from optional modalopt bw SHM stream */
+static double resolve_upstream_bw_hz(IMGID *img_up_bw)
+{
+    double bw = (double) p_up_bw_hz;
+    if (p_up_bw_stream[0] != '\0')
+    {
+        if (img_up_bw->ID == -1)
+        {
+            *img_up_bw = try_connect_optional_stream(p_up_bw_stream);
+        }
+        if (img_up_bw->ID != -1 && img_up_bw->im != NULL)
+        {
+            size_t n = (size_t) img_up_bw->md[0].nelement;
+            if (n > 0u)
+            {
+                const float *arr = img_up_bw->im->array.F;
+                double       buf[256];
+                size_t       cnt  = 0u;
+                size_t       step = (n > 256u) ? (n / 256u) : 1u;
+                for (size_t i = 0u; i < n && cnt < 256u; i += step)
+                {
+                    float v = arr[i];
+                    if (isfinite(v) && v >= 2.0f && v <= 500.0f)
+                    {
+                        buf[cnt++] = (double) v;
+                    }
+                }
+                if (cnt >= 4u)
+                {
+                    qsort(buf, cnt, sizeof(double), eofpf_cmp_double_asc);
+                    bw = buf[cnt / 2u];
+                }
+            }
+        }
+    }
+    return bw;
+}
+
 static int poll_windlayers(IMGID               *img_wl,
+                           IMGID               *img_up_bw,
                            EOFPF_PHYS_PRIOR    *phys,
                            EOFPF_TRANS_PHYS    *tphys,
                            EOFPF_GRAM_STATE    *gstate,
@@ -674,6 +725,8 @@ static int poll_windlayers(IMGID               *img_wl,
             float    lat_use  = (dm_kern->mode > 0) ? dm_kern->centroid : lat_fr;
             if (trans_active && tphys != NULL && tphys->ready)
             {
+                double up_bw = resolve_upstream_bw_hz(img_up_bw);
+                eofpf_trans_phys_set_upstream(tphys, up_bw, 1.0e-3 * (double) p_up_lat_ms);
                 if (eofpf_trans_phys_update_layers(tphys, img_wl->im->array.F, w_nc, w_nr, lat_use,
                                                    p_frate_hz, &switched))
                 {
@@ -1010,18 +1063,22 @@ static void run_trans_eof_update(PROCESSINFO             *procinfo,
                                  int32_t                  cur_hist_row,
                                  IMGID                   *imgoutPF,
                                  IMGID                   *imgoutPFlo,
+                                 IMGID                   *imgoutPFvel,
                                  IMGID                   *imgreghist)
 {
     EOFPF_SOLVE_STATS stats;
     memset(&stats, 0, sizeof(stats));
 
-    uint32_t n_lo_eff = (imgoutPFlo != NULL && imgoutPFlo->ID != -1 && tws->n_lo >= 2u) ? tws->n_lo
-                                                                                        : 0u;
-    double   lo_perp  = (p_trans_lo_perp >= 1.0f) ? (double) p_trans_lo_perp : 1.0;
+    uint32_t n_lo_eff  = (imgoutPFlo != NULL && imgoutPFlo->ID != -1 && tws->n_lo >= 2u) ? tws->n_lo
+                                                                                         : 0u;
+    double   lo_perp   = (p_trans_lo_perp >= 1.0f) ? (double) p_trans_lo_perp : 1.0;
+    float   *w_vel_dst = (cfg->mr_on && imgoutPFvel != NULL && imgoutPFvel->ID != -1)
+                             ? ws->w_vel_stage
+                             : NULL;
 
     if (!eofpf_trans_solve_all(cfg, ws, tops, tws, tgram, tphys, desc_now, hist_x, n_valid, n_added,
                                lo_perp, ws->w_stage, (n_lo_eff >= 2u) ? tws->w_lo_stage : NULL,
-                               &stats))
+                               w_vel_dst, &stats))
     {
         return;
     }
@@ -1039,6 +1096,11 @@ static void run_trans_eof_update(PROCESSINFO             *procinfo,
     if (!skip_publish)
     {
         size_t n_elem = (size_t) cfg->NBmode * cfg->stride;
+        if (w_vel_dst != NULL)
+        {
+            publish_filter_stream(procinfo, imgoutPFvel, ws->w_vel_stage, n_elem, alpha, 1);
+            o_mr_vel_rms = (float) sqrt(stats.sum_var_vel);
+        }
         if (n_lo_eff >= 2u && imgoutPFlo != NULL && imgoutPFlo->ID != -1)
         {
             size_t n_lo_elem = (size_t) n_lo_eff * n_lo_eff * cfg->P;
@@ -1383,16 +1445,21 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
     memset(&tphys, 0, sizeof(tphys));
     if (trans_active && p_dmmodes[0] != '\0' && p_n_prior > 0.0f)
     {
-        (void) eofpf_trans_phys_init(&tphys, p_dmmodes, p_trans_dmmask, eff_modes_init, P,
-                                     p_pup_diam, p_dm_dx, p_l0_m);
+        if (eofpf_trans_phys_init(&tphys, p_dmmodes, p_trans_dmmask, eff_modes_init, P, p_pup_diam,
+                                  p_dm_dx, p_l0_m) > 0)
+        {
+            eofpf_trans_phys_set_upstream(&tphys, (double) p_up_bw_hz,
+                                          1.0e-3 * (double) p_up_lat_ms);
+        }
     }
     else if (!trans_active && p_dmmodes[0] != '\0' && p_wl_layers[0] != '\0')
     {
         (void) eofpf_phys_init(&phys, p_dmmodes, eff_modes_init, B, P, p_pup_diam, p_dm_dx, p_l0_m);
     }
 
-    IMGID img_wl  = try_connect_optional_stream(p_wl_layers);
-    IMGID img_reg = try_connect_optional_stream(p_regime_in);
+    IMGID img_wl    = try_connect_optional_stream(p_wl_layers);
+    IMGID img_reg   = try_connect_optional_stream(p_regime_in);
+    IMGID img_up_bw = try_connect_optional_stream(p_up_bw_stream);
 
     int              use_gram = (p_gram_halflife > 0.0f) || (p_regime_kmax > 0u);
     EOFPF_GRAM_STATE gstate;
@@ -1440,6 +1507,10 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
             if (img_reg.ID != -1)
             {
                 imgid_free(&img_reg);
+            }
+            if (img_up_bw.ID != -1)
+            {
+                imgid_free(&img_up_bw);
             }
             eofpf_trans_gram_free(&tgram);
             eofpf_trans_phys_free(&tphys);
@@ -1537,11 +1608,17 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
         uint32_t lat_i_now  = (uint32_t) lat_fr_now;
         uint32_t fx_t0_now  = (dm_kern.mode > 0 && dm_kern.n_taps > 1u) ? (dm_kern.n_taps - 1u)
                                                                         : 0u;
-        int wind_switched_now = poll_windlayers(&img_wl, &phys, trans_active ? &tphys : NULL,
-                                                &gstate, trans_active ? &tgram : NULL, &ws,
+        int wind_switched_now = poll_windlayers(&img_wl, &img_up_bw, &phys,
+                                                trans_active ? &tphys : NULL, &gstate,
+                                                trans_active ? &tgram : NULL, &ws,
                                                 trans_active ? &tws : NULL, &dm_kern, trans_active,
                                                 use_gram, P, lat_fr_now, lat_i_now, fx_t0_now,
                                                 &n_valid, &prev_wl_cnt, &wl_synced);
+        if (trans_active && tphys.ready && !tphys.has_wl_layers)
+        {
+            double up_bw = resolve_upstream_bw_hz(&img_up_bw);
+            eofpf_trans_phys_set_upstream(&tphys, up_bw, 1.0e-3 * (double) p_up_lat_ms);
+        }
         o_phys_active = ((trans_active ? tphys.has_layers : phys.has_layers) && p_n_prior > 0.0f)
                             ? 1u
                             : 0u;
@@ -1747,7 +1824,7 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
                 run_trans_eof_update(processinfo, &cfg, &ws, &tops, &tws, &tgram,
                                      tphys.ready ? &tphys : NULL, &dm_kern, &live_oos, desc_now,
                                      hist_x, n_valid, n_added, wind_switched_now, cur_hist_row,
-                                     &imgoutPF, &imgoutPFlo, &imgreghist);
+                                     &imgoutPF, &imgoutPFlo, &imgoutPFvel, &imgreghist);
             }
             else
             {
@@ -1772,6 +1849,10 @@ static MILK_HOT errno_t mkEOFPF_compute(const MILK_RUNNABLE *self)
     if (img_reg.ID != -1)
     {
         imgid_free(&img_reg);
+    }
+    if (img_up_bw.ID != -1)
+    {
+        imgid_free(&img_up_bw);
     }
     eofpf_trans_ws_free(&tws);
     eofpf_trans_gram_free(&tgram);
