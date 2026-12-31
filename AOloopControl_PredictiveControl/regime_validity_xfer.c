@@ -8,6 +8,9 @@
  *          and exact pooled-solve pair merge ratio test.
  */
 
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -318,53 +321,59 @@ void rv_gram_xfer_permode(uint32_t        K,
 
     double tr_ij[RV_MAX_K * RV_MAX_K];
     memset(tr_ij, 0, sizeof(tr_ij));
-    double dw[64];
-    double *dw_heap = (p > 64u) ? (double *) malloc(sizeof(double) * p) : NULL;
-    double *dw_ptr  = (p > 64u) ? dw_heap : dw;
 
-    if (dw_ptr != NULL)
+    uint32_t n_pairs = K * K;
+#ifdef _OPENMP
+    int nt_rv = omp_get_max_threads();
+    if (nt_rv > 4)
     {
-        for (uint32_t i = 0; i < K; i++)
+        nt_rv = 4;
+    }
+#    pragma omp parallel for schedule(dynamic) num_threads(nt_rv) if (nt_rv > 1 && K >= 3u && \
+                                                                      M >= 32u)
+#endif
+    for (uint32_t ij = 0; ij < n_pairs; ij++)
+    {
+        uint32_t i = ij / K;
+        uint32_t j = ij % K;
+        if (i == j || !valid[i] || !valid[j])
         {
-            if (!valid[i])
+            continue;
+        }
+        double  dw_stack[64];
+        double *dw_heap = (p > 64u) ? (double *) malloc(sizeof(double) * p) : NULL;
+        double *dw_ptr  = (p > 64u) ? dw_heap : dw_stack;
+        if (dw_ptr == NULL)
+        {
+            continue;
+        }
+        const double *wi = w1 + (size_t) i * mp;
+        const double *wj = w1 + (size_t) j * mp;
+        const double *Gj = G1 + (size_t) j * mpp;
+        double        tr = 0.0;
+        for (uint32_t m = 0; m < M; m++)
+        {
+            const double *wim = wi + (size_t) m * p;
+            const double *wjm = wj + (size_t) m * p;
+            const double *Gjm = Gj + (size_t) m * p * p;
+            for (uint32_t d = 0; d < p; d++)
             {
-                continue;
+                dw_ptr[d] = wim[d] - wjm[d];
             }
-            const double *wi = w1 + (size_t) i * mp;
-            for (uint32_t j = 0; j < K; j++)
+            for (uint32_t r = 0; r < p; r++)
             {
-                if (i == j || !valid[j])
+                const double *gr = Gjm + (size_t) r * p;
+                double        s  = 0.0;
+                for (uint32_t c = 0; c < p; c++)
                 {
-                    continue;
+                    s += gr[c] * dw_ptr[c];
                 }
-                const double *wj = w1 + (size_t) j * mp;
-                const double *Gj = G1 + (size_t) j * mpp;
-                double        tr = 0.0;
-                for (uint32_t m = 0; m < M; m++)
-                {
-                    const double *wim = wi + (size_t) m * p;
-                    const double *wjm = wj + (size_t) m * p;
-                    const double *Gjm = Gj + (size_t) m * p * p;
-                    for (uint32_t d = 0; d < p; d++)
-                    {
-                        dw_ptr[d] = wim[d] - wjm[d];
-                    }
-                    for (uint32_t r = 0; r < p; r++)
-                    {
-                        const double *gr = Gjm + (size_t) r * p;
-                        double        s  = 0.0;
-                        for (uint32_t c = 0; c < p; c++)
-                        {
-                            s += gr[c] * dw_ptr[c];
-                        }
-                        tr += dw_ptr[r] * s;
-                    }
-                }
-                tr_ij[(size_t) i * K + j] = (rv_isfinite_d(tr) && tr > 0.0) ? tr : 0.0;
+                tr += dw_ptr[r] * s;
             }
         }
+        tr_ij[(size_t) i * K + j] = (rv_isfinite_d(tr) && tr > 0.0) ? tr : 0.0;
+        free(dw_heap);
     }
-    free(dw_heap);
 
     rv_finalize_xfer(K, valid, tr_ij, n_eff, zoh2_sum, resid_mse, df_eff, M, tau_corr, out);
 }

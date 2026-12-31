@@ -334,7 +334,8 @@ void sl_build_regressor(SL_ENGINE *eng, const float *wfs, uint32_t dh)
         }
         for (uint32_t j = 0; j < eng->n_wsh; j++)
         {
-            pm[idx_wsh + j] = wfs_lo_z[j];
+            /* Avoid duplicating self-mode WFS feature pm[SL_AR_DIFF_TAPS] */
+            pm[idx_wsh + j] = (j == m) ? 0.0f : wfs_lo_z[j];
         }
     }
 }

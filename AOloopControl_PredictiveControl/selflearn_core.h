@@ -106,9 +106,46 @@ typedef struct
 
 typedef struct SL_ENGINE SL_ENGINE;
 
+typedef struct
+{
+    double   z_cur[SL_MAX_KEY_DIM];
+    double   dist;
+    double   a0;
+    double   a1;
+    double   twk_ss;
+    double   l1_ss;
+    int32_t  cid;
+    uint64_t frames_next;
+} SL_PRED_CTX;
+
 SL_ENGINE *sl_engine_create(const SL_CONFIG *cfg);
 void       sl_engine_destroy(SL_ENGINE *eng);
 void       sl_engine_reset(SL_ENGINE *eng);
+
+void sl_engine_predict(SL_ENGINE   *eng,
+                       const float *wfs,
+                       const float *dm,
+                       const float *ol,
+                       const float *base_pf,
+                       const float *ext_key,
+                       int          learn_on,
+                       int          shadow_on,
+                       int          enable_l0,
+                       int          enable_l1,
+                       float        apply_gain,
+                       float       *out_tweak,
+                       float       *out_total,
+                       SL_PRED_CTX *ctx_out);
+
+void sl_engine_learn(SL_ENGINE         *eng,
+                     const float       *wfs,
+                     const float       *ol,
+                     const float       *base_pf,
+                     const SL_PRED_CTX *ctx,
+                     int                learn_on,
+                     int                enable_l0,
+                     const float       *out_tweak,
+                     SL_DIAG           *diag);
 
 void sl_engine_step(SL_ENGINE   *eng,
                     const float *wfs,

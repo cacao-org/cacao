@@ -41,6 +41,7 @@ static inline void rls_gram_update_solve(double      *Gm,
                                          const float *xm,
                                          double       target_val,
                                          uint32_t     p,
+                                         uint32_t     idx_wsh,
                                          double       gamma,
                                          double       lam)
 {
@@ -61,9 +62,11 @@ static inline void rls_gram_update_solve(double      *Gm,
     double y[SL_MAX_PFEAT];
     for (uint32_t i = 0; i < p; i++)
     {
+        /* Off-diagonal WFS xtalk block has 1/4 prior variance (max_xt2=0.25*g^2 => 4x ridge) */
+        double lam_i = (i >= idx_wsh) ? (4.0 * lam) : lam;
         for (uint32_t j = 0; j <= i; j++)
         {
-            double s = Gm[(size_t) i * p + j] + ((i == j) ? lam : 0.0);
+            double s = Gm[(size_t) i * p + j] + ((i == j) ? lam_i : 0.0);
             for (uint32_t k = 0; k < j; k++)
             {
                 s -= L[i * p + k] * L[j * p + k];
@@ -363,8 +366,17 @@ static void sl_delayed_rls_update(SL_ENGINE   *eng,
     double *b1_ck     = do_l1_upd ? (eng->b1 + (size_t) cid_s * mp) : NULL;
     double *w1_ck     = do_l1_upd ? (eng->w1 + (size_t) cid_s * mp) : NULL;
 
+    uint32_t idx_wsh = p - eng->n_wsh;
     uint32_t m;
-#pragma omp parallel for schedule(static) if (M >= 256)
+#ifdef _OPENMP
+    int nt_sl = omp_get_max_threads();
+    if (nt_sl > 4)
+    {
+        nt_sl = 4;
+    }
+    int sl_par = (nt_sl > 1) && (M >= 256u || (M >= 128u && p >= 16u));
+#    pragma omp parallel for schedule(static) num_threads(nt_sl) if (sl_par)
+#endif
     for (m = 0; m < M; m++)
     {
         double yt;
@@ -383,7 +395,7 @@ static void sl_delayed_rls_update(SL_ENGINE   *eng,
 
         /* Exact SPD exponentially-weighted ridge normal equations on Level 0 */
         rls_gram_update_solve(eng->G0 + (size_t) m * p * p, eng->b0 + (size_t) m * p, w0m, xm, yt,
-                              p, g0, lam0);
+                              p, idx_wsh, g0, lam0);
 
         if (do_l1_upd)
         {
@@ -393,7 +405,7 @@ static void sl_delayed_rls_update(SL_ENGINE   *eng,
             double  e0_train = yt - (enable_l0 ? (double) y0_fit_s[m] : 0.0);
             double *w1m      = w1_ck + (size_t) m * p;
             rls_gram_update_solve(G1_ck + (size_t) m * p * p, b1_ck + (size_t) m * p, w1m, xm,
-                                  e0_train, p, g1, lam1);
+                                  e0_train, p, idx_wsh, g1, lam1);
         }
     }
     eng->n0_eff = g0 * eng->n0_eff + 1.0;
@@ -597,21 +609,26 @@ static int sl_blend_l1_weights(SL_ENGINE    *eng,
     return has_l1;
 }
 
-void sl_engine_step(SL_ENGINE   *eng,
-                    const float *wfs,
-                    const float *dm,
-                    const float *ol,
-                    const float *base_pf,
-                    const float *ext_key,
-                    int          learn_on,
-                    int          shadow_on,
-                    int          enable_l0,
-                    int          enable_l1,
-                    float        apply_gain,
-                    float       *out_tweak,
-                    float       *out_total,
-                    SL_DIAG     *diag)
+void sl_engine_predict(SL_ENGINE   *eng,
+                       const float *wfs,
+                       const float *dm,
+                       const float *ol,
+                       const float *base_pf,
+                       const float *ext_key,
+                       int          learn_on,
+                       int          shadow_on,
+                       int          enable_l0,
+                       int          enable_l1,
+                       float        apply_gain,
+                       float       *out_tweak,
+                       float       *out_total,
+                       SL_PRED_CTX *ctx_out)
 {
+    if (ctx_out != NULL)
+    {
+        memset(ctx_out, 0, sizeof(*ctx_out));
+        ctx_out->cid = -1;
+    }
     if (eng == NULL || wfs == NULL || out_tweak == NULL || out_total == NULL)
     {
         return;
@@ -647,23 +664,18 @@ void sl_engine_step(SL_ENGINE   *eng,
     }
 
     double z_cur[SL_MAX_KEY_DIM];
+    memset(z_cur, 0, sizeof(z_cur));
     sl_extract_key(eng, wfs, dm, eng->cur_dol, ext_key, z_cur);
 
     /* 2. Build zero-DC per-mode regressor */
     sl_build_regressor(eng, wfs, dh);
 
-    /* 3. Strictly causal delayed update for past query frame s = t - (lat_i + 1) */
-    if (learn_on)
-    {
-        sl_delayed_rls_update(eng, wfs, ol_cur, base_pf, enable_l0);
-    }
-
-    /* 4. Assign current key to GRIC cluster */
+    /* 3. Assign current key to GRIC cluster */
     int     can_spawn = learn_on && (eng->stat_n >= 16u);
     double  dist      = 0.0;
     int32_t cid       = sl_assign_cluster(eng, z_cur, can_spawn, &dist);
 
-    /* 5. Assemble Level-1 GRIC cluster weight blend */
+    /* 4. Assemble Level-1 GRIC cluster weight blend */
     double a0  = (eng->c0_yy > 1.0e-18)
                      ? fmin(1.0, fmax(0.0, eng->c0_ey / (eng->c0_yy + 1.0e-18)))
                      : 0.0;
@@ -675,10 +687,7 @@ void sl_engine_step(SL_ENGINE   *eng,
     int    have_bw_wt = 0;
     int    has_l1     = sl_blend_l1_weights(eng, z_cur, cid, dist, bw_wt, &have_bw_wt);
 
-    /* 6. Combined stability-ball projection & bounded command synthesis:
-     *    Both Level-0 alone and combined Level-0 + Level-1 are projected onto the EXACT SAME
-     *    closed-loop stability ball (max_ar_norm2, max_wfs_gain), so Level 1 can never
-     *    circumvent stability limits or add extra global gain. */
+    /* 5. Combined stability-ball projection & bounded command synthesis */
     double gain = (apply_gain < 0.0f) ? 0.0 : ((apply_gain > 1.0f) ? 1.0 : (double) apply_gain);
     if (shadow_on)
     {
@@ -818,6 +827,46 @@ void sl_engine_step(SL_ENGINE   *eng,
         l1_ss       += c1 * c1;
     }
 
+    if (ctx_out != NULL)
+    {
+        memcpy(ctx_out->z_cur, z_cur, sizeof(z_cur));
+        ctx_out->dist        = dist;
+        ctx_out->a0          = a0;
+        ctx_out->a1          = a1;
+        ctx_out->twk_ss      = twk_ss;
+        ctx_out->l1_ss       = l1_ss;
+        ctx_out->cid         = cid;
+        ctx_out->frames_next = eng->diag.frames + 1u;
+    }
+}
+
+void sl_engine_learn(SL_ENGINE         *eng,
+                     const float       *wfs,
+                     const float       *ol,
+                     const float       *base_pf,
+                     const SL_PRED_CTX *ctx,
+                     int                learn_on,
+                     int                enable_l0,
+                     const float       *out_tweak,
+                     SL_DIAG           *diag)
+{
+    if (eng == NULL || wfs == NULL || ctx == NULL || out_tweak == NULL)
+    {
+        return;
+    }
+
+    uint32_t     M      = eng->M;
+    uint32_t     p      = eng->p_feat;
+    size_t       mp     = (size_t) M * p;
+    const float *ol_cur = (ol != NULL) ? ol : wfs;
+
+    /* 6. Strictly causal delayed update for past query frame s = t - (lat_i + 1) */
+    eng->pending_cid = ctx->cid;
+    if (learn_on)
+    {
+        sl_delayed_rls_update(eng, wfs, ol_cur, base_pf, enable_l0);
+    }
+
     /* 7. Record frame into strictly causal delayed-update ring buffer */
     uint32_t h = eng->ring_head;
     memcpy(eng->ring_phi + (size_t) h * mp, eng->cur_phi, sizeof(float) * mp);
@@ -829,13 +878,18 @@ void sl_engine_step(SL_ENGINE   *eng,
            sizeof(float) * (size_t) RV_NB_BW * M);
     for (uint32_t j = 0; j < SL_MAX_KEY_DIM; j++)
     {
-        eng->ring_z[(size_t) h * SL_MAX_KEY_DIM + j] = (j < eng->key_dim) ? (float) z_cur[j] : 0.0f;
+        eng->ring_z[(size_t) h * SL_MAX_KEY_DIM + j] =
+            (j < eng->key_dim) ? (float) ctx->z_cur[j] : 0.0f;
     }
     memcpy(eng->ring_base + (size_t) h * M, eng->cur_base, sizeof(float) * M);
     memcpy(eng->ring_ol + (size_t) h * M, ol_cur, sizeof(float) * M);
     memcpy(eng->ring_wfs + (size_t) h * M, wfs, sizeof(float) * M);
     memcpy(eng->ring_tweak + (size_t) h * M, out_tweak, sizeof(float) * M);
-    eng->ring_cid[h]   = cid;
+    int32_t cid_rec    = (eng->pending_cid >= 0 && (uint32_t) eng->pending_cid < eng->k_used)
+                             ? eng->pending_cid
+                             : -1;
+    eng->pending_cid   = -1;
+    eng->ring_cid[h]   = cid_rec;
     eng->ring_valid[h] = 1u;
     eng->ring_head     = (h + 1u) & (SL_RING_SIZE - 1u);
     eng->ring_count++;
@@ -850,12 +904,12 @@ void sl_engine_step(SL_ENGINE   *eng,
     /* 8. Update diagnostics */
     eng->diag.frames++;
     eng->diag.n_clusters = eng->k_used;
-    eng->diag.last_cid   = cid;
-    eng->diag.last_dist  = (float) dist;
-    eng->diag.alpha_l0   = (float) a0;
-    eng->diag.alpha_l1   = (float) a1;
-    eng->diag.tweak_rms  = (float) sqrt(twk_ss / (double) M);
-    eng->diag.l1_rms     = (float) sqrt(l1_ss / (double) M);
+    eng->diag.last_cid   = cid_rec;
+    eng->diag.last_dist  = (float) ctx->dist;
+    eng->diag.alpha_l0   = (float) ctx->a0;
+    eng->diag.alpha_l1   = (float) ctx->a1;
+    eng->diag.tweak_rms  = (float) sqrt(ctx->twk_ss / (double) M);
+    eng->diag.l1_rms     = (float) sqrt(ctx->l1_ss / (double) M);
     eng->diag.eff_bw     = (float) (eng->cfg.rlim * eng->cfg.blend_bw *
                                     (eng->cfg.bw_adapt ? eng->bw_lad.eff_bw_mult : 1.0));
     double max_sp = 0.0;
@@ -893,4 +947,25 @@ void sl_engine_step(SL_ENGINE   *eng,
     {
         *diag = eng->diag;
     }
+}
+
+void sl_engine_step(SL_ENGINE   *eng,
+                    const float *wfs,
+                    const float *dm,
+                    const float *ol,
+                    const float *base_pf,
+                    const float *ext_key,
+                    int          learn_on,
+                    int          shadow_on,
+                    int          enable_l0,
+                    int          enable_l1,
+                    float        apply_gain,
+                    float       *out_tweak,
+                    float       *out_total,
+                    SL_DIAG     *diag)
+{
+    SL_PRED_CTX ctx;
+    sl_engine_predict(eng, wfs, dm, ol, base_pf, ext_key, learn_on, shadow_on, enable_l0,
+                      enable_l1, apply_gain, out_tweak, out_total, &ctx);
+    sl_engine_learn(eng, wfs, ol, base_pf, &ctx, learn_on, enable_l0, out_tweak, diag);
 }

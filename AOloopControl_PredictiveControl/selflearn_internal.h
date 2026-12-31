@@ -100,6 +100,7 @@ struct SL_ENGINE
     /* Strictly causal delayed-target ring buffer */
     uint32_t ring_head;
     uint64_t ring_count;
+    int32_t  pending_cid;
     float   *ring_phi;
     float   *ring_y0_fit;
     float   *ring_y0_act;

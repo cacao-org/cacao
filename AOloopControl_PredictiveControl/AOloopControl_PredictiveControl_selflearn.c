@@ -316,18 +316,6 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
     }
     uint32_t eff_modes = (p_nbmodemax > 0u && p_nbmodemax < NBmode) ? p_nbmodemax : NBmode;
 
-    IMGID imgout   = stream_connect_create_2Df32(p_outdata, NBmode, 1);
-    IMGID imgtweak = stream_connect_create_2Df32(p_outtweak, NBmode, 1);
-    IMGID imgstat  = imgid_make_from_name("");
-    if (p_out_mode == 0u && p_outstat[0] != '\0')
-    {
-        imgstat = stream_connect_create_2Df32(p_outstat, NBmode, 1);
-        memset(imgstat.im->array.F, 0, sizeof(float) * NBmode);
-        ImageStreamIO_UpdateIm(imgstat.im);
-    }
-    memset(imgout.im->array.F, 0, sizeof(float) * NBmode);
-    memset(imgtweak.im->array.F, 0, sizeof(float) * NBmode);
-
     SL_CONFIG cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.n_modes     = eff_modes;
@@ -377,13 +365,30 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
 
     float *out_twk_buf = (float *) calloc(NBmode, sizeof(float));
     float *out_tot_buf = (float *) calloc(NBmode, sizeof(float));
-    if (out_twk_buf == NULL || out_tot_buf == NULL)
+    float *snap_wfs    = (float *) calloc(eff_modes, sizeof(float));
+    float *snap_ol     = (float *) calloc(eff_modes, sizeof(float));
+    if (out_twk_buf == NULL || out_tot_buf == NULL || snap_wfs == NULL || snap_ol == NULL)
     {
+        free(snap_ol);
+        free(snap_wfs);
         free(out_twk_buf);
         free(out_tot_buf);
         sl_engine_destroy(eng);
         return RETURN_FAILURE;
     }
+
+    /* Create output streams after engine init so stream-wait sees a ready daemon */
+    IMGID imgout   = stream_connect_create_2Df32(p_outdata, NBmode, 1);
+    IMGID imgtweak = stream_connect_create_2Df32(p_outtweak, NBmode, 1);
+    IMGID imgstat  = imgid_make_from_name("");
+    if (p_out_mode == 0u && p_outstat[0] != '\0')
+    {
+        imgstat = stream_connect_create_2Df32(p_outstat, NBmode, 1);
+        memset(imgstat.im->array.F, 0, sizeof(float) * NBmode);
+        ImageStreamIO_UpdateIm(imgstat.im);
+    }
+    memset(imgout.im->array.F, 0, sizeof(float) * NBmode);
+    memset(imgtweak.im->array.F, 0, sizeof(float) * NBmode);
 
     float prev_stat = -1.0f;
 
@@ -397,8 +402,16 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
             prev_stat = -1.0f;
         }
 
-        const float *wfs_ptr  = imgwfs.im->array.F;
-        const float *ol_ptr   = (imgol.ID != -1) ? imgol.im->array.F : NULL;
+        /* Snapshot input streams before emitting imgout so post-emit learning never races
+         * with callers overwriting SHM on the next frame. */
+        memcpy(snap_wfs, imgwfs.im->array.F, sizeof(float) * eff_modes);
+        const float *wfs_ptr = snap_wfs;
+        const float *ol_ptr  = NULL;
+        if (imgol.ID != -1)
+        {
+            memcpy(snap_ol, imgol.im->array.F, sizeof(float) * eff_modes);
+            ol_ptr = snap_ol;
+        }
         const float *dm_ptr   = (imgdm.ID != -1) ? imgdm.im->array.F : NULL;
         const float *base_ptr = (imgbase.ID != -1) ? imgbase.im->array.F : NULL;
         const float *key_ptr  = (imgkey.ID != -1) ? imgkey.im->array.F : NULL;
@@ -409,7 +422,9 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
             memset(out_twk_buf + eff_modes, 0, sizeof(float) * (NBmode - eff_modes));
             if (p_out_mode == 0u)
             {
-                const float *hi_src = (base_ptr != NULL) ? base_ptr : ol_ptr;
+                const float *hi_src =
+                    (base_ptr != NULL) ? base_ptr
+                                       : ((imgol.ID != -1) ? imgol.im->array.F : NULL);
                 if (hi_src != NULL)
                 {
                     memcpy(out_tot_buf + eff_modes, hi_src + eff_modes,
@@ -426,30 +441,11 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
             }
         }
 
-        SL_DIAG diag;
-        sl_engine_step(eng, wfs_ptr, dm_ptr, ol_ptr, base_ptr, key_ptr,
-                       p_learn_on != 0, p_shadow != 0, p_enable_l0 != 0, p_enable_l1 != 0,
-                       p_apply_gain, out_twk_buf, out_tot_buf, &diag);
-
-        o_frames         = diag.frames;
-        o_updates        = diag.updates;
-        o_outliers       = diag.outliers_skipped;
-        o_gric_active    = diag.gric_active;
-        o_n_clusters     = diag.n_clusters;
-        o_last_cid       = diag.last_cid;
-        o_last_dist      = diag.last_dist;
-        o_alpha_l0       = diag.alpha_l0;
-        o_alpha_l1       = diag.alpha_l1;
-        o_oos_vr_l0_pct  = diag.oos_vr_l0_pct;
-        o_oos_vr_l1_pct  = diag.oos_vr_l1_pct;
-        o_oos_vr_tot_pct = diag.oos_vr_tot_pct;
-        o_tweak_rms        = diag.tweak_rms;
-        o_l1_rms           = diag.l1_rms;
-        o_eff_bw           = diag.eff_bw;
-        o_split_score      = diag.split_score;
-        o_best_merge_ratio = (diag.best_merge_ratio < 1.0e12f) ? diag.best_merge_ratio : -1.0f;
-        o_merges_done      = diag.merges_done;
-        o_intrinsic_k5     = diag.intrinsic_k_5pct;
+        /* 1. Critical-path prediction only (~20 us): emit imgout immediately to wake mfilt */
+        SL_PRED_CTX pctx;
+        sl_engine_predict(eng, wfs_ptr, dm_ptr, ol_ptr, base_ptr, key_ptr,
+                          p_learn_on != 0, p_shadow != 0, p_enable_l0 != 0, p_enable_l1 != 0,
+                          p_apply_gain, out_twk_buf, out_tot_buf, &pctx);
 
         if (p_out_mode == 0u && imgstat.ID != -1)
         {
@@ -462,9 +458,9 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
             else
             {
                 uint32_t rsteps = (p_rampsteps > 0u) ? p_rampsteps : 1u;
-                float    sval   = (diag.frames >= (uint64_t) rsteps)
+                float    sval   = (pctx.frames_next >= (uint64_t) rsteps)
                                       ? 1.0f
-                                      : ((float) diag.frames / (float) rsteps);
+                                      : ((float) pctx.frames_next / (float) rsteps);
                 if (base_ptr != NULL && p_shadow != 0)
                 {
                     sval = 1.0f;
@@ -494,6 +490,31 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
         imgout.md[0].write = 1;
         memcpy(imgout.im->array.F, out_tot_buf, sizeof(float) * NBmode);
         processinfo_update_output_stream(processinfo, imgout.im, NULL);
+
+        /* 2. Off-critical-path learning: delayed RLS Cholesky, GRIC transfer-loss & merges */
+        SL_DIAG diag;
+        sl_engine_learn(eng, wfs_ptr, ol_ptr, base_ptr, &pctx, p_learn_on != 0,
+                        p_enable_l0 != 0, out_twk_buf, &diag);
+
+        o_frames           = diag.frames;
+        o_updates          = diag.updates;
+        o_outliers         = diag.outliers_skipped;
+        o_gric_active      = diag.gric_active;
+        o_n_clusters       = diag.n_clusters;
+        o_last_cid         = diag.last_cid;
+        o_last_dist        = diag.last_dist;
+        o_alpha_l0         = diag.alpha_l0;
+        o_alpha_l1         = diag.alpha_l1;
+        o_oos_vr_l0_pct    = diag.oos_vr_l0_pct;
+        o_oos_vr_l1_pct    = diag.oos_vr_l1_pct;
+        o_oos_vr_tot_pct   = diag.oos_vr_tot_pct;
+        o_tweak_rms        = diag.tweak_rms;
+        o_l1_rms           = diag.l1_rms;
+        o_eff_bw           = diag.eff_bw;
+        o_split_score      = diag.split_score;
+        o_best_merge_ratio = (diag.best_merge_ratio < 1.0e12f) ? diag.best_merge_ratio : -1.0f;
+        o_merges_done      = diag.merges_done;
+        o_intrinsic_k5     = diag.intrinsic_k_5pct;
     }
     MILK_PROCINFO_END(self)
 
@@ -525,6 +546,8 @@ static MILK_HOT errno_t selflearn_compute(const MILK_RUNNABLE *self)
         }
     }
 
+    free(snap_ol);
+    free(snap_wfs);
     free(out_twk_buf);
     free(out_tot_buf);
     sl_engine_destroy(eng);

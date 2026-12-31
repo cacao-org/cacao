@@ -7,6 +7,7 @@
  * @brief   Predictive Filter (PF) mixing, bumpless transfer, & residual Layer-1 add-on for mfilt
  */
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -162,6 +163,10 @@ void mfilt_pf_mix(MFILT_PF_STATE     *pf,
             {
                 if (ImageStreamIO_semtimedwait(pf->imgmvalPF.im, pf->semindex_PF, &ts_dl) != 0)
                 {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
                     break;
                 }
             }

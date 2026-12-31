@@ -336,8 +336,9 @@ void sl_engine_reset(SL_ENGINE *eng)
     eng->oos_e_l0_2  = 0.0;
     eng->oos_e_l1_2  = 0.0;
 
-    eng->ring_head  = 0;
-    eng->ring_count = 0;
+    eng->ring_head   = 0;
+    eng->ring_count  = 0;
+    eng->pending_cid = -1;
     memset(eng->ring_valid, 0, sizeof(eng->ring_valid));
     memset(eng->ring_cid, 0, sizeof(eng->ring_cid));
 

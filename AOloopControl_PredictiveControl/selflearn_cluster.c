@@ -9,6 +9,9 @@
  *          cluster merging for selflearn.
  */
 
+#ifdef _OPENMP
+#    include <omp.h>
+#endif
 #include <math.h>
 #include <string.h>
 
@@ -118,15 +121,17 @@ static void rls_solve_only(const double *Gm,
                            const double *bm,
                            double       *wm,
                            uint32_t      p,
+                           uint32_t      idx_wsh,
                            double        lam)
 {
     double L[SL_MAX_PFEAT * SL_MAX_PFEAT];
     double y[SL_MAX_PFEAT];
     for (uint32_t i = 0; i < p; i++)
     {
+        double lam_i = (i >= idx_wsh) ? (4.0 * lam) : lam;
         for (uint32_t j = 0; j <= i; j++)
         {
-            double s = Gm[(size_t) i * p + j] + ((i == j) ? lam : 0.0);
+            double s = Gm[(size_t) i * p + j] + ((i == j) ? lam_i : 0.0);
             for (uint32_t k = 0; k < j; k++)
             {
                 s -= L[i * p + k] * L[j * p + k];
@@ -236,10 +241,20 @@ static void sl_merge_cluster_pair(SL_ENGINE *eng, uint32_t bi, uint32_t bj)
     {
         Bi[q] += Bj[q];
     }
+    uint32_t idx_wsh = p - eng->n_wsh;
+#ifdef _OPENMP
+    int nt_sl = omp_get_max_threads();
+    if (nt_sl > 4)
+    {
+        nt_sl = 4;
+    }
+    int sl_par = (nt_sl > 1) && (M >= 256u || (M >= 128u && p >= 16u));
+#    pragma omp parallel for schedule(static) num_threads(nt_sl) if (sl_par)
+#endif
     for (uint32_t m = 0; m < M; m++)
     {
         rls_solve_only(Gi + (size_t) m * p * p, Bi + (size_t) m * p, Wi + (size_t) m * p, p,
-                       eng->cfg.lam1);
+                       idx_wsh, eng->cfg.lam1);
     }
 
     /* Compact slots bj+1 .. k_used-1 down by 1 */
@@ -269,7 +284,7 @@ static void sl_merge_cluster_pair(SL_ENGINE *eng, uint32_t bi, uint32_t bj)
     eng->k_used--;
     eng->diag.merges_done++;
 
-    /* Remap pending ring-buffer cluster IDs */
+    /* Remap pending ring-buffer & in-flight cluster IDs */
     for (uint32_t s = 0; s < SL_RING_SIZE; s++)
     {
         if (eng->ring_cid[s] == (int32_t) bj)
@@ -280,6 +295,14 @@ static void sl_merge_cluster_pair(SL_ENGINE *eng, uint32_t bi, uint32_t bj)
         {
             eng->ring_cid[s]--;
         }
+    }
+    if (eng->pending_cid == (int32_t) bj)
+    {
+        eng->pending_cid = (int32_t) bi;
+    }
+    else if (eng->pending_cid > (int32_t) bj)
+    {
+        eng->pending_cid--;
     }
 
     sl_resync_gric_anchors(eng);

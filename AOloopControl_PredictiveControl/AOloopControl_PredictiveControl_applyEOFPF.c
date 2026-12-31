@@ -311,9 +311,9 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
     ImageStreamIO_UpdateIm(imgoutstat.im);
     ImageStreamIO_UpdateIm(imgout_vel.im);
 
-    float *hist_ring    = NULL;
-    float *hist_gx_ring = NULL;
-    float *hist_gy_ring = NULL;
+    float *hist_ring = NULL;
+    float *hist_tm   = NULL;
+    size_t tm_stride = 3u * (size_t) P_ring;
     if (posix_memalign((void **) &hist_ring, 64, sizeof(float) * (size_t) NBmode * P_ring) != 0 ||
         hist_ring == NULL)
     {
@@ -323,21 +323,16 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
     memset(hist_ring, 0, sizeof(float) * (size_t) NBmode * P_ring);
     if (trans_mode)
     {
-        if (posix_memalign((void **) &hist_gx_ring, 64,
-                           sizeof(float) * (size_t) NBmode * P_ring) != 0 ||
-            hist_gx_ring == NULL ||
-            posix_memalign((void **) &hist_gy_ring, 64,
-                           sizeof(float) * (size_t) NBmode * P_ring) != 0 ||
-            hist_gy_ring == NULL)
+        if (posix_memalign((void **) &hist_tm, 64,
+                           sizeof(float) * (size_t) NBmode * tm_stride) != 0 ||
+            hist_tm == NULL)
         {
-            free(hist_gy_ring);
-            free(hist_gx_ring);
+            free(hist_tm);
             free(hist_ring);
             eofpf_trans_free(&tops);
             return RETURN_FAILURE;
         }
-        memset(hist_gx_ring, 0, sizeof(float) * (size_t) NBmode * P_ring);
-        memset(hist_gy_ring, 0, sizeof(float) * (size_t) NBmode * P_ring);
+        memset(hist_tm, 0, sizeof(float) * (size_t) NBmode * tm_stride);
     }
 
     float *out_buf     = NULL;
@@ -348,8 +343,7 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
     {
         free(out_vel_buf);
         free(out_buf);
-        free(hist_gy_ring);
-        free(hist_gx_ring);
+        free(hist_tm);
         free(hist_ring);
         eofpf_trans_free(&tops);
         return RETURN_FAILURE;
@@ -364,8 +358,7 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
     {
         free(out_vel_buf);
         free(out_buf);
-        free(hist_gy_ring);
-        free(hist_gx_ring);
+        free(hist_tm);
         free(hist_ring);
         eofpf_trans_free(&tops);
         return RETURN_FAILURE;
@@ -421,16 +414,36 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
 
             if (!pf_ready || eff_modes == 0u)
             {
-                float *gx_cur = &hist_gx_ring[(size_t) head * NBmode];
-                float *gy_cur = &hist_gy_ring[(size_t) head * NBmode];
+                const uint32_t *restrict col_idx = tops.ready ? tops.col_idx : NULL;
+                const float *restrict dx_w       = tops.ready ? tops.dx_w : NULL;
+                const float *restrict dy_w       = tops.ready ? tops.dy_w : NULL;
+                uint32_t m_tops                  = 0u;
                 if (tops.ready)
                 {
-                    eofpf_trans_apply_frame(&tops, a_in, NBmode, gx_cur, gy_cur, nt);
+                    m_tops = (tops.n_modes < NBmode) ? tops.n_modes : NBmode;
                 }
-                else
+                uint32_t k_tops = tops.ready ? tops.K : 0u;
+#pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1 && NBmode >= 64u)
+                for (uint32_t m = 0; m < NBmode; m++)
                 {
-                    memset(gx_cur, 0, sizeof(float) * NBmode);
-                    memset(gy_cur, 0, sizeof(float) * NBmode);
+                    float gxm = 0.0f;
+                    float gym = 0.0f;
+                    if (m < m_tops)
+                    {
+                        const uint32_t *restrict ci = &col_idx[(size_t) m * k_tops];
+                        const float *restrict rx    = &dx_w[(size_t) m * k_tops];
+                        const float *restrict ry    = &dy_w[(size_t) m * k_tops];
+                        for (uint32_t r = 0; r < k_tops; r++)
+                        {
+                            float av = a_in[ci[r]];
+                            gxm     += rx[r] * av;
+                            gym     += ry[r] * av;
+                        }
+                    }
+                    float *restrict hm_s = &hist_tm[(size_t) m * tm_stride];
+                    hm_s[head]           = a_in[m];
+                    hm_s[P_ring + head]  = gxm;
+                    hm_s[2u * P_ring + head] = gym;
                 }
             }
         }
@@ -455,12 +468,18 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
 
             if (trans_mode)
             {
-                size_t slot_off[EOFPF_MAX_ORDER];
-                for (uint32_t k = 0; k < P_ring; k++)
+                size_t   slot_off[EOFPF_MAX_ORDER];
+                uint32_t tail_slot[EOFPF_MAX_ORDER];
+                for (uint32_t k = 0; k < P; k++)
                 {
                     uint32_t slot = (head + P_ring - k) % P_ring;
                     slot_off[k]   = (size_t) slot * NBmode;
                 }
+                for (uint32_t t = 0; t < diag_tail; t++)
+                {
+                    tail_slot[t] = (head + P_ring - (P + t)) % P_ring;
+                }
+                uint32_t seg1 = (head + 1u < P) ? (head + 1u) : P;
 
                 const float *restrict pf_w_lo = NULL;
                 uint32_t n_lo_live            = 0u;
@@ -478,19 +497,17 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
 
                 uint32_t lo_stride_k             = (n_lo_live > 0u) ? img_pflo.md[0].size[1] : 0u;
                 uint32_t lo_row_len              = lo_stride_k * P;
-                float *restrict gx_cur           = &hist_gx_ring[slot_off[0]];
-                float *restrict gy_cur           = &hist_gy_ring[slot_off[0]];
                 const uint32_t *restrict col_idx = tops.ready ? tops.col_idx : NULL;
                 const float *restrict dx_w       = tops.ready ? tops.dx_w : NULL;
                 const float *restrict dy_w       = tops.ready ? tops.dy_w : NULL;
-                uint32_t m_tops = 0u;
+                uint32_t m_tops                  = 0u;
                 if (tops.ready)
                 {
                     m_tops = (tops.n_modes < NBmode) ? tops.n_modes : NBmode;
                 }
-                uint32_t k_tops                  = tops.ready ? tops.K : 0u;
+                uint32_t k_tops = tops.ready ? tops.K : 0u;
 
-                /* Fused single-barrier parallel pass: sparse (Dx, Dy) + [Self, Dx, Dy] FIR */
+                /* Fused single-barrier pass: sparse (Dx, Dy) + L1-contiguous mode-major FIR */
 #pragma omp parallel for schedule(static) num_threads(nt) if (nt > 1 && NBmode >= 64u)
                 for (uint32_t m = 0; m < NBmode; m++)
                 {
@@ -508,8 +525,12 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
                             gym     += ry[r] * av;
                         }
                     }
-                    gx_cur[m] = gxm;
-                    gy_cur[m] = gym;
+                    float *restrict hm_s = &hist_tm[(size_t) m * tm_stride];
+                    float *restrict hm_x = hm_s + P_ring;
+                    float *restrict hm_y = hm_x + P_ring;
+                    hm_s[head]           = a_in[m];
+                    hm_x[head]           = gxm;
+                    hm_y[head]           = gym;
 
                     if (m >= eff_modes)
                     {
@@ -522,15 +543,19 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
                     const float *restrict w_gy   = row + 2u * P;
                     float acc                    = w_self[0] * a_in[m] + w_gx[0] * gxm +
                                                    w_gy[0] * gym;
-                    for (uint32_t k = 1u; k < P; k++)
+                    for (uint32_t k = 1u; k < seg1; k++)
                     {
-                        size_t off = slot_off[k] + m;
-                        acc       += w_self[k] * hist_ring[off] + w_gx[k] * hist_gx_ring[off] +
-                                     w_gy[k] * hist_gy_ring[off];
+                        uint32_t s = head - k;
+                        acc       += w_self[k] * hm_s[s] + w_gx[k] * hm_x[s] + w_gy[k] * hm_y[s];
+                    }
+                    for (uint32_t k = seg1; k < P; k++)
+                    {
+                        uint32_t s = P_ring + head - k;
+                        acc       += w_self[k] * hm_s[s] + w_gx[k] * hm_x[s] + w_gy[k] * hm_y[s];
                     }
                     for (uint32_t t = 0; t < diag_tail; t++)
                     {
-                        acc += row[3u * P + t] * hist_ring[slot_off[P + t] + m];
+                        acc += row[3u * P + t] * hm_s[tail_slot[t]];
                     }
                     if (m < n_lo_live && pf_w_lo != NULL)
                     {
@@ -555,16 +580,21 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
                         const float *restrict w_vgy   = vrow + 2u * P;
                         float vacc                    = w_vself[0] * a_in[m] + w_vgx[0] * gxm +
                                                         w_vgy[0] * gym;
-                        for (uint32_t k = 1u; k < P; k++)
+                        for (uint32_t k = 1u; k < seg1; k++)
                         {
-                            size_t off = slot_off[k] + m;
-                            vacc      += w_vself[k] * hist_ring[off] +
-                                         w_vgx[k] * hist_gx_ring[off] +
-                                         w_vgy[k] * hist_gy_ring[off];
+                            uint32_t s = head - k;
+                            vacc      += w_vself[k] * hm_s[s] + w_vgx[k] * hm_x[s] +
+                                         w_vgy[k] * hm_y[s];
+                        }
+                        for (uint32_t k = seg1; k < P; k++)
+                        {
+                            uint32_t s = P_ring + head - k;
+                            vacc      += w_vself[k] * hm_s[s] + w_vgx[k] * hm_x[s] +
+                                         w_vgy[k] * hm_y[s];
                         }
                         for (uint32_t t = 0; t < diag_tail; t++)
                         {
-                            vacc += vrow[3u * P + t] * hist_ring[slot_off[P + t] + m];
+                            vacc += vrow[3u * P + t] * hm_s[tail_slot[t]];
                         }
                         out_vel_buf[m] = vacc;
                     }
@@ -718,8 +748,7 @@ static MILK_HOT errno_t applyEOFPF_compute(const MILK_RUNNABLE *self)
     free(x_pack);
     free(out_vel_buf);
     free(out_buf);
-    free(hist_gy_ring);
-    free(hist_gx_ring);
+    free(hist_tm);
     free(hist_ring);
     return RETURN_SUCCESS;
 }
