@@ -340,7 +340,8 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
             };
             dmclip_active = mfilt_dmclip_step(&state->dmclip, &dc_cfg, NBmode, (int) compOL,
                                               mfilt_psol_prev_dm_slot(&state->psol, NBmode),
-                                              state->mvalDMc, dcimg, dcnimg);
+                                              state->mvalDMc, state->mvalout,
+                                              state->mlimitcntarray, dcimg, dcnimg);
         }
 
         /* Optional live reconstructor modal gain stream (aolN_wfsRecGain) */

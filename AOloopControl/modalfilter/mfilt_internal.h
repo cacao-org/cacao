@@ -547,6 +547,8 @@ int  mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
                        int                     comp_ol,
                        float                  *dm_prev,
                        float                  *mvalDMc,
+                       const float            *mvalout,
+                       long                   *mlimitcntarray,
                        IMAGE                  *imgarr,
                        long                    nimg);
 

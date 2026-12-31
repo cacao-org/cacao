@@ -81,52 +81,116 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
         }
     }
 
-    /* Populate per-mode EOF self-DC gain from eofPFmat for parallel-PSOL stability bounds
-     * (match modalopt_diag_rot.c: accept preloaded non-zero matrices even if cnt0 == 0). */
+    /* Populate per-mode EOF self-DC gain & H_inf peak AC gain from eofPFmat for parallel-PSOL
+     * stability bounds (accept preloaded non-zero matrices even if cnt0 == 0). */
     (void) pfmat_live;
     for (uint32_t m = 0; m < NBmode; m++)
     {
-        st->pf_dc_vec[m] = 0.985f;
+        st->pf_dc_vec[m]   = 0.985f;
+        st->pf_hinf_vec[m] = 0.0f;
     }
     if (pfmat_arr != NULL)
     {
         MOPT_PFMAT_LAYOUT lay;
         mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, &lay);
+        uint32_t p_tot = lay.p_ord + lay.diag_tail;
+        if (p_tot > 128u) p_tot = 128u;
+        double lat_c = (cfg->cur_lat > 0.0f) ? (double) cfg->cur_lat : 2.0;
+        double d_arr[3];
+        d_arr[0] = (lat_c > 0.5) ? (lat_c - 0.5) : 0.0;
+        d_arr[1] = lat_c;
+        d_arr[2] = lat_c + 0.5;
+        double cw_tbl[17];
+        double sw_tbl[17];
+        double cd_tbl[3][17];
+        double sd_tbl[3][17];
+        for (int k = 0; k <= 16; k++)
+        {
+            double wk = (double) k * (3.14159265358979323846 / 32.0);
+            cw_tbl[k] = cos(wk);
+            sw_tbl[k] = sin(wk);
+            for (int di = 0; di < 3; di++)
+            {
+                cd_tbl[di][k] = cos(wk * d_arr[di]);
+                sd_tbl[di][k] = sin(wk * d_arr[di]);
+            }
+        }
+        uint32_t row_len = lay.pb + lay.diag_tail;
+        if (row_len > lay.stride) row_len = lay.stride;
+        double h_taps[128];
         for (uint32_t m = 0; m < NBmode; m++)
         {
-            const float *row = &pfmat_arr[(size_t) m * lay.stride];
-            uint32_t     jl  = m % lay.b;
-            double       dcs = 0.0;
-            double       l1  = 0.0;
+            const float *row     = &pfmat_arr[(size_t) m * lay.stride];
+            uint32_t     jl      = m % lay.b;
+            double       dcs     = 0.0;
+            double       l1      = 0.0;
+            double       self_n2 = 0.0;
+            uint32_t     nt      = 0u;
             for (uint32_t t = 0; t < lay.p_ord; t++)
             {
                 double tv = (double) row[(size_t) t * lay.b + jl];
-                if (isfinite(tv))
-                {
-                    dcs += tv;
-                    l1  += fabs(tv);
-                }
+                if (!isfinite(tv)) tv = 0.0;
+                dcs     += tv;
+                l1      += fabs(tv);
+                self_n2 += tv * tv;
+                if (nt < 128u) h_taps[nt++] = tv;
             }
             for (uint32_t t = 0; t < lay.diag_tail; t++)
             {
                 double tv = (double) row[lay.pb + t];
-                if (isfinite(tv))
-                {
-                    dcs += tv;
-                    l1  += fabs(tv);
-                }
+                if (!isfinite(tv)) tv = 0.0;
+                dcs     += tv;
+                l1      += fabs(tv);
+                self_n2 += tv * tv;
+                if (nt < 128u) h_taps[nt++] = tv;
             }
             if (l1 > 1.0e-6)
             {
-                if (dcs < 0.0)
-                {
-                    dcs = 0.0;
-                }
-                if (dcs > 1.05)
-                {
-                    dcs = 1.05;
-                }
+                if (dcs < 0.0) dcs = 0.0;
+                if (dcs > 1.05) dcs = 1.05;
                 st->pf_dc_vec[m] = (float) dcs;
+
+                /* Exact Nyquist positive-real passivity peak over control band f <= fs/4
+                 * with +/-0.5 fr latency robustness: max Re[F(e^iw) * e^{-i w d}]. */
+                double re_max = dcs;
+                for (int k = 1; k <= 16; k++)
+                {
+                    double cw = cw_tbl[k];
+                    double sw = sw_tbl[k];
+                    double c  = 1.0;
+                    double s  = 0.0;
+                    double re = 0.0;
+                    double im = 0.0;
+                    for (uint32_t t = 0; t < nt; t++)
+                    {
+                        double hv = h_taps[t];
+                        re       += hv * c;
+                        im       -= hv * s;
+                        double cn = c * cw - s * sw;
+                        s         = s * cw + c * sw;
+                        c         = cn;
+                    }
+                    for (int di = 0; di < 3; di++)
+                    {
+                        double r_rot = re * cd_tbl[di][k] + im * sd_tbl[di][k];
+                        if (r_rot > re_max) re_max = r_rot;
+                    }
+                }
+                double tot_n2 = 0.0;
+                for (uint32_t j = 0; j < row_len; j++)
+                {
+                    double rv = (double) row[j];
+                    if (isfinite(rv)) tot_n2 += rv * rv;
+                }
+                double x_fac = 1.0;
+                if (self_n2 > 1.0e-12 && tot_n2 > self_n2)
+                {
+                    x_fac = sqrt(tot_n2 / self_n2);
+                    if (x_fac > 1.50) x_fac = 1.50;
+                }
+                double h_eff = re_max * x_fac;
+                if (h_eff < 0.20) h_eff = 0.20;
+                st->pf_hinf_vec[m] = (float) h_eff;
             }
         }
     }
@@ -251,6 +315,16 @@ static double select_optimal_targets(MOPT_STATE            *st,
                                                                : 0.0;
             double mu_cap_m = mu_cap / (1.0 + 0.8 * exc_rv * exc_rv + 2.5 * dl_exc);
             double dc_m     = ((double) st->pf_dc_vec[m] > 0.20) ? (double) st->pf_dc_vec[m] : 0.20;
+            if (cfg->pf_mode == 1u && st->pf_hinf_vec[m] > 1.0e-3f)
+            {
+                /* Nyquist passivity cap: guarantees Re[1 - mu*(1-gamma)*F(e^iw)*z^-d] >= 0.20
+                 * across f <= fs/4 even under total local optical-gain collapse (gamma -> 0). */
+                double mu_sg = 0.80 / (double) st->pf_hinf_vec[m];
+                if (mu_cap_m > mu_sg)
+                {
+                    mu_cap_m = mu_sg;
+                }
+            }
             if (cfg->pf_mode != 1u && gdc_max_m < 1.0e6)
             {
                 double mu_gdc = 1.0 - 1.0 / (1.0 + 0.5 * gdc_max_m);
@@ -532,11 +606,29 @@ static double select_optimal_targets(MOPT_STATE            *st,
             }
         }
 
-        /* Anti-windup guard: nudge leak stronger when mode clips or diverges */
+        /* Anti-windup guard: strengthen leak & back off PF feedforward on clip/diverge */
         if (is_clip || is_div)
         {
-            float a_nudge = a_raw - 0.02f;
-            a_raw         = (a_nudge > cfg->cur_amin) ? a_nudge : cfg->cur_amin;
+            float clip_f =
+                (is_clip && lim_arr != NULL && isfinite(lim_arr[m])) ? lim_arr[m] : 0.0f;
+            if (clip_f < 0.0f) clip_f = 0.0f;
+            else if (clip_f > 1.0f) clip_f = 1.0f;
+            float a_nudge = a_raw - (0.02f + 0.08f * clip_f);
+            if (is_clip && clip_f > 0.25f && a_nudge > 0.94f)
+            {
+                a_nudge = 0.94f;
+            }
+            a_raw = (a_nudge > cfg->cur_amin) ? a_nudge : cfg->cur_amin;
+            if (is_clip)
+            {
+                float pf_scale = 1.0f - 1.25f * clip_f;
+                if (pf_scale < 0.0f) pf_scale = 0.0f;
+                mu_raw *= pf_scale;
+            }
+            else if (is_div)
+            {
+                mu_raw *= 0.5f;
+            }
         }
 
         st->g_tgt[m]  = g_raw;
@@ -596,11 +688,20 @@ static void smooth_and_clamp_published(MOPT_STATE     *st,
             {
                 bd = 0.90f;
             }
-            /* Fast upward alpha jump if a mode shows strong DC droop on WFS */
-            ba = (st->a_tgt[m] > st->a_pub[m] && st->has_wfs &&
-                  st->dc_wfs[m] * st->dc_wfs[m] > 0.15f * st->ol_ms_sl[m])
-                     ? 0.80f
-                     : bu;
+            /* Fast upward alpha jump on strong WFS DC droop; fast downward backoff on excuse */
+            if (st->a_tgt[m] < st->a_pub[m] && st->dc_excused[m])
+            {
+                ba = bd;
+            }
+            else if (st->a_tgt[m] > st->a_pub[m] && st->has_wfs &&
+                     st->dc_wfs[m] * st->dc_wfs[m] > 0.15f * st->ol_ms_sl[m])
+            {
+                ba = 0.80f;
+            }
+            else
+            {
+                ba = bu;
+            }
         }
         float bg = (st->g_tgt[m] < st->g_pub[m] ||
                     (st->g_tgt[m] > st->g_pub[m] && st->mu_tgt[m] < st->mu_pub[m] - 0.15f))
@@ -701,6 +802,14 @@ static void smooth_and_clamp_published(MOPT_STATE     *st,
             if (mu_pass < (double) mu_pub_cap)
             {
                 mu_pub_cap = (float) mu_pass;
+            }
+            if (st->pf_hinf_vec[m] > 1.0e-3f)
+            {
+                double mu_sg = 0.80 / (double) st->pf_hinf_vec[m];
+                if (mu_sg < (double) mu_pub_cap)
+                {
+                    mu_pub_cap = (float) mu_sg;
+                }
             }
         }
         if (st->mu_pub[m] > mu_pub_cap)

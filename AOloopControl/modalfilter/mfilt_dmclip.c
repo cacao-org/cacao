@@ -264,6 +264,8 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
                       int                     comp_ol,
                       float                  *dm_prev,
                       float                  *mvalDMc,
+                      const float            *mvalout,
+                      long                   *mlimitcntarray,
                       IMAGE                  *imgarr,
                       long                    nimg)
 {
@@ -303,11 +305,12 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
         mfilt_dmclip_refresh_norms(dc, NBmode);
     }
 
-    const float *restrict u_disp = dc->imgDMclip.im->array.F;
-    const uint32_t        npix   = dc->npix;
-    uint32_t              nclip  = 0;
-    float                 pk     = 0.0f;
-    float                 pk_def = 0.0f;
+    const float *restrict u_disp  = dc->imgDMclip.im->array.F;
+    const uint32_t        npix    = dc->npix;
+    uint32_t              nclip   = 0;
+    float                 pk      = 0.0f;
+    float                 pk_def  = 0.0f;
+    double                sum_du2 = 0.0;
 
     if (use_defstream)
     {
@@ -325,6 +328,7 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
             {
                 dc->idx[nclip] = p;
                 dc->du[nclip]  = dw;
+                sum_du2       += (double) dw * (double) dw;
                 nclip++;
             }
         }
@@ -346,6 +350,7 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
             {
                 dc->idx[nclip] = p;
                 dc->du[nclip]  = dw;
+                sum_du2       += (double) dw * (double) dw;
                 nclip++;
             }
         }
@@ -363,6 +368,7 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
                 float dw       = umax - u;
                 dc->idx[nclip] = p;
                 dc->du[nclip]  = dw;
+                sum_du2       += (double) dw * (double) dw;
                 if (-dw > pk_def) pk_def = -dw;
                 nclip++;
             }
@@ -371,6 +377,7 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
                 float dw       = -umax - u;
                 dc->idx[nclip] = p;
                 dc->du[nclip]  = dw;
+                sum_du2       += (double) dw * (double) dw;
                 if (dw > pk_def) pk_def = dw;
                 nclip++;
             }
@@ -390,17 +397,21 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
     if (g_aw < 0.0f) g_aw = 0.0f;
     else if (g_aw > g_aw_cap) g_aw = g_aw_cap;
 
-    float g_psol = use_realized_fb ? cfg->psol_gain : (1.5f * g_aw);
+    float g_psol = cfg->psol_gain;
     if (g_psol < 0.0f) g_psol = 0.0f;
-    else if (g_psol > (use_realized_fb ? 1.0f : 0.70f)) g_psol = use_realized_fb ? 1.0f : 0.70f;
+    else if (g_psol > 1.0f) g_psol = 1.0f;
 
     const float *restrict    pinv = dc->pinv;
     const uint32_t *restrict cidx = dc->idx;
     const float *restrict    cdu  = dc->du;
     float *restrict          prev = (comp_ol == 1) ? dm_prev : NULL;
 
+    const float du_rms     = sqrtf((float) (sum_du2 / (double) npix));
+    const float clip_m_thr = (0.05f * du_rms > 0.002f) ? (0.05f * du_rms) : 0.002f;
+    const int   flag_clip  = (mlimitcntarray != NULL && pk_def > 0.02f);
+
     uint32_t m_start = (cfg->start < NBmode) ? cfg->start : NBmode;
-    uint32_t mi_beg  = (use_realized_fb && prev != NULL) ? 0u : m_start;
+    uint32_t mi_beg  = (prev != NULL) ? 0u : m_start;
     for (uint32_t mi = 0; mi < mi_beg; mi++)
     {
         dc->aw[mi] = 0.0f;
@@ -419,9 +430,15 @@ int mfilt_dmclip_step(MFILT_DMCLIP_STATE     *dc,
         }
         if (mi >= m_start)
         {
+            float u_cur  = (mvalout != NULL) ? mvalout[mi] : mvalDMc[mi];
             float aw     = g_aw * acc;
             dc->aw[mi]   = aw;
             mvalDMc[mi] += aw;
+            if (flag_clip && acc * u_cur < 0.0f && fabsf(acc) > clip_m_thr &&
+                fabsf(u_cur) > 0.05f * du_rms)
+            {
+                mlimitcntarray[mi]++;
+            }
         }
         else
         {

@@ -865,6 +865,7 @@ void mopt_state_free(MOPT_STATE *st)
     free(st->mu_tgt);
     free(st->og_vec);
     free(st->pf_dc_vec);
+    free(st->pf_hinf_vec);
     free(st->ring_scl);
     free(st->pf_ring_scl);
     free(st->ring_flg);
@@ -960,6 +961,7 @@ int mopt_state_alloc(MOPT_STATE *st,
     st->mu_tgt       = (float *) calloc(NBmode, sizeof(float));
     st->og_vec       = (float *) calloc(NBmode, sizeof(float));
     st->pf_dc_vec    = (float *) calloc(NBmode, sizeof(float));
+    st->pf_hinf_vec  = (float *) calloc(NBmode, sizeof(float));
     st->ring_scl     = (float *) calloc(NBmode, sizeof(float));
     st->pf_ring_scl  = (float *) calloc(NBmode, sizeof(float));
     st->ring_flg     = (uint8_t *) calloc(NBmode, sizeof(uint8_t));
@@ -997,7 +999,8 @@ int mopt_state_alloc(MOPT_STATE *st,
         !st->ol_tot_vec || !st->wfs_ms_sl || !st->gdc_cap_vec || !st->n_eff_m ||
         !st->n_eff_pf || !st->pf_dec_valid || !st->pf_active || !st->pf_was_act || !st->mode_snr ||
         !st->tau_mem_m || !st->g_pub || !st->a_pub || !st->mu_pub || !st->g_tgt || !st->a_tgt ||
-        !st->mu_tgt || !st->og_vec || !st->pf_dc_vec || !st->ring_scl || !st->pf_ring_scl ||
+        !st->mu_tgt || !st->og_vec || !st->pf_dc_vec || !st->pf_hinf_vec || !st->ring_scl ||
+        !st->pf_ring_scl ||
         !st->ring_flg || !st->ring_cln || !st->pf_ring_cln || !st->dc_excused || !st->med_buf ||
         !st->dc_wfs || !st->r_coord || !st->eb_bof || !st->geff_out || !st->bw_out ||
         !st->dc_out || !st->eb_bin_y || !st->eb_sm_y || !pf_ok)

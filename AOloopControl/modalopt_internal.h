@@ -221,6 +221,7 @@ extern "C"
         float    *mu_tgt;
         float    *og_vec;
         float    *pf_dc_vec;
+        float    *pf_hinf_vec;
         float    *ring_scl;
         float    *pf_ring_scl;
         uint8_t  *ring_flg;
