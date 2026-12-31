@@ -521,6 +521,7 @@ static int pywfs_ctx_load_caldir(
                m2p_raw + (size_t) r * (size_t) np,
                (size_t) np * sizeof(float));
     }
+    pywfs_ctx_init_junc_dm(ctx, m2p_raw);
     free(p2m_raw);
     free(m2p_raw);
     pywfs_ctx_init_lowprec(ctx);
@@ -636,6 +637,10 @@ static void pywfs_ctx_free(pywfs_fft_ctx_t *ctx)
     free(ctx->p2m_bf16);
     free(ctx->phi_bf16);
     free(ctx->m2p);
+    free(ctx->m2p_T);
+    free(ctx->m2p_T_f16);
+    free(ctx->m2p_T_f16_sc);
+    free(ctx->dm_del_pad);
     free(ctx->phi_prev);
     free(ctx->chi_prev);
     free(ctx->dm_ring);

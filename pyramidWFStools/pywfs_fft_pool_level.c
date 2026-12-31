@@ -528,6 +528,21 @@ int pywfs_level_init_ex(
                         }
                     }
                     lv->has_junc_reg = 1;
+                    size_t jgsz      = (size_t) (lv->n_wf + 2) * (size_t) lv->wf_stride + 32u;
+                    lv->phi_dm =
+                        (float *) pywfs_aligned_calloc((size_t) lv->n_pup_pad, sizeof(float));
+                    lv->junc_rhs =
+                        (float *) pywfs_aligned_calloc((size_t) lv->n_pup_pad, sizeof(float));
+                    lv->phi_dm_2d_raw   = (float *) pywfs_aligned_calloc(jgsz, sizeof(float));
+                    lv->junc_rhs_2d_raw = (float *) pywfs_aligned_calloc(jgsz, sizeof(float));
+                    if (lv->phi_dm_2d_raw != NULL)
+                    {
+                        lv->phi_dm_2d = lv->phi_dm_2d_raw + lv->wf_stride;
+                    }
+                    if (lv->junc_rhs_2d_raw != NULL)
+                    {
+                        lv->junc_rhs_2d = lv->junc_rhs_2d_raw + lv->wf_stride;
+                    }
                 }
             }
             free(d_other);
@@ -905,6 +920,10 @@ void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->junc_wU_2d);
     free(lv->junc_wD_2d);
     free(lv->junc_diag_2d);
+    free(lv->phi_dm);
+    free(lv->junc_rhs);
+    free(lv->phi_dm_2d_raw);
+    free(lv->junc_rhs_2d_raw);
     free(lv->phi_2d_raw);
     free(lv->Ep_re_2d_raw);
     free(lv->Ep_im_2d_raw);

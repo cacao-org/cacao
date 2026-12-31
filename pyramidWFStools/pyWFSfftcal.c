@@ -68,7 +68,7 @@ static double   p_proj_ridge     = 1e-4;
 static int64_t  p_seg_islands    = 1;
 static int64_t  p_gain_cal       = 1;
 static int64_t  p_null_islands   = 0;
-static int64_t  p_osamp          = 0; /* 0=auto (2 if inpup>=n_cam & n_cam<=192 else 1), 1, 2 */
+static int64_t  p_osamp          = 0; /* 0=auto (2 if inpup>=n_cam & n_cam<=128 else 1), 1, 2 */
 static uint32_t p_n_inc_samples  = 64;
 static uint32_t p_fish_blk_nmode = 128;
 
@@ -131,7 +131,7 @@ static float    o_cal_sec     = 0.0f;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "oblique island-piston nulling in p2m (only when DM modes do not null petals)")            \
     X(".osamp", &p_osamp, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
-      "optical grid oversampling: 0=auto (2 if inpup>=n_cam & n_cam<=192 else 1), 1=1x, 2=2x")   \
+      "optical grid oversampling: 0=auto (2 if inpup>=n_cam & n_cam<=128 else 1), 1=1x, 2=2x")   \
     X(".n_inc_samples", &p_n_inc_samples, FPTYPE_UINT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "Monte Carlo random-phase samples for incoherent halo template i_inc")                     \
@@ -451,7 +451,7 @@ static MILK_HOT errno_t pyWFSfftcal_compute(const MILK_RUNNABLE *self)
                             ? 2
                             : ((p_osamp == 1)
                                    ? 1
-                                   : ((has_inpup && pup_nx >= n_cam && n_cam <= 192) ? 2 : 1));
+                                   : ((has_inpup && pup_nx >= n_cam && n_cam <= 128) ? 2 : 1));
     int     n_f       = osamp * n_cam;
     int     has_coarse = (osamp == 2) ? 1 : (((n_cam % 4) == 0 && n_cam >= 32) ? 1 : 0);
 

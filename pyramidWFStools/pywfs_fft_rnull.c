@@ -861,9 +861,11 @@ static void pywfs_rnull_solve_avx512_2d(
         float os2_f      = (float) (lv->osamp * lv->osamp);
         float fish_scale = 2.0f * flux * coh_s * coh_s /
                            ((float) (n_pup > 0 ? n_pup : 1) * os2_f);
-        float lam_junc   = (lv->has_junc_reg && lv->junc_lam_scale > 0.0f) ? lv->junc_lam_scale : 0.0f;
+        float lam_junc   = (lv->has_junc_reg && lv->junc_lam_scale > 0.0f)
+                               ? lv->junc_lam_scale
+                               : 0.0f;
 
-        /* Add R_null @ phi + lam_l2 * phi + optional R_mod @ phi to g_2d */
+        /* Add R_null @ phi + lam_l2 * phi + optional R_mod @ phi + L_junc @ phi to g_2d */
         for (int p = 0; p < n_pup; p++) rn->v_comp[p] = lv->phi_2d[lv->pup_2d_i[p]];
         for (int p = n_pup; p < npp; p++) rn->v_comp[p] = 0.0f;
         pywfs_rnull_eval_compact(pool, nth_rnull, gemv_prec, lv, rn, lam_null, lam_l2, lam_mod);
@@ -886,8 +888,9 @@ static void pywfs_rnull_solve_avx512_2d(
         }
         if (lam_junc > 0.0f)
         {
-            const int    ws  = lv->wf_stride;
-            const __m512 vlj = _mm512_set1_ps(lam_junc);
+            const int    ws      = lv->wf_stride;
+            const int    has_rhs = lv->has_junc_rhs;
+            const __m512 vlj     = _mm512_set1_ps(lam_junc);
             for (int ch = 0; ch < nc; ch++)
             {
                 __mmask16 ma = (__mmask16) lv->m_act[ch];
@@ -903,6 +906,10 @@ static void pywfs_rnull_solve_avx512_2d(
                                        _mm512_load_ps(lv->phi_2d + off - ws), acc);
                 acc = _mm512_fnmadd_ps(_mm512_load_ps(lv->junc_wD_2d + off),
                                        _mm512_load_ps(lv->phi_2d + off + ws), acc);
+                if (has_rhs)
+                {
+                    acc = _mm512_sub_ps(acc, _mm512_load_ps(lv->junc_rhs_2d + off));
+                }
                 __m512 gv = _mm512_maskz_mov_ps(
                     ma, _mm512_fmadd_ps(vlj, acc, _mm512_load_ps(lv->g_2d + off)));
                 _mm512_store_ps(lv->g_2d + off, gv);
@@ -1236,7 +1243,9 @@ void pywfs_rnull_solve_ex(
         float os2_f      = (float) (lv->osamp * lv->osamp);
         float fish_scale = 2.0f * flux * coh_s * coh_s /
                            ((float) (n_pup > 0 ? n_pup : 1) * os2_f);
-        float lam_junc   = (lv->has_junc_reg && lv->junc_lam_scale > 0.0f) ? lv->junc_lam_scale : 0.0f;
+        float lam_junc   = (lv->has_junc_reg && lv->junc_lam_scale > 0.0f)
+                               ? lv->junc_lam_scale
+                               : 0.0f;
         for (int p = 0; p < n_pup; p++)
         {
             float a2 = solve_amp ? (lv->Ep_re[p] * lv->Ep_re[p] + lv->Ep_im[p] * lv->Ep_im[p])
@@ -1259,6 +1268,7 @@ void pywfs_rnull_solve_ex(
         for (int p = 0; p < n_pup; p++) lv->g_vec[p] += rn->w_comp[p];
         if (lam_junc > 0.0f)
         {
+            const int has_rhs = lv->has_junc_rhs;
             for (int p = 0; p < n_pup; p++)
             {
                 int            ncn = (int) lv->nbr_cnt[p];
@@ -1270,6 +1280,10 @@ void pywfs_rnull_solve_ex(
                 {
                     int q = nb[j];
                     acc += 0.5f * (wp + lv->junc_w[q]) * (vp - lv->phi[q]);
+                }
+                if (has_rhs)
+                {
+                    acc -= lv->junc_rhs[p];
                 }
                 lv->g_vec[p] += lam_junc * acc;
             }

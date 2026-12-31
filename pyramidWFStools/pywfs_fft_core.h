@@ -217,6 +217,13 @@ typedef struct
     float *junc_wU_2d;     /* [wf_size] symmetric 2D edge weight to up same-island neighbor */
     float *junc_wD_2d;     /* [wf_size] symmetric 2D edge weight to down same-island neighbor */
     float *junc_diag_2d;   /* [wf_size] wL + wR + wU + wD */
+    int    has_junc_rhs;   /* 1 when phi_dm & junc_rhs = L_junc @ phi_dm are valid this frame */
+    float *phi_dm;         /* [n_pup_pad] delayed DM phase on pupil [rad] (NULL if 1-island) */
+    float *junc_rhs;       /* [n_pup_pad] L_junc @ phi_dm compact RHS (NULL if 1-island) */
+    float *phi_dm_2d_raw;  /* [(n_wf+2)*wf_stride+32] 2D-padded phi_dm with guard rows */
+    float *junc_rhs_2d_raw;/* [(n_wf+2)*wf_stride+32] 2D-padded junc_rhs with guard rows */
+    float *phi_dm_2d;      /* phi_dm_2d_raw + wf_stride */
+    float *junc_rhs_2d;    /* junc_rhs_2d_raw + wf_stride */
 
     /* 2D padded work vectors with 1 guard row above and below (allocated as *_raw) */
     float *phi_2d_raw, *Ep_re_2d_raw, *Ep_im_2d_raw;
@@ -605,6 +612,12 @@ typedef struct
     uint16_t *phi_bf16;      /* [n_pup_pad] scratch BF16 phase vector */
     int       has_bf16;      /* 1 if p2m_bf16 built and CPU supports AVX-512 BF16 */
     float    *m2p;           /* [n_mode_hot * n_pup_pad] float32 row-major */
+    int       nm_pad;        /* (n_mode + 15) & ~15 for full-mode m2p_T GEMV */
+    int       has_m2p_T;     /* 1 if full-mode transpose m2p_T is initialized (multi-island) */
+    float    *m2p_T;         /* [n_pup * nm_pad] FP32 transpose fallback */
+    uint16_t *m2p_T_f16;     /* [n_pup * nm_pad] row-scaled IEEE FP16 transpose of full m2p */
+    float    *m2p_T_f16_sc;  /* [n_pup] per-pixel FP32 scale for m2p_T_f16 */
+    float    *dm_del_pad;    /* [nm_pad] zero-padded delayed DM modal vector */
 
     /* Optional null-space regularizer & Fisher noise telemetry */
     pywfs_rnull_t rnull;
@@ -634,6 +647,7 @@ typedef struct
 
 void pywfs_ctx_init_prolong_table(pywfs_fft_ctx_t *ctx);
 void pywfs_ctx_init_lowprec(pywfs_fft_ctx_t *ctx);
+void pywfs_ctx_init_junc_dm(pywfs_fft_ctx_t *ctx, const float *m2p_all_raw);
 
 static inline void pywfs_ctx_init_bf16(pywfs_fft_ctx_t *ctx)
 {
