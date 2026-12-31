@@ -45,7 +45,8 @@ void mopt_compute_combined_diag(MOPT_STATE           *st,
     lay.b = 1u;
     if (pfmat_arr != NULL && pfmat_stride > 0u)
     {
-        mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, &lay);
+        mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, cfg->pf_trans,
+                                &lay);
     }
 
     double   pf_lk  = (cfg->pf_leak > 0.0f) ? (double) cfg->pf_leak : 0.0;
@@ -111,24 +112,18 @@ void mopt_compute_combined_diag(MOPT_STATE           *st,
             {
                 if (pfmat_arr != NULL && lay.p_ord > 0u)
                 {
-                    const float *row = &pfmat_arr[(size_t) m * lay.stride];
-                    uint32_t     jl  = m % lay.b;
-                    double       l1  = 0.0;
-                    for (uint32_t t = 0; t < lay.p_ord; t++)
+                    const float *row   = &pfmat_arr[(size_t) m * lay.stride];
+                    uint32_t     n_tot = lay.p_ord + lay.diag_tail;
+                    double       l1    = 0.0;
+                    for (uint32_t t = 0; t < n_tot; t++)
                     {
-                        double tv = (double) row[(size_t) t * lay.b + jl];
+                        double tv = mopt_pfmat_self_tap(row, &lay, m, t);
                         w_taps[t] = isfinite(tv) ? tv : 0.0;
                         l1       += fabs(w_taps[t]);
                     }
-                    for (uint32_t t = 0; t < lay.diag_tail; t++)
-                    {
-                        double tv             = (double) row[lay.pb + t];
-                        w_taps[lay.p_ord + t] = isfinite(tv) ? tv : 0.0;
-                        l1                   += fabs(w_taps[lay.p_ord + t]);
-                    }
                     if (pfmat_live || l1 > 1.0e-6)
                     {
-                        nt_pf = lay.p_ord + lay.diag_tail;
+                        nt_pf = n_tot;
                     }
                     else
                     {

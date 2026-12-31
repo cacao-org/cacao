@@ -30,6 +30,9 @@ set_source_files_properties(
     "${CMAKE_CURRENT_SOURCE_DIR}/regime_validity_nnls.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_oos.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_regime_tlm.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_trans.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_trans_phys.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/eofpf_trans_solver.c"
     PROPERTIES COMPILE_OPTIONS "-fno-finite-math-only"
 )
 

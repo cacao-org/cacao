@@ -59,6 +59,7 @@ extern "C"
         float    pf_prior_w;
         uint32_t pf_order;
         uint32_t pf_blocksize;
+        int      pf_trans;
         float    pf_leak;
         uint32_t pf_leak_start;
         double   tau_fast;
@@ -283,6 +284,7 @@ extern "C"
         uint32_t p_ord;
         uint32_t pb;
         uint32_t diag_tail;
+        uint32_t is_trans;
     } MOPT_PFMAT_LAYOUT;
 
     /**
@@ -439,13 +441,38 @@ extern "C"
     static inline void mopt_parse_pfmat_layout(uint32_t           stride,
                                                uint32_t           pf_order,
                                                uint32_t           pf_blocksize,
+                                               int                pf_trans,
                                                MOPT_PFMAT_LAYOUT *out)
     {
-        uint32_t p_b   = (pf_blocksize > 0u) ? pf_blocksize : 1u;
-        uint32_t p_ord = (pf_order > 0u) ? pf_order : 1u;
-        uint32_t p_pb  = p_ord * p_b;
-        uint32_t p_dt  = 0u;
-        if (stride >= p_pb && p_pb > 0u)
+        uint32_t p_b      = (pf_blocksize > 0u) ? pf_blocksize : 1u;
+        uint32_t p_ord    = (pf_order > 0u) ? pf_order : 1u;
+        uint32_t is_trans = (pf_trans != 0) ? 1u : 0u;
+        if (!is_trans && p_b > 3u && p_ord > 0u && stride >= 3u * p_ord && stride < p_ord * p_b)
+        {
+            is_trans = 1u;
+        }
+        uint32_t p_pb = is_trans ? (3u * p_ord) : (p_ord * p_b);
+        uint32_t p_dt = 0u;
+        if (is_trans)
+        {
+            p_b = 1u;
+            if (stride >= p_pb && p_pb > 0u)
+            {
+                p_dt = stride - p_pb;
+            }
+            else if (stride >= 3u && (stride % 3u) == 0u)
+            {
+                p_ord = stride / 3u;
+                p_pb  = stride;
+            }
+            else
+            {
+                is_trans = 0u;
+                p_ord    = stride;
+                p_pb     = stride;
+            }
+        }
+        else if (stride >= p_pb && p_pb > 0u)
         {
             p_dt = stride - p_pb;
         }
@@ -474,6 +501,20 @@ extern "C"
         out->p_ord     = p_ord;
         out->pb        = p_pb;
         out->diag_tail = p_dt;
+        out->is_trans  = is_trans;
+    }
+
+    static inline double mopt_pfmat_self_tap(const float             *row,
+                                             const MOPT_PFMAT_LAYOUT *lay,
+                                             uint32_t                 m,
+                                             uint32_t                 t)
+    {
+        if (t < lay->p_ord)
+        {
+            return lay->is_trans ? (double) row[t]
+                                 : (double) row[(size_t) t * lay->b + (m % lay->b)];
+        }
+        return (double) row[lay->pb + (t - lay->p_ord)];
     }
 
     /* ---- modalopt_plant.c ---- */

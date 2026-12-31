@@ -92,7 +92,8 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
     if (pfmat_arr != NULL)
     {
         MOPT_PFMAT_LAYOUT lay;
-        mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, &lay);
+        mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, cfg->pf_trans,
+                                &lay);
         uint32_t p_tot = lay.p_ord + lay.diag_tail;
         if (p_tot > 128u) p_tot = 128u;
         double lat_c = (cfg->cur_lat > 0.0f) ? (double) cfg->cur_lat : 2.0;
@@ -121,23 +122,14 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
         for (uint32_t m = 0; m < NBmode; m++)
         {
             const float *row     = &pfmat_arr[(size_t) m * lay.stride];
-            uint32_t     jl      = m % lay.b;
             double       dcs     = 0.0;
             double       l1      = 0.0;
             double       self_n2 = 0.0;
             uint32_t     nt      = 0u;
-            for (uint32_t t = 0; t < lay.p_ord; t++)
+            uint32_t     n_tot   = lay.p_ord + lay.diag_tail;
+            for (uint32_t t = 0; t < n_tot; t++)
             {
-                double tv = (double) row[(size_t) t * lay.b + jl];
-                if (!isfinite(tv)) tv = 0.0;
-                dcs     += tv;
-                l1      += fabs(tv);
-                self_n2 += tv * tv;
-                if (nt < 128u) h_taps[nt++] = tv;
-            }
-            for (uint32_t t = 0; t < lay.diag_tail; t++)
-            {
-                double tv = (double) row[lay.pb + t];
+                double tv = mopt_pfmat_self_tap(row, &lay, m, t);
                 if (!isfinite(tv)) tv = 0.0;
                 dcs     += tv;
                 l1      += fabs(tv);
@@ -176,17 +168,20 @@ static void prepare_selection_inputs(MOPT_STATE     *st,
                         if (r_rot > re_max) re_max = r_rot;
                     }
                 }
-                double tot_n2 = 0.0;
-                for (uint32_t j = 0; j < row_len; j++)
-                {
-                    double rv = (double) row[j];
-                    if (isfinite(rv)) tot_n2 += rv * rv;
-                }
                 double x_fac = 1.0;
-                if (self_n2 > 1.0e-12 && tot_n2 > self_n2)
+                if (!lay.is_trans)
                 {
-                    x_fac = sqrt(tot_n2 / self_n2);
-                    if (x_fac > 1.50) x_fac = 1.50;
+                    double tot_n2 = 0.0;
+                    for (uint32_t j = 0; j < row_len; j++)
+                    {
+                        double rv = (double) row[j];
+                        if (isfinite(rv)) tot_n2 += rv * rv;
+                    }
+                    if (self_n2 > 1.0e-12 && tot_n2 > self_n2)
+                    {
+                        x_fac = sqrt(tot_n2 / self_n2);
+                        if (x_fac > 1.50) x_fac = 1.50;
+                    }
                 }
                 double h_eff = re_max * x_fac;
                 if (h_eff < 0.20) h_eff = 0.20;

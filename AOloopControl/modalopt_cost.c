@@ -381,22 +381,13 @@ static void apply_pfmat_iir_prior(MOPT_STATE           *st,
         return;
     }
 
-    uint32_t NBmode  = st->NBmode;
-    uint32_t nc      = grid->ncand;
-    uint32_t nf_comb = fg->nf_comb;
-    uint32_t p_eff   = 0u;
-    uint32_t b_eff   = 1u;
-    if (cfg->pf_blocksize > 0u && (pfmat_stride % cfg->pf_blocksize) == 0u)
-    {
-        b_eff = cfg->pf_blocksize;
-        p_eff = pfmat_stride / b_eff;
-    }
-    else if (cfg->pf_order > 0u && (pfmat_stride % cfg->pf_order) == 0u)
-    {
-        p_eff = cfg->pf_order;
-        b_eff = pfmat_stride / p_eff;
-    }
-    if (p_eff < 1u || p_eff > 64u)
+    uint32_t          NBmode  = st->NBmode;
+    uint32_t          nc      = grid->ncand;
+    uint32_t          nf_comb = fg->nf_comb;
+    MOPT_PFMAT_LAYOUT lay;
+    mopt_parse_pfmat_layout(pfmat_stride, cfg->pf_order, cfg->pf_blocksize, cfg->pf_trans, &lay);
+    uint32_t n_taps = lay.p_ord + lay.diag_tail;
+    if (n_taps < 1u || n_taps > 64u)
     {
         return;
     }
@@ -429,16 +420,16 @@ static void apply_pfmat_iir_prior(MOPT_STATE           *st,
                 {
                     continue;
                 }
-                const float *row_pf = &pfmat_arr[(size_t) m * pfmat_stride];
-                uint32_t     jloc   = m % b_eff;
+                const float *row_pf = &pfmat_arr[(size_t) m * lay.stride];
                 for (uint32_t k = 0; k < nf_comb; k++)
                 {
                     double wr = 0.0;
                     double wi = 0.0;
                     double wk = fg->w_comb[k];
-                    for (uint32_t tap = 0; tap < p_eff; tap++)
+                    for (uint32_t tap = 0; tap < n_taps; tap++)
                     {
-                        double fv  = (double) row_pf[(size_t) tap * b_eff + jloc];
+                        double fv  = mopt_pfmat_self_tap(row_pf, &lay, m, tap);
+                        if (!isfinite(fv)) fv = 0.0;
                         double ang = wk * (double) tap;
                         wr        += fv * cos(ang);
                         wi        -= fv * sin(ang);

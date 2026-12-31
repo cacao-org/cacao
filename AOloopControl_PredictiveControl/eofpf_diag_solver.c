@@ -355,16 +355,18 @@ void eofpf_solve_diag_bootstrap(const EOFPF_SOLVER_CFG *cfg,
         sum_var_zoh  += s_zoh2 * inv_n;
         sum_var_pred += s_pred2 * inv_n;
 
-        uint32_t local_m = m % B;
-        float   *row_out = &w_stage[(size_t) m * stride];
-        uint32_t p_main  = (P_eof < P) ? P_eof : P;
+        uint32_t local_m   = m % B;
+        float   *row_out   = &w_stage[(size_t) m * stride];
+        uint32_t p_main    = (P_eof < P) ? P_eof : P;
+        uint32_t tail_base = cfg->trans_mode ? (3u * P_eof) : pb_len;
         for (uint32_t k = 0; k < p_main; k++)
         {
-            row_out[k * B + local_m] = (float) w_sol[k];
+            size_t idx   = cfg->trans_mode ? (size_t) k : ((size_t) k * B + local_m);
+            row_out[idx] = (float) w_sol[k];
         }
         for (uint32_t k = p_main; k < P; k++)
         {
-            row_out[pb_len + (k - p_main)] = (float) w_sol[k];
+            row_out[tail_base + (k - p_main)] = (float) w_sol[k];
         }
         if (do_vel)
         {
@@ -382,11 +384,12 @@ void eofpf_solve_diag_bootstrap(const EOFPF_SOLVER_CFG *cfg,
             float *vrow_out = &w_vel_stage[(size_t) m * stride];
             for (uint32_t k = 0; k < p_main; k++)
             {
-                vrow_out[k * B + local_m] = (float) w_vel[k];
+                size_t idx    = cfg->trans_mode ? (size_t) k : ((size_t) k * B + local_m);
+                vrow_out[idx] = (float) w_vel[k];
             }
             for (uint32_t k = p_main; k < P; k++)
             {
-                vrow_out[pb_len + (k - p_main)] = (float) w_vel[k];
+                vrow_out[tail_base + (k - p_main)] = (float) w_vel[k];
             }
         }
     }

@@ -75,6 +75,7 @@ static float    p_pf_mix_max                              = 0.98f;
 static float    p_pf_prior_w                              = 0.0f;
 static uint32_t p_pf_order                                = 24;
 static uint32_t p_pf_blocksize                            = 32;
+static int64_t  p_pf_trans                                = 0;
 static float    p_pf_leak                                 = 0.0f;
 static uint32_t p_pf_leak_start                           = 64;
 static float    p_tau_fast                                = 3.0f;
@@ -201,6 +202,8 @@ static uint32_t o_cmodes_rot_m  = 0;
       "EOF lookback order P for inpfmat self-tap extraction")                                     \
     X(".pf_blocksize", &p_pf_blocksize, FPTYPE_UINT32, 0,                                         \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "EOF block size B for inpfmat extraction")         \
+    X(".pf_trans", &p_pf_trans, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
+      "inpfmat uses block-free [Self,Dx,Dy] translation layout [3*P + diag_tail]")                \
     X(".pf_leak", &p_pf_leak, FPTYPE_FLOAT32, 0,                                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "PF leak factor matching mfilt .PF.leak")                                                   \
@@ -419,6 +422,7 @@ static void snapshot_mopt_cfg(MOPT_CFG *cfg, double fs_cur)
     cfg->pf_prior_w       = p_pf_prior_w;
     cfg->pf_order         = p_pf_order;
     cfg->pf_blocksize     = p_pf_blocksize;
+    cfg->pf_trans         = (p_pf_trans != 0);
     cfg->pf_leak          = p_pf_leak;
     cfg->pf_leak_start    = p_pf_leak_start;
     cfg->tau_fast         = (p_tau_fast >= 0.25f) ? (double) p_tau_fast : 3.0;

@@ -45,6 +45,7 @@ extern "C"
         double   lat_a;
 
         /* Mode toggles & Filtered-X */
+        int      trans_mode;
         int      use_fx;
         uint32_t fx_t0;
         int      use_diff_basis;
@@ -85,6 +86,7 @@ extern "C"
         double regime_merge_thresh;
         double regime_merge_tau;
         float  loopgain;
+        float  frate_hz;
     } EOFPF_SOLVER_CFG;
 
     /**
@@ -138,6 +140,7 @@ extern "C"
         double sum_e_tot;
         double sum_e_off;
         double w_eff_b0;
+        double n_prior_eff;
         float  last_lam;
     } EOFPF_SOLVE_STATS;
 
