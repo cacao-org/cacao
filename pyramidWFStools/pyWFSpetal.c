@@ -600,7 +600,11 @@ static MILK_HOT errno_t pyWFSpetal_compute(const MILK_RUNNABLE *self)
                 ema_sg[p] = om_a * ema_sg[p] + a_eff * raw_v[K_ev + p];
 
             float af_use = p_alpha_fast;
-            if (af_use <= 0.0f && has_v2) af_use = 0.035f;
+            if (af_use <= 0.0f && has_v2)
+            {
+                af_use = (p_alpha_v2 > 0.025f) ? (1.4f * p_alpha_v2) : 0.035f;
+                if (af_use > 0.25f) af_use = 0.25f;
+            }
             if (af_use > 0.0f)
             {
                 float af_eff = af_use;
@@ -923,13 +927,29 @@ static MILK_HOT errno_t pyWFSpetal_compute(const MILK_RUNNABLE *self)
                 }
             }
 
-            /* Apply atomic jump to waves[jpet] and synthesize outdm */
+            /* Apply atomic jump to waves[jpet], re-center common-mode piston, and synthesize */
             if (jpet >= 0 && jpet < K && jdir != 0)
             {
-                int new_w = waves[jpet] + jdir;
-                if (new_w >= -(int) p_max_waves && new_w <= (int) p_max_waves)
+                int w_cand[PYWFS_PETAL_MAX_ISLANDS];
+                int w_sum = 0;
+                for (int p = 0; p < K; p++)
                 {
-                    waves[jpet] = new_w;
+                    w_cand[p] = waves[p] + ((p == jpet) ? jdir : 0);
+                    w_sum += w_cand[p];
+                }
+                int w_shift = (int) lround((double) w_sum / (double) K);
+                int w_ok    = 1;
+                for (int p = 0; p < K; p++)
+                {
+                    w_cand[p] -= w_shift;
+                    if (w_cand[p] < -(int) p_max_waves || w_cand[p] > (int) p_max_waves)
+                    {
+                        w_ok = 0;
+                    }
+                }
+                if (w_ok)
+                {
+                    for (int p = 0; p < K; p++) waves[p] = w_cand[p];
                     memset(dm_buf, 0, n_act * sizeof(float));
                     for (int p = 0; p < K; p++)
                     {
@@ -958,7 +978,8 @@ static MILK_HOT errno_t pyWFSpetal_compute(const MILK_RUNNABLE *self)
 
             /* Priority 4: Proactive slow continuous-DM LWE offload (frozen during active wrap) */
             float off_ev_lim = has_v2 ? 0.50f : 0.35f;
-            int   off_guard  = (eff_n >= 100 && max_ev_abs < off_ev_lim &&
+            int   off_min_n  = (p_v2_ver_win > 0 && p_v2_ver_win < 100) ? (int) p_v2_ver_win : 100;
+            int   off_guard  = (eff_n >= off_min_n && max_ev_abs < off_ev_lim &&
                                 (!has_v2 || max_v2_abs <= 0.52f));
             if (p_off_gain > 0.0f && off_M != NULL && img_dmoff.ID != -1 && img_dmc.ID != -1 &&
                 img_dmc.md->datatype == _DATATYPE_FLOAT && (size_t) img_dmc.md->nelement >= n_act &&
