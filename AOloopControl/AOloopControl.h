@@ -36,6 +36,9 @@ extern const MILK_RUNNABLE runnable_AOloopControl_modalog;
 /** @brief Online per-mode leaky-integrator (gain, leak) autotuner. */
 extern const MILK_RUNNABLE runnable_AOloopControl_modalopt;
 
+/** @brief Real-time per-mode AO residual variance breakdown monitor. */
+extern const MILK_RUNNABLE runnable_AOloopControl_modalbudget;
+
 /** @brief Apply zonal filtering in DM space (fpsexec "cacao-zonalfilter"). */
 extern const MILK_RUNNABLE runnable_AOloopControl_zonalfilter;
 

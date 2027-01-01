@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Olivier Guyon et al
+#
+# SPDX-License-Identifier: LGPL-3.0-or-later
+#
+# cacao-modalbudget - CLI wrapper for live & offline per-mode AO residual variance breakdown
+
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: cacao-modalbudget <subcommand> [options]
+
+Subcommands:
+  replay [opts...]    Ultra-fast C batch replay of saved FITS telemetry (cacao-modalbudget-replay)
+  start  [opts...]    Start live FPS monitor via modalbudget.start (milk-cli)
+  stop   [opts...]    Stop live FPS monitor via modalbudget.stop (milk-cli)
+  status [opts...]    Display live breakdown via modalbudget.status (milk-cli)
+
+Examples:
+  cacao-modalbudget replay --rundir /path/to/sim --stage 1 --outcsv stg1_budget.csv
+  cacao-modalbudget start .loop=1 .fs_hz=1000 .latency_fr=2.5 .outcsv=live_budget.csv
+  cacao-modalbudget status .loop=1
+  cacao-modalbudget stop .loop=1
+EOF
+}
+
+if (( $# == 0 )); then
+    usage
+    exit 1
+fi
+
+sub="$1"
+shift
+
+case "${sub}" in
+    -h|--help|help)
+        usage
+        exit 0
+        ;;
+    replay)
+        exec cacao-modalbudget-replay "$@"
+        ;;
+    start|stop|status)
+        if command -v milk-cli >/dev/null 2>&1; then
+            cmd="modalbudget.${sub}"
+            for arg in "$@"; do
+                printf -v qarg '%q' "${arg}"
+                cmd+=" ${qarg}"
+            done
+            exec milk-cli -c "${cmd}"
+        else
+            echo "cacao-modalbudget: milk-cli not found in PATH" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "cacao-modalbudget: unknown subcommand '${sub}'" >&2
+        usage >&2
+        exit 1
+        ;;
+esac
