@@ -911,6 +911,7 @@ int pywfs_petal_build_dm_projector(const pywfs_island_graph_t *g,
                                    double                      p_eq_um,
                                    double                      refl_scale,
                                    int                         orth_quad,
+                                   int                         step_mode,
                                    double                     *proj_out)
 {
     const int K     = g->n_isl;
@@ -936,32 +937,102 @@ int pywfs_petal_build_dm_projector(const pywfs_island_graph_t *g,
     pywfs_cal_build_dm_stencil(act_yx, n_pup, n_wf, dmx, dmy, dm_diam, if_coupling, st_idx, st_w,
                                st_cnt);
 
-    /* Build design matrix A [n_pup x (K + n_lo)]:
-     *   first K cols = indicator of island k (zero-mean constraint handled via ridge + centering)
-     *   last n_lo cols = [x, y] (or [x, y, r^2, x^2-y^2, 2xy] when orth_quad=1) */
-    int     n_lo  = orth_quad ? 5 : 2;
-    int     n_col = K + n_lo;
-    double *A     = (double *) calloc((size_t) n_pup * (size_t) n_col, sizeof(double));
-    double  c     = 0.5 * (double) (n_wf - 1);
-    double  inv_r = 1.0 / ((g->r_out > 1.0) ? g->r_out : 1.0);
+    /* Build design matrix A [n_pup x n_col]:
+     *   first K cols = indicator of island k (spans global piston via sum_k I_k = 1)
+     *   next 2 cols  = [x, y] (tip, tilt)
+     *   optional quadratic cols in {2r^2-1, x^2-y^2, 2xy} kept only when orthogonal energy
+     *   fraction against the K-island + TT span exceeds 0.60 (automatically excludes the
+     *   spider-aligned astigmatism mode collinear with waffle on any spider geometry). */
+    const int max_col = K + 5;
+    double   *cols    = (double *) calloc((size_t) max_col * (size_t) n_pup, sizeof(double));
+    double    c       = 0.5 * (double) (n_wf - 1);
+    double    inv_r   = 1.0 / ((g->r_out > 1.0) ? g->r_out : 1.0);
 
     for (int p = 0; p < n_pup; p++)
     {
-        int     yx  = act_yx[p];
-        double  xn  = ((double) (yx % n_wf) - c) * inv_r;
-        double  yn  = ((double) (yx / n_wf) - c) * inv_r;
-        int     isl = (int) g->isl_map[yx] - 1;
-        double *row = A + (size_t) p * (size_t) n_col;
-        if (isl >= 0 && isl < K) row[isl] = 1.0;
-        row[K + 0] = xn;
-        row[K + 1] = yn;
-        if (orth_quad)
-        {
-            row[K + 2] = 2.0 * (xn * xn + yn * yn) - 1.0;
-            row[K + 3] = xn * xn - yn * yn;
-            row[K + 4] = 2.0 * xn * yn;
-        }
+        int    yx  = act_yx[p];
+        double xn  = ((double) (yx % n_wf) - c) * inv_r;
+        double yn  = ((double) (yx / n_wf) - c) * inv_r;
+        int    isl = (int) g->isl_map[yx] - 1;
+        if (isl >= 0 && isl < K) cols[(size_t) isl * (size_t) n_pup + (size_t) p] = 1.0;
+        cols[(size_t) (K + 0) * (size_t) n_pup + (size_t) p] = xn;
+        cols[(size_t) (K + 1) * (size_t) n_pup + (size_t) p] = yn;
     }
+
+    int n_col = K + 2;
+    if (orth_quad)
+    {
+        double *Q  = (double *) calloc((size_t) max_col * (size_t) n_pup, sizeof(double));
+        double *qc = (double *) malloc((size_t) n_pup * sizeof(double));
+        double *qo = (double *) malloc((size_t) n_pup * sizeof(double));
+        int     nq = 0;
+        for (int j = 0; j < n_col; j++)
+        {
+            memcpy(qo, cols + (size_t) j * (size_t) n_pup, (size_t) n_pup * sizeof(double));
+            for (int r = 0; r < nq; r++)
+            {
+                const double *qr = Q + (size_t) r * (size_t) n_pup;
+                double        dp = 0.0;
+                for (int p = 0; p < n_pup; p++) dp += qo[p] * qr[p];
+                for (int p = 0; p < n_pup; p++) qo[p] -= dp * qr[p];
+            }
+            double n2 = 0.0;
+            for (int p = 0; p < n_pup; p++) n2 += qo[p] * qo[p];
+            if (n2 > 1e-12)
+            {
+                double  invn = 1.0 / sqrt(n2);
+                double *dst  = Q + (size_t) nq * (size_t) n_pup;
+                for (int p = 0; p < n_pup; p++) dst[p] = qo[p] * invn;
+                nq++;
+            }
+        }
+        for (int qi = 0; qi < 3; qi++)
+        {
+            double e_tot = 0.0;
+            for (int p = 0; p < n_pup; p++)
+            {
+                int    yx = act_yx[p];
+                double xn = ((double) (yx % n_wf) - c) * inv_r;
+                double yn = ((double) (yx / n_wf) - c) * inv_r;
+                double v  = 0.0;
+                if (qi == 0) v = 2.0 * (xn * xn + yn * yn) - 1.0;
+                else if (qi == 1) v = xn * xn - yn * yn;
+                else v = 2.0 * xn * yn;
+                qc[p] = v;
+                qo[p] = v;
+                e_tot += v * v;
+            }
+            for (int r = 0; r < nq; r++)
+            {
+                const double *qr = Q + (size_t) r * (size_t) n_pup;
+                double        dp = 0.0;
+                for (int p = 0; p < n_pup; p++) dp += qo[p] * qr[p];
+                for (int p = 0; p < n_pup; p++) qo[p] -= dp * qr[p];
+            }
+            double e_orth = 0.0;
+            for (int p = 0; p < n_pup; p++) e_orth += qo[p] * qo[p];
+            if (e_tot > 1e-12 && (e_orth / e_tot) > 0.60)
+            {
+                memcpy(cols + (size_t) n_col * (size_t) n_pup, qc, (size_t) n_pup * sizeof(double));
+                double  invn = 1.0 / sqrt(e_orth);
+                double *dst  = Q + (size_t) nq * (size_t) n_pup;
+                for (int p = 0; p < n_pup; p++) dst[p] = qo[p] * invn;
+                nq++;
+                n_col++;
+            }
+        }
+        free(qo);
+        free(qc);
+        free(Q);
+    }
+
+    double *A = (double *) calloc((size_t) n_pup * (size_t) n_col, sizeof(double));
+    for (int j = 0; j < n_col; j++)
+    {
+        const double *cj = cols + (size_t) j * (size_t) n_pup;
+        for (int p = 0; p < n_pup; p++) A[(size_t) p * (size_t) n_col + (size_t) j] = cj[p];
+    }
+    free(cols);
 
     /* Solve (A^T A + reg I)^{-1} A^T [n_col x n_pup] */
     double *ATA = (double *) calloc((size_t) n_col * (size_t) n_col, sizeof(double));
@@ -974,7 +1045,9 @@ int pywfs_petal_build_dm_projector(const pywfs_island_graph_t *g,
     double *pinv_A = (double *) calloc((size_t) n_col * (size_t) n_pup, sizeof(double));
     /* Copy A^T into pinv_A [n_col x n_pup] */
     for (int p = 0; p < n_pup; p++)
-        for (int j = 0; j < n_col; j++) pinv_A[(size_t) j * (size_t) n_pup + (size_t) p] = A[(size_t) p * (size_t) n_col + (size_t) j];
+        for (int j = 0; j < n_col; j++)
+            pinv_A[(size_t) j * (size_t) n_pup + (size_t) p] =
+                A[(size_t) p * (size_t) n_col + (size_t) j];
 
     lapack_int info = LAPACKE_dposv(LAPACK_ROW_MAJOR, 'U', (lapack_int) n_col, (lapack_int) n_pup,
                                     ATA, (lapack_int) n_col, pinv_A, (lapack_int) n_pup);
@@ -991,9 +1064,14 @@ int pywfs_petal_build_dm_projector(const pywfs_island_graph_t *g,
     }
 
     /* Map pupil weights [K x n_pup] -> DM actuator weights [K x n_act] via S^T (stencil transpose)
-     * and zero-mean across the K rows; scale by refl_scale / p_eq_um -> [waves / um_DM]. */
+     * and zero-mean across the K rows; scale by (step_gain * refl_scale / p_eq_um).
+     * Note: fabs(p_eq_um) preserves negative wrapped Vernier steps (e.g. -0.295 um for J on Vis).
+     * step_mode=1 multiplies by K/(K-1) so a unit single-island step reads +1.0 (and -1/(K-1)
+     * on the remaining K-1 islands); step_mode=0 keeps exact zero-mean Voronoi coefficients. */
     memset(proj_out, 0, (size_t) K * (size_t) n_act * sizeof(double));
-    double scale = ((refl_scale > 1e-6) ? refl_scale : 2.0) / ((p_eq_um > 1e-6) ? p_eq_um : 1.0);
+    double step_gain = (step_mode && K > 1) ? ((double) K / (double) (K - 1)) : 1.0;
+    double scale = step_gain * ((refl_scale > 1e-6) ? refl_scale : 2.0) /
+                   ((fabs(p_eq_um) > 1e-6) ? p_eq_um : 1.0);
     for (int k = 0; k < K; k++)
     {
         double       *dst = proj_out + (size_t) k * (size_t) n_act;

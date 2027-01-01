@@ -148,6 +148,7 @@ int pywfs_petal_build_dm_projector(const pywfs_island_graph_t *g,
                                    double                      p_eq_um,
                                    double                      refl_scale,
                                    int                         orth_quad,
+                                   int                         step_mode,
                                    double                     *proj_out);
 
 /* Orthonormal column basis via Gram eigendecomposition (LAPACKE_dsyevd) */

@@ -248,8 +248,8 @@ pyrwfs.tlm_start() {
     [[ -e "${_shmdir}/${_pfx}_nomgeom.im.shm" ]] && _args+=(".innomgeom=${_pfx}_nomgeom")
     [[ -e "${_shmdir}/${_pfx}_even.im.shm" ]]    && _args+=(".ineven=${_pfx}_even")
 
-    cacao-fpsexec-pyrwfstlm -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
-    cacao-fpsexec-pyrwfstlm -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pyrwfstlm -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pyrwfstlm -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
     printf 'pyrwfs.tlm_start: running %s on %s -> %s_{tlm,pupgeom,pupdof}\n' \
         "${_fps}" "${_wfs}" "${_pfx}"
@@ -322,8 +322,8 @@ pyrwfs.windattach() {
     fi
     [[ -n "${pha}" ]] && _args+=(".pha=${pha}")
 
-    milk-fpsexec-mlt-windlayers -n "${_wl}" -loops fpsinit "${_args[@]}" || return 1
-    milk-fpsexec-mlt-windlayers -n "${_wl}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-mlt-windlayers -n "${_wl}" -loops fpsinit "${_args[@]}" || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-mlt-windlayers -n "${_wl}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_wl}"
     printf 'pyrwfs.windattach: started %s (mode=%d diampix=%.1f pupx=%s pupy=%s)\n' \
         "${_wl}" "${mode}" "${_diampix}" "${_pupx}" "${_pupy}"
@@ -353,11 +353,11 @@ pyrwfs.pupsteer_start() {
         -e "s/\bpupsteer_cmd\b/${_pfx}_pupsteer_cmd/g" \
         "${_ufile}" > "${_tmpcalc}" || return 1
 
-    milk-fpsexec-milk-calc -n "${_fps}" -t "${_pfx}_pupdof" \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-milk-calc -n "${_fps}" -t "${_pfx}_pupdof" \
         -p "gain:float=${gain} leak:float=${leak} deadband:float=${deadband} maxcmd:float=${maxcmd} corr_min:float=${corr_min} max_resid:float=0.5 z_gain:float=0.05 cmd_x:float=0 cmd_y:float=0 cmd_z:float=0 locked:int=0" \
         -i "${_pfx}_pupsteer_cmd = zeros(3)" \
         -f "${_tmpcalc}" fpsinit || return 1
-    milk-fpsexec-milk-calc -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-milk-calc -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
 }
 
@@ -381,11 +381,11 @@ pyrwfs.vibmon_start() {
         -e "s/\bpyr_vibpsd\b/${_pfx}_vibpsd/g" \
         "${_ufile}" > "${_tmpcalc}" || return 1
 
-    milk-fpsexec-milk-calc -n "${_fps}" -t "${_pfx}_tlm" \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-milk-calc -n "${_fps}" -t "${_pfx}_tlm" \
         -p "upd_stride:int=${upd_stride} fs_hz:float=${fs_hz} peak_hz:float=0 peak_ratio:float=0 df_mean:float=0 df_std:float=0" \
         -i "${_pfx}_vibpsd = zeros(129, 3)" \
         -f "${_tmpcalc}" fpsinit || return 1
-    milk-fpsexec-milk-calc -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 milk-fpsexec-milk-calc -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
 }
 
@@ -573,7 +573,9 @@ pyrwfs.fftcal() {
     fi
 
     local _rc=0
-    cacao-fpsexec-pywfsfftcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
+    local _cal_thr="${PYRWFS_CAL_THREADS:-8}"
+    OPENBLAS_NUM_THREADS="${_cal_thr}" OMP_NUM_THREADS="${_cal_thr}" \
+        cacao-fpsexec-pywfsfftcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
     milk-fps-rm -f -q --ignore-missing "${_fps}" >/dev/null 2>&1 || true
     __pyrwfs_cleanup_links _links
     return "${_rc}"
@@ -690,11 +692,11 @@ pyrwfs.fft_start() {
         ".spin_us=${spin_us}"
     )
 
-    cacao-fpsexec-pywfsfft -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS="${nthreads}" cacao-fpsexec-pywfsfft -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
     if [[ -n "${_trig}" ]]; then
         milk-fps-set -q "${_fps}.procinfo.triggermode=3" "${_fps}.procinfo.triggersname=${_trig}" || return 1
     fi
-    cacao-fpsexec-pywfsfft -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS="${nthreads}" cacao-fpsexec-pywfsfft -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
     printf 'pyrwfs.fft_start: running %s on %s -> %s (caldir=%s)\n' \
         "${_fps}" "${_wfs}" "${_out}" "${caldir}"
@@ -754,7 +756,9 @@ pyrwfs.dictbuild() {
     __pyrwfs_short_path _so "${outdir}" _links || { __pyrwfs_cleanup_links _links; return 1; }
 
     local _rc=0
-    cacao-fpsexec-pywfsdictcal -n "${_fps}" exec \
+    local _cal_thr="${PYRWFS_CAL_THREADS:-${ncpu}}"
+    OPENBLAS_NUM_THREADS="${_cal_thr}" OMP_NUM_THREADS="${_cal_thr}" \
+        cacao-fpsexec-pywfsdictcal -n "${_fps}" exec \
         ".caldir=${_sc}" ".outdir=${_so}" \
         ".n_petals=${n_petals}" ".n_gusts=${n_gusts}" \
         ".bin_fac=${bin_fac}" ".pca_dim=${pca_dim}" \
@@ -829,7 +833,9 @@ pyrwfs.petalcal() {
     fi
 
     local _rc=0
-    cacao-fpsexec-pywfspetalcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
+    local _cal_thr="${PYRWFS_CAL_THREADS:-8}"
+    OPENBLAS_NUM_THREADS="${_cal_thr}" OMP_NUM_THREADS="${_cal_thr}" \
+        cacao-fpsexec-pywfspetalcal -n "${_fps}" exec "${_args[@]}" || _rc=$?
     milk-fps-rm -f -q --ignore-missing "${_fps}" >/dev/null 2>&1 || true
     __pyrwfs_cleanup_links _links
     return "${_rc}"
@@ -902,8 +908,8 @@ pyrwfs.petal_start() {
     [[ -n "${indmc}" ]]    && _args+=(".indmc=${indmc}")
     [[ -n "${inv2}" ]]     && _args+=(".inv2=${inv2}")
 
-    cacao-fpsexec-pywfspetal -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
-    cacao-fpsexec-pywfspetal -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pywfspetal -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pywfspetal -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
     printf 'pyrwfs.petal_start: running %s on %s -> %s (caldir=%s)\n' \
         "${_fps}" "${_wfs}" "${_dm}" "${caldir}"

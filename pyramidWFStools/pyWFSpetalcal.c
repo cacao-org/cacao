@@ -414,8 +414,8 @@ static MILK_HOT errno_t pyWFSpetalcal_compute(const MILK_RUNNABLE *self)
     pywfs_petal_build_dm_modes(&g, dmx, dmy, dm_diam, if_coup, plate_k2, plate_k4,
                                (int) p_opd_preshaped, p_eq_um, p_refl_scale, dm_modes);
     (void) pywfs_petal_build_dm_projector(&g, pup_amp, dmx, dmy, dm_diam, if_coup, plate_k2,
-                                          plate_k4, (int) p_opd_preshaped, p_eq_um, p_refl_scale, 0,
-                                          off_proj);
+                                          plate_k4, (int) p_opd_preshaped, p_eq_um, p_refl_scale, 1,
+                                          0, off_proj);
 
     /* Build DM1 pupil stencil for continuous-facesheet spider-bridge nuisance modes */
     int *act_yx = (int *) malloc(nwf2 * sizeof(int));
@@ -891,7 +891,7 @@ static MILK_HOT errno_t pyWFSpetalcal_compute(const MILK_RUNNABLE *self)
             }
             v2_proj = (double *) calloc((size_t) K * (size_t) (dmx2 * dmy2), sizeof(double));
             if (pywfs_petal_build_dm_projector(&g, pup_amp, dmx2, dmy2, p_dm2_diam, p_dm2_if, 0.0,
-                                               0.0, 1, v2_step_opd, p_refl_scale, 1, v2_proj) != 0)
+                                               0.0, 1, v2_step_opd, p_refl_scale, 1, 1, v2_proj) != 0)
             {
                 free(v2_proj);
                 v2_proj = NULL;

@@ -127,5 +127,8 @@ else
     norm_args=("${fps_args[@]}")
 fi
 
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
 cacao-fpsexec-pywfspetalcal -n "${fps_name}" exec "${norm_args[@]}"
 milk-fps-rm -f -q --ignore-missing "${fps_name}" >/dev/null 2>&1 || true

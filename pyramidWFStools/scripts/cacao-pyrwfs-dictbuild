@@ -115,5 +115,8 @@ if [[ -n "${cal_real}" || -n "${out_real}" ]]; then
     cd "${tmp_wdir}"
 fi
 
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-8}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
 cacao-fpsexec-pywfsdictcal -n "${fps_name}" exec "${norm_args[@]}"
 milk-fps-rm -f -q --ignore-missing "${fps_name}" >/dev/null 2>&1 || true

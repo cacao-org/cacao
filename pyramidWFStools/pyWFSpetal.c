@@ -957,9 +957,12 @@ static MILK_HOT errno_t pyWFSpetal_compute(const MILK_RUNNABLE *self)
             }
 
             /* Priority 4: Proactive slow continuous-DM LWE offload (frozen during active wrap) */
+            float off_ev_lim = has_v2 ? 0.50f : 0.35f;
+            int   off_guard  = (eff_n >= 100 && max_ev_abs < off_ev_lim &&
+                                (!has_v2 || max_v2_abs <= 0.52f));
             if (p_off_gain > 0.0f && off_M != NULL && img_dmoff.ID != -1 && img_dmc.ID != -1 &&
                 img_dmc.md->datatype == _DATATYPE_FLOAT && (size_t) img_dmc.md->nelement >= n_act &&
-                trial_p < 0 && eff_n > 0 && max_ev_abs < 0.35f)
+                trial_p < 0 && off_guard)
             {
                 const float *dmcp = img_dmc.im->array.F;
                 float        mean_o = 0.0f;

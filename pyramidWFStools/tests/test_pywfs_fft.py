@@ -2079,6 +2079,10 @@ def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
                 "--wfsref", str(work / f"wref_{k_isl}.fits"),
                 "--wfsmask", str(work / "wfsmask_k.fits"),
                 "--cm-dm", str(work / "cmdm_k.fits"),
+                "--dm2", str(work / "cmdm_k.fits"),
+                "--dm2-diam", "0.90",
+                "--dm2-if", "0.15",
+                "--lam-v2-um", "0.75",
                 "--outdir", str(pcaldir),
                 "--lambda-um", f"{lam0}",
                 "--bw-frac", f"{bw_frac}",
@@ -2095,11 +2099,36 @@ def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
         assert pmeta["wfsref_corr"] > 0.995, f"Low poly wfsref corr for K={k_isl}: {pmeta}"
         assert 0.85 * lam0 <= pmeta["p_eq_um"] <= 1.15 * lam0
         assert pmeta["use_sign_recommended"] == 1
+        assert pmeta["has_v2"] == 1
 
         # Verify K-island DM modes are zero-sum across all K islands
         dm_m = np.asarray(fits.getdata(pcaldir / "petal_dm_modes.fits"), dtype=np.float64)
         assert dm_m.shape == (k_isl, nact, nact)
         assert float(np.max(np.abs(dm_m.sum(axis=0)))) < 1e-5
+
+        # Verify LWE offload projector (zm mode) & DM2 Vernier projector (negative step_mode)
+        off_M = np.asarray(fits.getdata(pcaldir / "petal_off_M.fits"), dtype=np.float64)
+        v2_M = np.asarray(fits.getdata(pcaldir / "petal_v2_M.fits"), dtype=np.float64)
+        assert off_M.shape == (k_isl, nact * nact)
+        assert v2_M.shape == (k_isl, nact * nact)
+        p_eq = float(pmeta["p_eq_um"])
+        v2_step_opd = p_eq - round(p_eq / 0.75) * 0.75  # negative (~ -0.29 um for 1.22 on 0.75)
+        assert v2_step_opd < -0.15
+        y_a, x_a = np.mgrid[:nact, :nact] - 0.5 * (nact - 1)
+        rn_a = np.hypot(x_a, y_a) / (0.5 * (nact - 1))
+        defocus_dm = (2.0 * rn_a**2 - 1.0).ravel()
+        assert float(np.max(np.abs(off_M @ defocus_dm))) < 0.05
+        assert float(np.max(np.abs(v2_M @ defocus_dm))) < 0.05
+        for q in range(k_isl):
+            resp_off = off_M @ dm_m[q].ravel()
+            exp_off = np.full(k_isl, -1.0 / k_isl)
+            exp_off[q] = 1.0 - 1.0 / k_isl
+            assert np.allclose(resp_off, exp_off, atol=0.12), f"K={k_isl} off_M[{q}]: {resp_off} vs {exp_off}"
+            dm2_step = dm_m[q].ravel() * (v2_step_opd / p_eq)
+            resp_v2 = v2_M @ dm2_step
+            exp_v2 = np.full(k_isl, -1.0 / (k_isl - 1))
+            exp_v2[q] = 1.0
+            assert np.allclose(resp_v2, exp_v2, atol=0.15), f"K={k_isl} v2_M[{q}]: {resp_v2} vs {exp_v2}"
 
         # Verify matched filter response & live SHM pyWFSpetal unwrapper on K=3 and K=6
         W_all = np.asarray(fits.getdata(pcaldir / "petal_wfs_M.fits"), dtype=np.float64)
