@@ -417,8 +417,9 @@ def test_parity_vs_ao3k_scexao_python_calibrator(tmp_path: Path):
     rm_s2 = cw / "_work/ao3k_scexao_rm/stage2"
     bench = cw / "benches/ao3k_scexao/ao3k_scexao.bench"
     pup_p = cw / "_work/ao3k_scexao_2stage_fourier/csim_pup.fits"
-    if not (rm_s1.is_dir() and rm_s2.is_dir() and bench.is_file() and pup_p.is_file()):
-        pytest.skip("Real AO3k/SCExAO calibration artifacts not present on this host")
+    py_src = cw / "benches/ao3k_scexao/calib_pywfs_fft.py"
+    if not (rm_s1.is_dir() and rm_s2.is_dir() and bench.is_file() and pup_p.is_file() and py_src.is_file()):
+        pytest.skip("Real AO3k/SCExAO calibration artifacts or legacy Python calibrator not present")
 
     sys.path.insert(0, str(cw / "benches/ao3k_scexao"))
     import calib_pywfs_fft as pycal
@@ -2130,6 +2131,42 @@ def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
             exp_v2[q] = 1.0
             assert np.allclose(resp_v2, exp_v2, atol=0.15), f"K={k_isl} v2_M[{q}]: {resp_v2} vs {exp_v2}"
 
+        # Verify direct caldir-free --pup mode (MVM loops) on K=4 with 2x-oversized pupil FITS
+        if k_isl == 4:
+            pup_hi = np.kron(pup, np.ones((2, 2), dtype=np.float64)).astype(np.float32)
+            fits.writeto(work / "pup_4_hi.fits", pup_hi, overwrite=True)
+            pcal_mvm = work / "pcal_4isl_mvm"
+            run_cmd(
+                [
+                    str(BIN / "cacao-pyrwfs-petalcal"),
+                    "--pup", str(work / "pup_4_hi.fits"),
+                    "--pup-sep", f"{pup_sep}",
+                    "--fstop-frac", "0.45",
+                    "--wfsref", str(work / f"wref_{k_isl}.fits"),
+                    "--wfsmask", str(work / "wfsmask_k.fits"),
+                    "--cm-dm", str(work / "cmdm_k.fits"),
+                    "--dm-diam", "0.90",
+                    "--if-coupling", "0.15",
+                    "--dm2", str(work / "cmdm_k.fits"),
+                    "--dm2-diam", "0.90",
+                    "--dm2-if", "0.15",
+                    "--lam-v2-um", "0.75",
+                    "--outdir", str(pcal_mvm),
+                    "--lambda-um", f"{lam0}",
+                    "--bw-frac", f"{bw_frac}",
+                    "--n-lam", "5",
+                    "--chrom-sep", f"{chrom_sep}",
+                    "--gopt", "1.0",
+                ],
+                env,
+                work,
+            )
+            pm_mvm = json.loads((pcal_mvm / "petal_meta.json").read_text(encoding="utf-8"))
+            assert pm_mvm["n_islands"] == 4
+            assert pm_mvm["wfsref_corr"] > 0.995
+            assert pm_mvm["has_v2"] == 1
+            assert abs(pm_mvm["p_eq_um"] - pmeta["p_eq_um"]) < 0.005
+
         # Verify matched filter response & live SHM pyWFSpetal unwrapper on K=3 and K=6
         W_all = np.asarray(fits.getdata(pcaldir / "petal_wfs_M.fits"), dtype=np.float64)
         R_ev = np.asarray(fits.getdata(pcaldir / "petal_resp_ev.fits"), dtype=np.float64)
@@ -2315,6 +2352,78 @@ def test_pure_c_maskslave_and_biascal(tmp_path: Path):
     bo = fits.getdata(work / "bi_orth.fits")
     assert abs(float(bo[wmask > 0.5].sum())) < 1e-5
     assert float(np.max(np.abs(bank @ bo.ravel()))) < 1e-5
+
+    # 5. fit-dm-tt & build-tt-proj (coma- & island-piston-orthogonalized DM + modal projectors)
+    ux_d = xd / 10.0
+    uy_d = yd / 10.0
+    rr_d = np.hypot(ux_d, uy_d)
+    dm_tt = (0.35 * ux_d - 0.22 * uy_d + 0.40 * (3.0 * rr_d**2 - 2.0) * ux_d + 0.15).astype(np.float32)
+    fits.writeto(work / "dm_tt.fits", dm_tt, overwrite=True)
+    ft_vals = [
+        float(v)
+        for v in run_cmd(
+            [ms, "fit-dm-tt", "--in", "dm_tt.fits", "--pup-diam-act", "20.0", "--rmin", "0.30", "--rmax", "0.98"],
+            env, work,
+        ).stdout.strip().split()
+    ]
+    assert abs(ft_vals[0] - 0.35) < 1e-4 and abs(ft_vals[1] - (-0.22)) < 1e-4
+
+    run_cmd(
+        [ms, "build-tt-proj", "--dmx", str(dmx), "--dmy", str(dmx), "--pup-diam-act", "20.0",
+         "--rmin", "0.30", "--rmax", "0.98", "--pup", "pup4.fits", "--dm-diam", "0.95",
+         "--out", "tt_proj.fits"],
+        env, work,
+    )
+    proj_m = np.asarray(fits.getdata(work / "tt_proj.fits"), dtype=np.float64)
+    assert proj_m.shape == (dmx * dmx, 2)
+    tt_est = proj_m.T @ dm_tt.ravel()
+    assert abs(tt_est[0] - 0.35) < 1e-3 and abs(tt_est[1] - (-0.22)) < 1e-3
+    # Pure island step (zero tilt) must produce ~0 TT cross-talk
+    isl_step = ((xd > 0) & (np.abs(yd) < np.abs(xd))).astype(np.float64)
+    assert float(np.max(np.abs(proj_m.T @ isl_step.ravel()))) < 0.08
+
+    # 6. fits-concat (3D row0-only + stats-json + csv-vistt) & mwhite-profile
+    cat_dir = work / "cat"
+    cat_dir.mkdir()
+    fits.writeto(cat_dir / "st_001.fits", np.arange(3 * 2 * 8, dtype=np.float32).reshape(3, 2, 8), overwrite=True)
+    fits.writeto(cat_dir / "st_002.fits", (100 + np.arange(2 * 2 * 8, dtype=np.float32)).reshape(2, 2, 8), overwrite=True)
+    nc = int(run_cmd(
+        [ms, "fits-concat", "--dir", str(cat_dir), "--prefix", "st_", "--digits-only", "--row0-only",
+         "--tail", "4", "--max-cols", "6", "--out", str(work / "cat_out.fits"),
+         "--stats-json", str(work / "cat_stats.json")],
+        env, work,
+    ).stdout.strip())
+    assert nc == 4
+    co = fits.getdata(work / "cat_out.fits")
+    assert co.shape == (4, 6)
+    cs = json.loads((work / "cat_stats.json").read_text(encoding="utf-8"))
+    assert cs["n_frames"] == 4 and cs["n_modes"] == 6
+
+    v_dir = work / "vcsv"
+    v_dir.mkdir()
+    v_arr = np.array([[2, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5], [1, 0.5, 0.5, 1.0, 1.0, 0.2, 0.2]], dtype=np.float32)
+    fits.writeto(v_dir / "aol2_vistt_step_001.fits", v_arr, overwrite=True)
+    run_cmd(
+        [ms, "fits-concat", "--dir", str(v_dir), "--prefix", "aol2_vistt_step_",
+         "--csv-vistt", str(work / "vistt.csv"), "--sci-start", "1", "--period", "1.0"],
+        env, work,
+    )
+    csv_lines = (work / "vistt.csv").read_text(encoding="utf-8").strip().splitlines()
+    assert len(csv_lines) == 3 and csv_lines[1].startswith("1,settle,") and csv_lines[2].startswith("2,science,")
+
+    acf = np.zeros((16, 64), dtype=np.float32)
+    acf[:, 1] = 0.2
+    acf[:, 3] = 0.1
+    fits.writeto(work / "mw_acf.fits", acf, overwrite=True)
+    fits.writeto(work / "mw_q.fits", np.ones(16, dtype=np.float32) * 5.0, overwrite=True)
+    fits.writeto(work / "mw_p.fits", np.ones(16, dtype=np.float32) * 0.01, overwrite=True)
+    run_cmd(
+        [ms, "mwhite-profile", "--acf", "mw_acf.fits", "--tcorr", "mw_q.fits", "--pred", "mw_p.fits",
+         "--n-samp", "512", "--causal-lag", "3", "--blocksize", "8", "--out", "mw_prof.json"],
+        env, work,
+    )
+    mwp = json.loads((work / "mw_prof.json").read_text(encoding="utf-8"))
+    assert mwp["n_modes"] == 16 and abs(mwp["rho_b0_signed"][0] - 0.2) < 1e-5 and abs(mwp["pred_mode_nm"][0] - 10.0) < 1e-4
 
 
 def test_cli_wrappers_and_help(tmp_path: Path):

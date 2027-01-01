@@ -774,11 +774,16 @@ pyrwfs.dictbuild() {
 
 # Calibrate generic K-island broadband PyWFS petal-unwrap filters & DM modes in pure C
 # (cacao-fpsexec-pywfspetalcal). Auto-discovers any K-island spider topology (2 <= K <= 32).
+# Works with either a pyWFSfftcal caldir (FFT loops) or a direct pupil FITS/SHM (MVM loops).
 pyrwfs.petalcal() {
-    @args 'caldir:str:pyWFSfftcal calibration directory' \
+    @args 'caldir:str=:optional pyWFSfftcal calibration directory (omit when using pup)' \
           'wfsref:str:flat-WF reference WFS image (FITS path or SHM stream)' \
           'wfsmask:str:active WFS pixel mask (FITS path or SHM stream)' \
           'outdir:str=./pywfspetal_cal:output petal calibration directory' \
+          'pup:str=:optional entrance-pupil amplitude FITS/SHM (for caldir-free MVM mode)' \
+          'pup_sep:float=0.0:4-pupil separation fraction of N_fft (<=0: cal_meta or 0.50)' \
+          'fstop_frac:float=0.0:focal-plane field stop radius fraction (<=0: cal_meta or 0.45)' \
+          'osamp:int=0:optical oversampling for pup mode (0/1=native, 2=2x)' \
           'cm_dm:str=:optional DM1 control mode cube CMmodesDM (FITS or SHM)' \
           'cm_wfs:str=:optional empirical WFS modal RM cube CMmodesWFS (FITS or SHM)' \
           'dm2:str=:optional secondary DM mode/shape FITS for Vernier projector' \
@@ -798,19 +803,20 @@ pyrwfs.petalcal() {
     (( opd_preshaped )) && _opd_s="ON"
 
     local -a _links=()
-    local _sc _sw _sm _so _sdm _scw _sd2
+    local _sc="" _sp="" _sw _sm _so _sdm _scw _sd2
     mkdir -p "${outdir}" || return 1
-    __pyrwfs_short_path _sc "${caldir}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
     __pyrwfs_short_path _sw "${wfsref}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
     __pyrwfs_short_path _sm "${wfsmask}" _links || { __pyrwfs_cleanup_links _links; return 1; }
     __pyrwfs_short_path _so "${outdir}" _links  || { __pyrwfs_cleanup_links _links; return 1; }
 
     local -a _args=(
-        ".caldir=${_sc}"
         ".inwfsref=${_sw}"
         ".inwfsmask=${_sm}"
         ".outdir=${_so}"
         ".lambda_um=${lambda_um}"
+        ".pup_sep=${pup_sep}"
+        ".fstop_frac=${fstop_frac}"
+        ".osamp=${osamp}"
         ".bw_frac=${bw_frac}"
         ".n_lam=${n_lam}"
         ".teff_k=${teff_k}"
@@ -819,6 +825,14 @@ pyrwfs.petalcal() {
         ".gopt=${gopt}"
         ".opd_preshaped=${_opd_s}"
     )
+    if [[ -n "${caldir}" ]]; then
+        __pyrwfs_short_path _sc "${caldir}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".caldir=${_sc}")
+    fi
+    if [[ -n "${pup}" ]]; then
+        __pyrwfs_short_path _sp "${pup}" _links || { __pyrwfs_cleanup_links _links; return 1; }
+        _args+=(".inpup=${_sp}")
+    fi
     if [[ -n "${cm_dm}" ]]; then
         __pyrwfs_short_path _sdm "${cm_dm}" _links || { __pyrwfs_cleanup_links _links; return 1; }
         _args+=(".indmmodes=${_sdm}")

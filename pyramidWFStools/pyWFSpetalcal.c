@@ -43,7 +43,8 @@
  * 1.  FPS PARAMETERS
  * ============================================================= */
 
-static char     p_caldir[FUNCTION_PARAMETER_STRMAXLEN]    = "./pywfsfft_cal";
+static char     p_caldir[FUNCTION_PARAMETER_STRMAXLEN]    = "";
+static char     p_inpup[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_inwfsref[FUNCTION_PARAMETER_STRMAXLEN]  = "wfsref.fits";
 static char     p_inwfsmask[FUNCTION_PARAMETER_STRMAXLEN] = "wfsmask.fits";
 static char     p_indmmodes[FUNCTION_PARAMETER_STRMAXLEN] = "CMmodesDM.fits";
@@ -51,7 +52,10 @@ static char     p_incmwfs[FUNCTION_PARAMETER_STRMAXLEN]   = "";
 static char     p_indm2[FUNCTION_PARAMETER_STRMAXLEN]     = "";
 static char     p_outdir[FUNCTION_PARAMETER_STRMAXLEN]    = "./pywfspetal_cal";
 
-static double   p_lambda_um     = 0.0; /* <=0: read from caldir/cal_meta.json */
+static double   p_lambda_um     = 0.0; /* <=0: read from caldir/cal_meta.json or 1.22 */
+static double   p_pup_sep       = 0.0; /* <=0: read from caldir/cal_meta.json or 0.50 */
+static double   p_fstop_frac    = 0.0; /* <=0: read from caldir/cal_meta.json or 0.45 */
+static int64_t  p_osamp         = 0;   /* <=0: 1 (2 = 2x optical oversampling with .inpup) */
 static double   p_bw_frac       = 0.20;
 static int64_t  p_n_lam         = 5;
 static double   p_teff_k        = 9600.0;
@@ -59,7 +63,7 @@ static double   p_chrom_sep     = 0.0;   /* 0=achromatic, -0.031=Subaru fused-si
 static double   p_mod_rad       = 0.0;   /* modulation radius [l/D] */
 static double   p_gopt          = 1.0;   /* on-sky optical-gain scale */
 static double   p_dm_diam       = 0.0;   /* <=0: from cal_meta.json */
-static double   p_if_coupling   = 0.0;   /* <=0: from cal_meta.json */
+static double   p_if_coupling   = -1.0;  /* <0: from cal_meta.json */
 static double   p_plate_k2      = -1.0;  /* <0: from cal_meta.json */
 static double   p_plate_k4      = -1.0;  /* <0: from cal_meta.json */
 static int64_t  p_opd_preshaped = 0;
@@ -77,8 +81,10 @@ static float    o_wref_corr = 0.0f;
 static float    o_cal_sec   = 0.0f;
 
 #define FPS_PARAMS_PYWFSPETALCAL(X)                                                              \
-    X(".caldir", p_caldir, FPTYPE_DIRNAME, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,   \
-      "pyWFSfftcal calibration directory (provides pup_amp_f, pg_f, cal_meta.json)")             \
+    X(".caldir", p_caldir, FPTYPE_DIRNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,           \
+      "optional pyWFSfftcal caldir (provides pup_amp_f, pg_f, cal_meta.json)")                   \
+    X(".inpup", p_inpup, FPTYPE_FILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
+      "optional entrance-pupil amplitude FITS/SHM (for caldir-free MVM calibration)")            \
     X(".inwfsref", p_inwfsref, FPTYPE_FILENAME, 1,                                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT, "WFS flat reference (FITS or SHM)")       \
     X(".inwfsmask", p_inwfsmask, FPTYPE_FILENAME, 1,                                             \
@@ -93,6 +99,12 @@ static float    o_cal_sec   = 0.0f;
       "optional secondary DM mode/shape FITS for K-island Vernier DM2 projector")                \
     X(".lambda_um", &p_lambda_um, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
       "WFS central wavelength [um] (<=0: from cal_meta.json)")                                   \
+    X(".pup_sep", &p_pup_sep, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
+      "4-pupil separation fraction of N_fft (<=0: from cal_meta.json or 0.50)")                  \
+    X(".fstop_frac", &p_fstop_frac, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
+      "focal-plane field stop radius fraction (<=0: from cal_meta.json or 0.45)")                \
+    X(".osamp", &p_osamp, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
+      "optical grid oversampling with .inpup (0/1=native, 2=2x)")                                \
     X(".bw_frac", &p_bw_frac, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "fractional spectral bandwidth dlam/lam (default 0.20)")                                   \
     X(".n_lam", &p_n_lam, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
@@ -108,7 +120,7 @@ static float    o_cal_sec   = 0.0f;
     X(".dm_diam", &p_dm_diam, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "DM1 active span fraction across pupil box (<=0: from cal_meta.json)")                     \
     X(".if_coupling", &p_if_coupling, FPTYPE_FLOAT64, 0,                                         \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "DM1 Gaussian influence coupling (<=0: cal_meta)")\
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "DM1 Gaussian influence coupling (<0: cal_meta)") \
     X(".plate_k2", &p_plate_k2, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "DM1 plate membrane stiffness k2 (<0: from cal_meta.json)")                                \
     X(".plate_k4", &p_plate_k4, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
@@ -288,28 +300,92 @@ static MILK_HOT errno_t pyWFSpetalcal_compute(const MILK_RUNNABLE *self)
 
     char path[FUNCTION_PARAMETER_STRMAXLEN + 128];
     char meta_in[FUNCTION_PARAMETER_STRMAXLEN + 64];
-    snprintf(meta_in, sizeof(meta_in), "%s/cal_meta.json", p_caldir);
+    meta_in[0] = '\0';
+    if (p_caldir[0] != '\0')
+    {
+        snprintf(meta_in, sizeof(meta_in), "%s/cal_meta.json", p_caldir);
+    }
 
-    /* Load pupil amplitude, pixel gain, wfsref, wfsmask */
+    /* Load required wfsref & wfsmask first so n_cam is always known */
     int     n_wf = 0, n_wfy = 0, n_wfz = 0;
     int     n_cam = 0, n_camy = 0, n_camz = 0;
     int     wrx = 0, wry = 0, wrz = 0;
     int     mkx = 0, mky = 0, mkz = 0;
 
-    snprintf(path, sizeof(path), "%s/pup_amp_f.fits", p_caldir);
-    double *pup_amp = pywfs_cal_load_array_f64(path, &n_wf, &n_wfy, &n_wfz);
-    snprintf(path, sizeof(path), "%s/pg_f.fits", p_caldir);
-    double *pg_f = pywfs_cal_load_array_f64(path, &n_cam, &n_camy, &n_camz);
     double *wfsref = pywfs_cal_load_array_f64(p_inwfsref, &wrx, &wry, &wrz);
     double *msk    = pywfs_cal_load_array_f64(p_inwfsmask, &mkx, &mky, &mkz);
-
-    if (!pup_amp || !pg_f || !wfsref || !msk || n_wf != n_wfy || n_cam != n_camy ||
-        wrx != n_cam || wry != n_cam || mkx != n_cam || mky != n_cam)
+    if (!wfsref || !msk || wrx < 16 || wrx != wry || mkx != wrx || mky != wry)
     {
         fprintf(stderr,
-                "[pyWFSpetalcal] ERROR: missing or mismatched input FITS (caldir='%s', ref=%dx%d, "
-                "msk=%dx%d, pg=%dx%d)\n",
-                p_caldir, wrx, wry, mkx, mky, n_cam, n_camy);
+                "[pyWFSpetalcal] ERROR: invalid or mismatched wfsref/wfsmask (ref=%dx%d, msk=%dx%d)\n",
+                wrx, wry, mkx, mky);
+        free(wfsref);
+        free(msk);
+        DEBUG_TRACE_FEXIT();
+        return RETURN_FAILURE;
+    }
+    n_cam = wrx;
+
+    /* Load pupil amplitude & pixel gain from caldir, or directly from .inpup (MVM mode) */
+    double *pup_amp    = NULL;
+    double *pg_f       = NULL;
+    int     has_caldir = 0;
+
+    if (p_caldir[0] != '\0')
+    {
+        snprintf(path, sizeof(path), "%s/pup_amp_f.fits", p_caldir);
+        pup_amp = pywfs_cal_load_array_f64(path, &n_wf, &n_wfy, &n_wfz);
+        if (pup_amp != NULL && n_wf >= 8 && n_wf == n_wfy)
+        {
+            has_caldir = 1;
+            snprintf(path, sizeof(path), "%s/pg_f.fits", p_caldir);
+            pg_f = pywfs_cal_load_array_f64(path, &n_cam, &n_camy, &n_camz);
+            if (!pg_f || n_cam != wrx || n_camy != wry)
+            {
+                free(pg_f);
+                pg_f  = NULL;
+                n_cam = wrx;
+            }
+        }
+        else
+        {
+            free(pup_amp);
+            pup_amp = NULL;
+            n_wf    = 0;
+        }
+    }
+
+    if (pup_amp == NULL && p_inpup[0] != '\0')
+    {
+        int     px = 0, py = 0, pz = 0;
+        double *raw_pup = pywfs_cal_load_array_f64(p_inpup, &px, &py, &pz);
+        if (raw_pup != NULL && px >= 16 && px == py)
+        {
+            int osamp = (p_osamp == 2) ? 2 : 1;
+            n_wf      = (n_cam * osamp) / 2;
+            n_wfy     = n_wf;
+            pup_amp   = (double *) calloc((size_t) n_wf * (size_t) n_wf, sizeof(double));
+            pywfs_cal_bin_2d_exact(raw_pup, px, pup_amp, n_wf);
+            double pmax = 0.0;
+            for (size_t i = 0; i < (size_t) n_wf * (size_t) n_wf; i++)
+            {
+                if (pup_amp[i] > pmax) pmax = pup_amp[i];
+            }
+            if (pmax > 1e-12 && fabs(pmax - 1.0) > 1e-6)
+            {
+                double inv_pm = 1.0 / pmax;
+                for (size_t i = 0; i < (size_t) n_wf * (size_t) n_wf; i++) pup_amp[i] *= inv_pm;
+            }
+        }
+        free(raw_pup);
+    }
+
+    if (!pup_amp || n_wf < 8 || n_wf != n_wfy)
+    {
+        fprintf(stderr,
+                "[pyWFSpetalcal] ERROR: need valid .caldir (with pup_amp_f.fits) or .inpup FITS "
+                "(caldir='%s', inpup='%s')\n",
+                p_caldir, p_inpup);
         free(pup_amp);
         free(pg_f);
         free(wfsref);
@@ -318,27 +394,47 @@ static MILK_HOT errno_t pyWFSpetalcal_compute(const MILK_RUNNABLE *self)
         return RETURN_FAILURE;
     }
 
+    if (pg_f == NULL)
+    {
+        pg_f = (double *) malloc((size_t) n_cam * (size_t) n_cam * sizeof(double));
+        for (size_t i = 0; i < (size_t) n_cam * (size_t) n_cam; i++) pg_f[i] = 1.0;
+    }
+
     const int    n_f   = 2 * n_wf;
     const size_t nwf2  = (size_t) n_wf * (size_t) n_wf;
     const size_t npix  = (size_t) n_cam * (size_t) n_cam;
 
-    /* Read geometry defaults from cal_meta.json */
-    double lam0       = (p_lambda_um > 0.0) ? p_lambda_um
-                                            : pywfs_petal_json_get_double(meta_in, "lambda_um", 1.22);
-    double sep_x      = pywfs_petal_json_get_double(meta_in, "pup_sep_x", 0.50);
-    double sep_y      = pywfs_petal_json_get_double(meta_in, "pup_sep_y", 0.50);
-    double fstop_frac = pywfs_petal_json_get_double(meta_in, "fstop_frac", 0.45);
-    double dm_diam    = (p_dm_diam > 0.0) ? p_dm_diam
-                                          : pywfs_petal_json_get_double(meta_in, "dm_diam", 0.95);
-    double if_coup    = (p_if_coupling > 0.0) ? p_if_coupling
-                                              : pywfs_petal_json_get_double(meta_in, "if_coupling", 0.15);
-    double plate_k2   = (p_plate_k2 >= 0.0) ? p_plate_k2
-                                            : pywfs_petal_json_get_double(meta_in, "plate_k2", 0.0);
-    double plate_k4   = (p_plate_k4 >= 0.0) ? p_plate_k4
-                                            : pywfs_petal_json_get_double(meta_in, "plate_k4", 0.0);
+    /* Read geometry defaults from explicit params, else cal_meta.json, else generic defaults */
+    double lam0 = (p_lambda_um > 0.0)
+                      ? p_lambda_um
+                      : (has_caldir ? pywfs_petal_json_get_double(meta_in, "lambda_um", 1.22) : 1.22);
+    double sep_x = (p_pup_sep > 0.0)
+                       ? p_pup_sep
+                       : (has_caldir ? pywfs_petal_json_get_double(meta_in, "pup_sep_x", 0.50) : 0.50);
+    double sep_y = (p_pup_sep > 0.0)
+                       ? p_pup_sep
+                       : (has_caldir ? pywfs_petal_json_get_double(meta_in, "pup_sep_y", 0.50) : 0.50);
+    double fstop_frac =
+        (p_fstop_frac > 0.0)
+            ? p_fstop_frac
+            : (has_caldir ? pywfs_petal_json_get_double(meta_in, "fstop_frac", 0.45) : 0.45);
+    double dm_diam = (p_dm_diam > 0.0)
+                         ? p_dm_diam
+                         : (has_caldir ? pywfs_petal_json_get_double(meta_in, "dm_diam", 0.95) : 0.95);
+    double if_coup =
+        (p_if_coupling >= 0.0)
+            ? p_if_coupling
+            : (has_caldir ? pywfs_petal_json_get_double(meta_in, "if_coupling", 0.15) : 0.15);
+    double plate_k2 = (p_plate_k2 >= 0.0)
+                          ? p_plate_k2
+                          : (has_caldir ? pywfs_petal_json_get_double(meta_in, "plate_k2", 0.0) : 0.0);
+    double plate_k4 = (p_plate_k4 >= 0.0)
+                          ? p_plate_k4
+                          : (has_caldir ? pywfs_petal_json_get_double(meta_in, "plate_k4", 0.0) : 0.0);
 
-    /* Optional pre-segmented island_id_f.fits */
+    /* Optional pre-segmented island_id_f.fits (only when using caldir) */
     uint8_t *isl_opt = NULL;
+    if (has_caldir)
     {
         snprintf(path, sizeof(path), "%s/island_id_f.fits", p_caldir);
         int     ix = 0, iy = 0, iz = 0;

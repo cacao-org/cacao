@@ -31,6 +31,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fitsio.h>
+#include <glob.h>
 #include <lapacke.h>
 #include <math.h>
 #include <stdint.h>
@@ -1931,7 +1932,1020 @@ static int cmd_fits_key(int argc, char **argv)
 }
 
 /* ================================================================
- * 10.  MAIN DISPATCH
+ * 10.  SUBCOMMAND 7: fit-dm-tt (coma-orthogonalized annular DM TT fit)
+ * ============================================================= */
+
+static int cmd_fit_dm_tt(int argc, char **argv)
+{
+    const char *in_path      = NULL;
+    double      rmin         = 0.307;
+    double      rmax         = 0.98;
+    double      pup_diam_act = 0.0;
+    double      mas_per_um   = (4.0e-6 / 7.95) * 206264806.24709636;
+
+    for (int i = 0; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--in") == 0 && i + 1 < argc) in_path = argv[++i];
+        else if (strcmp(argv[i], "--rmin") == 0 && i + 1 < argc) rmin = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rmax") == 0 && i + 1 < argc) rmax = atof(argv[++i]);
+        else if (strcmp(argv[i], "--pup-diam-act") == 0 && i + 1 < argc)
+            pup_diam_act = atof(argv[++i]);
+        else if (strcmp(argv[i], "--mas-per-um") == 0 && i + 1 < argc)
+            mas_per_um = atof(argv[++i]);
+        else
+        {
+            fprintf(stderr, "[cacao-calib-maskslave] Unknown fit-dm-tt option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!in_path)
+    {
+        fprintf(stderr,
+                "Usage: cacao-calib-maskslave fit-dm-tt --in <dm.fits> [--pup-diam-act 60] "
+                "[--rmin 0.307 --rmax 0.98 --mas-per-um 103.7805]\n");
+        return 2;
+    }
+
+    double *dm    = NULL;
+    int     naxis = 0;
+    long    na[4] = { 1, 1, 1, 1 };
+    if (load_fits_f64(in_path, &dm, &naxis, na) != 0 || naxis != 2)
+    {
+        free(dm);
+        return 1;
+    }
+    const int    nx  = (int) na[0];
+    const int    ny  = (int) na[1];
+    const double cx  = 0.5 * (double) (nx - 1);
+    const double cy  = 0.5 * (double) (ny - 1);
+    const double rad = (pup_diam_act > 1.0) ? (0.5 * pup_diam_act) : (0.5 * (double) (nx - 4));
+
+    int     n_m = 0;
+    double *ux  = (double *) malloc((size_t) nx * (size_t) ny * sizeof(double));
+    double *uy  = (double *) malloc((size_t) nx * (size_t) ny * sizeof(double));
+    double *rr  = (double *) malloc((size_t) nx * (size_t) ny * sizeof(double));
+    double *rhs = (double *) malloc((size_t) nx * (size_t) ny * sizeof(double));
+    for (int y = 0; y < ny; y++)
+    {
+        double yn = ((double) y - cy) / rad;
+        for (int x = 0; x < nx; x++)
+        {
+            double xn = ((double) x - cx) / rad;
+            double r  = hypot(xn, yn);
+            if (r >= rmin && r <= rmax)
+            {
+                ux[n_m]  = xn;
+                uy[n_m]  = yn;
+                rr[n_m]  = r;
+                rhs[n_m] = dm[(size_t) y * (size_t) nx + (size_t) x];
+                n_m++;
+            }
+        }
+    }
+    free(dm);
+
+    if (n_m < 6)
+    {
+        free(ux);
+        free(uy);
+        free(rr);
+        free(rhs);
+        printf("0.000000 0.000000 0.0000 0.0000\n");
+        return 0;
+    }
+
+    double *Z = (double *) malloc((size_t) n_m * 5u * sizeof(double));
+    for (int i = 0; i < n_m; i++)
+    {
+        double c3          = 3.0 * rr[i] * rr[i] - 2.0;
+        Z[i + 0 * n_m]     = 1.0;
+        Z[i + 1 * n_m]     = ux[i];
+        Z[i + 2 * n_m]     = uy[i];
+        Z[i + 3 * n_m]     = c3 * ux[i];
+        Z[i + 4 * n_m]     = c3 * uy[i];
+    }
+    double     sv[5];
+    lapack_int rank = 0;
+    (void) LAPACKE_dgelsd(LAPACK_COL_MAJOR, (lapack_int) n_m, 5, 1, Z, (lapack_int) n_m, rhs,
+                          (lapack_int) n_m, sv, 1e-12, &rank);
+    double dx_um = rhs[1];
+    double dy_um = rhs[2];
+    printf("%.6f %.6f %.4f %.4f\n", dx_um, dy_um, dx_um * mas_per_um, dy_um * mas_per_um);
+
+    free(Z);
+    free(ux);
+    free(uy);
+    free(rr);
+    free(rhs);
+    return 0;
+}
+
+/* ================================================================
+ * 11.  SUBCOMMAND 8: build-tt-proj (coma- & island-orth DM/modal TT projector)
+ * ============================================================= */
+
+static int compute_pinv_colmajor(int m, int n, const double *A_cm, double *pinv_rm)
+{
+    /* Compute exact pseudoinverse pinv(A) [n x m, row-major] via SVD (LAPACKE_dgesdd). */
+    const int mn = (m < n) ? m : n;
+    double   *Ac = (double *) malloc((size_t) m * (size_t) n * sizeof(double));
+    double   *sv = (double *) calloc((size_t) mn, sizeof(double));
+    double   *U  = (double *) calloc((size_t) m * (size_t) mn, sizeof(double));
+    double   *Vt = (double *) calloc((size_t) mn * (size_t) n, sizeof(double));
+    memcpy(Ac, A_cm, (size_t) m * (size_t) n * sizeof(double));
+
+    lapack_int info = LAPACKE_dgesdd(LAPACK_COL_MAJOR, 'S', (lapack_int) m, (lapack_int) n, Ac,
+                                     (lapack_int) m, sv, U, (lapack_int) m, Vt, (lapack_int) mn);
+    free(Ac);
+    if (info != 0)
+    {
+        free(sv);
+        free(U);
+        free(Vt);
+        return -1;
+    }
+
+    double thr = (sv[0] > 0.0) ? (1e-12 * sv[0]) : 0.0;
+    /* Scale rows of Vt by 1/sv[k] -> V_s [mn x n, col-major], then pinv = V_s^T @ U^T */
+    for (int j = 0; j < n; j++)
+    {
+        for (int k = 0; k < mn; k++)
+        {
+            double invs = (sv[k] > thr) ? (1.0 / sv[k]) : 0.0;
+            Vt[(size_t) k + (size_t) j * (size_t) mn] *= invs;
+        }
+    }
+    /* pinv_rm [n x m, row-major]: (row r, col i) = sum_k Vt[k, r] * U[i, k] */
+    cblas_dgemm(CblasColMajor, CblasNoTrans, CblasNoTrans, m, n, mn, 1.0, U, m, Vt, mn, 0.0,
+                pinv_rm, m);
+    /* Note: CblasColMajor (m x n) output IS identical to CblasRowMajor (n x m)! */
+    free(sv);
+    free(U);
+    free(Vt);
+    return 0;
+}
+
+static int cmd_build_tt_proj(int argc, char **argv)
+{
+    int         dmx          = 50;
+    int         dmy          = 50;
+    double      pup_diam_act = 46.0;
+    double      rmin         = 0.307;
+    double      rmax         = 0.98;
+    const char *pup_path     = NULL;
+    double      dm_diam      = 0.9986413;
+    const char *cm_dm_path   = NULL;
+    const char *cm_wfs_path  = NULL;
+    const char *out_path     = NULL;
+
+    for (int i = 0; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--dmx") == 0 && i + 1 < argc) dmx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dmy") == 0 && i + 1 < argc) dmy = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--pup-diam-act") == 0 && i + 1 < argc)
+            pup_diam_act = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rmin") == 0 && i + 1 < argc) rmin = atof(argv[++i]);
+        else if (strcmp(argv[i], "--rmax") == 0 && i + 1 < argc) rmax = atof(argv[++i]);
+        else if (strcmp(argv[i], "--pup") == 0 && i + 1 < argc) pup_path = argv[++i];
+        else if (strcmp(argv[i], "--dm-diam") == 0 && i + 1 < argc) dm_diam = atof(argv[++i]);
+        else if (strcmp(argv[i], "--cm-dm") == 0 && i + 1 < argc) cm_dm_path = argv[++i];
+        else if (strcmp(argv[i], "--cm-wfs") == 0 && i + 1 < argc) cm_wfs_path = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else
+        {
+            fprintf(stderr, "[cacao-calib-maskslave] Unknown build-tt-proj option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!out_path || dmx < 4 || dmy < 4 || pup_diam_act <= 0.0)
+    {
+        fprintf(stderr,
+                "Usage: cacao-calib-maskslave build-tt-proj --dmx <nx> --dmy <ny> "
+                "--pup-diam-act <D> [--pup <fits> --dm-diam <f>] [--cm-dm <fits> --cm-wfs <fits>] "
+                "--out <M.fits>\n");
+        return 2;
+    }
+
+    const size_t nact = (size_t) dmx * (size_t) dmy;
+    const double cx   = 0.5 * (double) (dmx - 1);
+    const double cy   = 0.5 * (double) (dmy - 1);
+    const double rad  = 0.5 * pup_diam_act;
+
+    uint8_t *mask = (uint8_t *) calloc(nact, 1);
+    int     *midx = (int *) malloc(nact * sizeof(int));
+    double  *ux   = (double *) malloc(nact * sizeof(double));
+    double  *uy   = (double *) malloc(nact * sizeof(double));
+    double  *rr   = (double *) malloc(nact * sizeof(double));
+    int      n_m  = 0;
+    for (int y = 0; y < dmy; y++)
+    {
+        double yn = ((double) y - cy) / rad;
+        for (int x = 0; x < dmx; x++)
+        {
+            double xn = ((double) x - cx) / rad;
+            double r  = hypot(xn, yn);
+            size_t id = (size_t) y * (size_t) dmx + (size_t) x;
+            if (r >= rmin && r <= rmax)
+            {
+                mask[id]  = 1u;
+                midx[n_m] = (int) id;
+                ux[n_m]   = xn;
+                uy[n_m]   = yn;
+                rr[n_m]   = r;
+                n_m++;
+            }
+        }
+    }
+    if (n_m < 8)
+    {
+        free(mask);
+        free(midx);
+        free(ux);
+        free(uy);
+        free(rr);
+        fprintf(stderr, "[cacao-calib-maskslave] build-tt-proj: too few mask actuators (%d)\n", n_m);
+        return 1;
+    }
+
+    if (!cm_dm_path || cm_dm_path[0] == '\0')
+    {
+        /* Mode A: Direct DM-command projector (2 x nact), coma- & island-piston-orthogonalized */
+        int    *dm_isl  = (int *) calloc(nact, sizeof(int));
+        double *pup_act = (double *) calloc(nact, sizeof(double));
+        int     n_isl   = 0;
+        (void) map_pup_islands_to_dm(mask, dmx, dmy, pup_path, dm_diam, dm_isl, pup_act, &n_isl);
+        if (n_isl > 12) n_isl = 12;
+
+        int     n_ic  = (n_isl >= 2) ? n_isl : 1;
+        int     n_col = n_ic + 4;
+        double *Z     = (double *) calloc((size_t) n_m * (size_t) n_col, sizeof(double));
+        for (int i = 0; i < n_m; i++)
+        {
+            if (n_isl >= 2)
+            {
+                int k = dm_isl[midx[i]];
+                if (k >= 1 && k <= n_ic) Z[(size_t) i + (size_t) (k - 1) * (size_t) n_m] = 1.0;
+            }
+            else
+            {
+                Z[(size_t) i + 0] = 1.0;
+            }
+            double c3                                       = 3.0 * rr[i] * rr[i] - 2.0;
+            Z[(size_t) i + (size_t) (n_ic + 0) * (size_t) n_m] = ux[i];
+            Z[(size_t) i + (size_t) (n_ic + 1) * (size_t) n_m] = uy[i];
+            Z[(size_t) i + (size_t) (n_ic + 2) * (size_t) n_m] = c3 * ux[i];
+            Z[(size_t) i + (size_t) (n_ic + 3) * (size_t) n_m] = c3 * uy[i];
+        }
+        double *pinvZ = (double *) calloc((size_t) n_col * (size_t) n_m, sizeof(double));
+        int     rc    = compute_pinv_colmajor(n_m, n_col, Z, pinvZ);
+        free(Z);
+        free(dm_isl);
+        free(pup_act);
+        if (rc != 0)
+        {
+            free(pinvZ);
+            free(mask);
+            free(midx);
+            free(ux);
+            free(uy);
+            free(rr);
+            return 1;
+        }
+        /* MILK FITS convention: NAXIS1=2, NAXIS2=nact so M @ vec(dm) = (2,) */
+        float *outf = (float *) calloc(2u * nact, sizeof(float));
+        const double *px_row = pinvZ + (size_t) (n_ic + 0) * (size_t) n_m;
+        const double *py_row = pinvZ + (size_t) (n_ic + 1) * (size_t) n_m;
+        for (int i = 0; i < n_m; i++)
+        {
+            outf[2u * (size_t) midx[i] + 0u] = (float) px_row[i];
+            outf[2u * (size_t) midx[i] + 1u] = (float) py_row[i];
+        }
+        long na_out[4] = { 2, (long) nact, 1, 1 };
+        rc             = save_fits_f32_with_hdr(out_path, outf, 2, na_out, NULL, 0);
+        free(outf);
+        free(pinvZ);
+        free(mask);
+        free(midx);
+        free(ux);
+        free(uy);
+        free(rr);
+        return (rc == 0) ? 0 : 1;
+    }
+
+    /* Mode B: Modal TT projector (2 x n_modes) with optional CMmodesWFS conditioning filter */
+    double *Z5 = (double *) malloc((size_t) n_m * 5u * sizeof(double));
+    for (int i = 0; i < n_m; i++)
+    {
+        double c3            = 3.0 * rr[i] * rr[i] - 2.0;
+        Z5[i + 0 * n_m]      = 1.0;
+        Z5[i + 1 * n_m]      = ux[i];
+        Z5[i + 2 * n_m]      = uy[i];
+        Z5[i + 3 * n_m]      = c3 * ux[i];
+        Z5[i + 4 * n_m]      = c3 * uy[i];
+    }
+    double *pinv5 = (double *) calloc(5u * (size_t) n_m, sizeof(double));
+    if (compute_pinv_colmajor(n_m, 5, Z5, pinv5) != 0)
+    {
+        free(Z5);
+        free(pinv5);
+        free(mask);
+        free(midx);
+        free(ux);
+        free(uy);
+        free(rr);
+        return 1;
+    }
+    free(Z5);
+
+    double *cm_dm = NULL;
+    int     na_d  = 0;
+    long    ax_d[4] = { 1, 1, 1, 1 };
+    int     n_modes = 14;
+    if (load_fits_f64(cm_dm_path, &cm_dm, &na_d, ax_d) == 0 && na_d == 3 &&
+        (size_t) ax_d[0] * (size_t) ax_d[1] == nact)
+    {
+        n_modes = (int) ax_d[2];
+    }
+    else
+    {
+        free(cm_dm);
+        cm_dm = NULL;
+    }
+
+    float *outf = (float *) calloc(2u * (size_t) n_modes, sizeof(float));
+    if (cm_dm != NULL)
+    {
+        double  *tx_m   = (double *) calloc((size_t) n_modes, sizeof(double));
+        double  *ty_m   = (double *) calloc((size_t) n_modes, sizeof(double));
+        double  *dm_rms = (double *) calloc((size_t) n_modes, sizeof(double));
+        uint8_t *keep   = (uint8_t *) malloc((size_t) n_modes);
+        memset(keep, 1, (size_t) n_modes);
+
+        const double *px_row = pinv5 + (size_t) n_m;
+        const double *py_row = pinv5 + 2u * (size_t) n_m;
+        double        max_tt = 0.0;
+        for (int k = 0; k < n_modes; k++)
+        {
+            const double *mk = cm_dm + (size_t) k * nact;
+            double        sx = 0.0, sy = 0.0, s2 = 0.0;
+            for (int i = 0; i < n_m; i++)
+            {
+                double v = mk[midx[i]];
+                sx += px_row[i] * v;
+                sy += py_row[i] * v;
+                s2 += v * v;
+            }
+            tx_m[k]   = sx;
+            ty_m[k]   = sy;
+            dm_rms[k] = sqrt(s2 / (double) n_m) + 1e-12;
+            double tm = hypot(sx, sy);
+            if (tm > max_tt) max_tt = tm;
+        }
+        if (cm_wfs_path && cm_wfs_path[0] != '\0')
+        {
+            struct stat st;
+            if (stat(cm_wfs_path, &st) == 0)
+            {
+                double *cm_w = NULL;
+                int     na_w = 0;
+                long    ax_w[4] = { 1, 1, 1, 1 };
+                if (load_fits_f64(cm_wfs_path, &cm_w, &na_w, ax_w) == 0 && na_w == 3 &&
+                    (int) ax_w[2] == n_modes)
+                {
+                    size_t  npix_w  = (size_t) ax_w[0] * (size_t) ax_w[1];
+                    double *sigma   = (double *) calloc((size_t) n_modes, sizeof(double));
+                    double  sig_ref = 0.0;
+                    int     any_sel = 0;
+                    for (int k = 0; k < n_modes; k++)
+                    {
+                        const double *wk = cm_w + (size_t) k * npix_w;
+                        double        w2 = 0.0;
+                        for (size_t p = 0; p < npix_w; p++) w2 += wk[p] * wk[p];
+                        sigma[k] = sqrt(w2) / dm_rms[k];
+                        if (hypot(tx_m[k], ty_m[k]) > 0.25 * (max_tt + 1e-12))
+                        {
+                            any_sel = 1;
+                            if (sigma[k] > sig_ref) sig_ref = sigma[k];
+                        }
+                    }
+                    if (any_sel)
+                    {
+                        int any_kept = 0;
+                        for (int k = 0; k < n_modes; k++)
+                        {
+                            keep[k] = (sigma[k] >= 0.65 * sig_ref) ? 1u : 0u;
+                            if (keep[k] && hypot(tx_m[k], ty_m[k]) > 0.25 * (max_tt + 1e-12))
+                            {
+                                any_kept = 1;
+                            }
+                        }
+                        if (!any_kept) memset(keep, 1, (size_t) n_modes);
+                    }
+                    free(sigma);
+                }
+                free(cm_w);
+            }
+        }
+        for (int k = 0; k < n_modes; k++)
+        {
+            outf[2 * k + 0] = keep[k] ? (float) tx_m[k] : 0.0f;
+            outf[2 * k + 1] = keep[k] ? (float) ty_m[k] : 0.0f;
+        }
+        free(tx_m);
+        free(ty_m);
+        free(dm_rms);
+        free(keep);
+        free(cm_dm);
+    }
+
+    long na_out[4] = { 2, (long) n_modes, 1, 1 };
+    int  rc        = save_fits_f32_with_hdr(out_path, outf, 2, na_out, NULL, 0);
+    free(outf);
+    free(pinv5);
+    free(mask);
+    free(midx);
+    free(ux);
+    free(uy);
+    free(rr);
+    return (rc == 0) ? 0 : 1;
+}
+
+/* ================================================================
+ * 12.  SUBCOMMAND 9: fits-concat (telemetry cube concat + stats/CSV)
+ * ============================================================= */
+
+typedef struct
+{
+    int    step;
+    double v[6];
+} vistt_row_t;
+
+static int cmp_vistt_row(const void *a, const void *b)
+{
+    int sa = ((const vistt_row_t *) a)->step;
+    int sb = ((const vistt_row_t *) b)->step;
+    return (sa > sb) - (sa < sb);
+}
+
+static int read_txt_timestamps(const char *fits_path, double **ts_out, long long **cnt_out, int *n_out)
+{
+    *ts_out  = NULL;
+    *cnt_out = NULL;
+    *n_out   = 0;
+    size_t len = strlen(fits_path);
+    if (len < 6 || strcmp(fits_path + len - 5, ".fits") != 0) return -1;
+    char *tp = (char *) malloc(len + 1);
+    memcpy(tp, fits_path, len - 5);
+    strcpy(tp + len - 5, ".txt");
+    FILE *fp = fopen(tp, "r");
+    free(tp);
+    if (!fp) return -1;
+
+    int        cap = 256, n = 0;
+    double    *ts  = (double *) malloc((size_t) cap * sizeof(double));
+    long long *cnt = (long long *) malloc((size_t) cap * sizeof(long long));
+    char       line[512];
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        char *p = line;
+        while (*p && isspace((unsigned char) *p)) p++;
+        if (*p == '\0' || *p == '#') continue;
+        char      c0[64], c1[64], c2[64], c4[64];
+        double    tval = 0.0;
+        long long cval = 0;
+        if (sscanf(p, "%63s %63s %63s %lf %63s %lld", c0, c1, c2, &tval, c4, &cval) == 6)
+        {
+            if (n >= cap)
+            {
+                cap *= 2;
+                ts  = (double *) realloc(ts, (size_t) cap * sizeof(double));
+                cnt = (long long *) realloc(cnt, (size_t) cap * sizeof(long long));
+            }
+            ts[n]  = tval;
+            cnt[n] = cval;
+            n++;
+        }
+    }
+    fclose(fp);
+    *ts_out  = ts;
+    *cnt_out = cnt;
+    *n_out   = n;
+    return 0;
+}
+
+static int cmd_fits_concat(int argc, char **argv)
+{
+    const char *dir_path   = NULL;
+    const char *prefix     = NULL;
+    const char *out_path   = NULL;
+    const char *stats_json = NULL;
+    const char *csv_vistt  = NULL;
+    int         digits_only = 0;
+    int         row0_only   = 0;
+    int         tail_n      = 0;
+    int         max_cols    = 0;
+    int         has_window  = 0;
+    double      t0 = 0.0, t1 = 0.0, phys_time = 0.0;
+    int         sci_start = 0;
+    double      period_s  = 1.0;
+
+    for (int i = 0; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--dir") == 0 && i + 1 < argc) dir_path = argv[++i];
+        else if (strcmp(argv[i], "--prefix") == 0 && i + 1 < argc) prefix = argv[++i];
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else if (strcmp(argv[i], "--stats-json") == 0 && i + 1 < argc) stats_json = argv[++i];
+        else if (strcmp(argv[i], "--csv-vistt") == 0 && i + 1 < argc) csv_vistt = argv[++i];
+        else if (strcmp(argv[i], "--digits-only") == 0) digits_only = 1;
+        else if (strcmp(argv[i], "--row0-only") == 0) row0_only = 1;
+        else if (strcmp(argv[i], "--tail") == 0 && i + 1 < argc) tail_n = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-cols") == 0 && i + 1 < argc) max_cols = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--t0") == 0 && i + 1 < argc) { t0 = atof(argv[++i]); has_window = 1; }
+        else if (strcmp(argv[i], "--t1") == 0 && i + 1 < argc) { t1 = atof(argv[++i]); has_window = 1; }
+        else if (strcmp(argv[i], "--phys-time") == 0 && i + 1 < argc) phys_time = atof(argv[++i]);
+        else if (strcmp(argv[i], "--sci-start") == 0 && i + 1 < argc)
+            sci_start = (int) lrint(atof(argv[++i]));
+        else if (strcmp(argv[i], "--period") == 0 && i + 1 < argc) period_s = atof(argv[++i]);
+        else
+        {
+            fprintf(stderr, "[cacao-calib-maskslave] Unknown fits-concat option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!dir_path || !prefix)
+    {
+        fprintf(stderr,
+                "Usage: cacao-calib-maskslave fits-concat --dir <dir> --prefix <pfx> "
+                "[--digits-only --row0-only --tail N --max-cols M --out <fits> "
+                "--t0 f --t1 f --phys-time f --stats-json <json> "
+                "--csv-vistt <csv> --sci-start n --period f]\n");
+        return 2;
+    }
+
+    char pattern[2048];
+    snprintf(pattern, sizeof(pattern), "%s/%s%s*.fits", dir_path, prefix,
+             digits_only ? "[0-9]" : "");
+    glob_t g;
+    memset(&g, 0, sizeof(g));
+    if (glob(pattern, 0, NULL, &g) != 0 || g.gl_pathc == 0)
+    {
+        globfree(&g);
+        printf("0\n");
+        return 0;
+    }
+
+    size_t     n_cols  = 0;
+    size_t     n_rows  = 0;
+    size_t     cap_r   = 0;
+    float     *cube    = NULL;
+    double    *ts_all  = NULL;
+    long long *cnt_all = NULL;
+    size_t     ts_len  = 0;
+    int        ts_ok   = 1;
+    int        cnt_ok  = 1;
+
+    for (size_t fi = 0; fi < g.gl_pathc; fi++)
+    {
+        fitsfile *fp     = NULL;
+        int       status = 0;
+        if (fits_open_file(&fp, g.gl_pathv[fi], READONLY, &status) != 0) continue;
+        int  naxis    = 0;
+        long naxes[4] = { 1, 1, 1, 1 };
+        fits_get_img_dim(fp, &naxis, &status);
+        fits_get_img_size(fp, 4, naxes, &status);
+        if (status != 0 || naxis < 1 || naxis > 3)
+        {
+            status = 0;
+            fits_close_file(fp, &status);
+            continue;
+        }
+        size_t f_rows = 0, f_cols = 0, f_stride = 0;
+        if (naxis == 1)
+        {
+            f_rows   = 1;
+            f_cols   = (size_t) naxes[0];
+            f_stride = f_cols;
+        }
+        else if (naxis == 2)
+        {
+            f_rows   = (size_t) naxes[1];
+            f_cols   = (size_t) naxes[0];
+            f_stride = f_cols;
+        }
+        else
+        {
+            f_rows = (size_t) naxes[2];
+            if (row0_only && naxes[1] >= 1)
+            {
+                f_cols   = (size_t) naxes[0];
+                f_stride = (size_t) naxes[0] * (size_t) naxes[1];
+            }
+            else
+            {
+                f_cols   = (size_t) naxes[0] * (size_t) naxes[1];
+                f_stride = f_cols;
+            }
+        }
+        if (f_rows == 0 || f_cols == 0)
+        {
+            fits_close_file(fp, &status);
+            continue;
+        }
+        if (n_cols == 0) n_cols = f_cols;
+        if (f_cols != n_cols)
+        {
+            fits_close_file(fp, &status);
+            continue;
+        }
+
+        size_t ne  = f_rows * f_stride;
+        float *buf = (float *) malloc(ne * sizeof(float));
+        long   fpix[4] = { 1, 1, 1, 1 };
+        int    anynul  = 0;
+        fits_read_pix(fp, TFLOAT, fpix, (LONGLONG) ne, NULL, buf, &anynul, &status);
+        fits_close_file(fp, &status);
+        if (status != 0)
+        {
+            free(buf);
+            continue;
+        }
+
+        if (n_rows + f_rows > cap_r)
+        {
+            size_t nc = (cap_r > 0) ? (2u * cap_r) : 1024u;
+            while (nc < n_rows + f_rows) nc *= 2u;
+            cube = (float *) realloc(cube, nc * n_cols * sizeof(float));
+            if (has_window)
+            {
+                ts_all  = (double *) realloc(ts_all, nc * sizeof(double));
+                cnt_all = (long long *) realloc(cnt_all, nc * sizeof(long long));
+            }
+            cap_r = nc;
+        }
+        if (f_stride == f_cols)
+        {
+            memcpy(cube + n_rows * n_cols, buf, f_rows * n_cols * sizeof(float));
+        }
+        else
+        {
+            for (size_t r = 0; r < f_rows; r++)
+            {
+                memcpy(cube + (n_rows + r) * n_cols, buf + r * f_stride, n_cols * sizeof(float));
+            }
+        }
+        free(buf);
+
+        if (has_window)
+        {
+            double    *tf  = NULL;
+            long long *cf  = NULL;
+            int        tnf = 0;
+            if (read_txt_timestamps(g.gl_pathv[fi], &tf, &cf, &tnf) == 0 && (size_t) tnf == f_rows)
+            {
+                memcpy(ts_all + ts_len, tf, f_rows * sizeof(double));
+                memcpy(cnt_all + ts_len, cf, f_rows * sizeof(long long));
+                ts_len += f_rows;
+            }
+            else
+            {
+                ts_ok  = 0;
+                cnt_ok = 0;
+            }
+            free(tf);
+            free(cf);
+        }
+        n_rows += f_rows;
+    }
+    globfree(&g);
+
+    if (n_rows == 0 || n_cols == 0)
+    {
+        free(cube);
+        free(ts_all);
+        free(cnt_all);
+        printf("0\n");
+        return 0;
+    }
+
+    /* Optional timestamp window filtering [t0 - 0.25, t1 + 1.5] */
+    if (has_window && ts_ok && ts_len == n_rows && n_rows >= 2)
+    {
+        size_t keep_n = 0;
+        for (size_t r = 0; r < n_rows; r++)
+        {
+            if (ts_all[r] >= t0 - 0.25 && ts_all[r] <= t1 + 1.5) keep_n++;
+        }
+        if (keep_n >= 2)
+        {
+            size_t dst = 0;
+            for (size_t r = 0; r < n_rows; r++)
+            {
+                if (ts_all[r] >= t0 - 0.25 && ts_all[r] <= t1 + 1.5)
+                {
+                    if (dst != r)
+                    {
+                        memmove(cube + dst * n_cols, cube + r * n_cols, n_cols * sizeof(float));
+                        ts_all[dst]  = ts_all[r];
+                        cnt_all[dst] = cnt_all[r];
+                    }
+                    dst++;
+                }
+            }
+            n_rows = dst;
+            ts_len = dst;
+        }
+    }
+
+    /* Optional tail slicing and column cap */
+    size_t row_off  = (tail_n > 0 && n_rows > (size_t) tail_n) ? (n_rows - (size_t) tail_n) : 0u;
+    size_t out_rows = n_rows - row_off;
+    size_t out_cols = (max_cols > 0 && n_cols > (size_t) max_cols) ? (size_t) max_cols : n_cols;
+
+    float *out_buf = cube + row_off * n_cols;
+    float *packed  = NULL;
+    if (out_cols < n_cols)
+    {
+        packed = (float *) malloc(out_rows * out_cols * sizeof(float));
+        for (size_t r = 0; r < out_rows; r++)
+        {
+            memcpy(packed + r * out_cols, out_buf + r * n_cols, out_cols * sizeof(float));
+        }
+        out_buf = packed;
+    }
+
+    int rc = 0;
+    if (out_path && out_path[0] != '\0')
+    {
+        long na_out[4] = { (long) out_cols, (long) out_rows, 1, 1 };
+        rc             = save_fits_f32_with_hdr(out_path, out_buf, 2, na_out, NULL, 0);
+    }
+
+    if (stats_json && stats_json[0] != '\0')
+    {
+        size_t  n_all = out_rows * out_cols;
+        size_t  lo_c  = (out_cols < 20u) ? out_cols : 20u;
+        double *v_all = (double *) malloc(n_all * sizeof(double));
+        double *v_lo  = (double *) malloc(out_rows * lo_c * sizeof(double));
+        double *v_hi  = (out_cols > 20u)
+                            ? (double *) malloc(out_rows * (out_cols - 20u) * sizeof(double))
+                            : NULL;
+        int     na_f = 0, nlo_f = 0, nhi_f = 0;
+        for (size_t r = 0; r < out_rows; r++)
+        {
+            const float *row = out_buf + r * out_cols;
+            for (size_t c = 0; c < out_cols; c++)
+            {
+                double v = (double) row[c];
+                if (!isfinite(v)) continue;
+                v_all[na_f++] = v;
+                if (c < 20u) v_lo[nlo_f++] = v;
+                else if (v_hi) v_hi[nhi_f++] = v;
+            }
+        }
+        double med_all = percentile_linear(v_all, na_f, 50.0);
+        double p10     = percentile_linear(v_all, na_f, 10.0);
+        double p90     = percentile_linear(v_all, na_f, 90.0);
+        double med_lo  = percentile_linear(v_lo, nlo_f, 50.0);
+        double med_hi  = (nhi_f > 0) ? percentile_linear(v_hi, nhi_f, 50.0) : 0.0;
+        free(v_all);
+        free(v_lo);
+        free(v_hi);
+
+        FILE *jfp = fopen(stats_json, "w");
+        if (jfp)
+        {
+            fprintf(jfp,
+                    "{\n"
+                    "  \"n_frames\": %zu,\n"
+                    "  \"n_modes\": %zu,\n"
+                    "  \"med_all\": %.9g,\n"
+                    "  \"med_lo\": %.9g,\n"
+                    "  \"med_hi\": %.9g,\n"
+                    "  \"p10\": %.9g,\n"
+                    "  \"p90\": %.9g,\n"
+                    "  \"t_phys_s\": [",
+                    out_rows, out_cols, med_all, med_lo, med_hi, p10, p90);
+            int use_cnt = (has_window && cnt_ok && ts_len == n_rows && out_rows >= 2 &&
+                           cnt_all[row_off + out_rows - 1] > cnt_all[row_off]);
+            double c0   = use_cnt ? (double) cnt_all[row_off] : 0.0;
+            double dc   = use_cnt ? (double) (cnt_all[row_off + out_rows - 1] - cnt_all[row_off] + 1)
+                                  : (double) out_rows;
+            for (size_t r = 0; r < out_rows; r++)
+            {
+                double tr = use_cnt ? ((((double) cnt_all[row_off + r] - c0 + 0.5) / dc) * phys_time)
+                                    : ((((double) r + 0.5) / (double) out_rows) * phys_time);
+                fprintf(jfp, "%s%.4f", (r > 0) ? ", " : "", tr);
+            }
+            fprintf(jfp, "]\n}\n");
+            fclose(jfp);
+        }
+    }
+
+    if (csv_vistt && csv_vistt[0] != '\0' && out_cols >= 7u)
+    {
+        vistt_row_t *rows = (vistt_row_t *) malloc(out_rows * sizeof(vistt_row_t));
+        size_t       nr   = 0;
+        for (size_t r = 0; r < out_rows; r++)
+        {
+            const float *p = out_buf + r * out_cols;
+            if (p[0] > 0.5f)
+            {
+                rows[nr].step = (int) lrint((double) p[0]);
+                for (int k = 0; k < 6; k++) rows[nr].v[k] = (double) p[k + 1];
+                nr++;
+            }
+        }
+        qsort(rows, nr, sizeof(vistt_row_t), cmp_vistt_row);
+        if (nr > 0)
+        {
+            FILE *cfp = fopen(csv_vistt, "w");
+            if (cfp)
+            {
+                fprintf(cfp,
+                        "step,phase,t_offload_s,t_science_s,"
+                        "mean_dm2_tt_x_mas,mean_dm2_tt_y_mas,"
+                        "ttm_cmd_x_mas,ttm_cmd_y_mas,step_dx_mas,step_dy_mas\n");
+                for (size_t i = 0; i < nr; i++)
+                {
+                    int         st    = rows[i].step;
+                    const char *phase = (st > sci_start) ? "science"
+                                                         : ((st <= 5) ? "settle" : "warmup");
+                    fprintf(cfp, "%d,%s,%.3f,%.3f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n", st, phase,
+                            (double) st * period_s, (double) (st - sci_start) * period_s,
+                            rows[i].v[0], rows[i].v[1], rows[i].v[2], rows[i].v[3], rows[i].v[4],
+                            rows[i].v[5]);
+                }
+                fclose(cfp);
+            }
+        }
+        free(rows);
+    }
+
+    printf("%zu\n", out_rows);
+    free(packed);
+    free(cube);
+    free(ts_all);
+    free(cnt_all);
+    return (rc == 0) ? 0 : 1;
+}
+
+/* ================================================================
+ * 13.  SUBCOMMAND 10: mwhite-profile (modalwhite FITS -> profile JSON)
+ * ============================================================= */
+
+static int cmd_mwhite_profile(int argc, char **argv)
+{
+    const char *acf_path   = NULL;
+    const char *tcorr_path = NULL;
+    const char *lagd_path  = NULL;
+    const char *pred_path  = NULL;
+    const char *out_path   = NULL;
+    int         n_samp     = 0;
+    int         causal_lag = 3;
+    int         blk        = 128;
+
+    for (int i = 0; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--acf") == 0 && i + 1 < argc) acf_path = argv[++i];
+        else if (strcmp(argv[i], "--tcorr") == 0 && i + 1 < argc) tcorr_path = argv[++i];
+        else if (strcmp(argv[i], "--lagd") == 0 && i + 1 < argc) lagd_path = argv[++i];
+        else if (strcmp(argv[i], "--pred") == 0 && i + 1 < argc) pred_path = argv[++i];
+        else if (strcmp(argv[i], "--n-samp") == 0 && i + 1 < argc)
+            n_samp = (int) lrint(atof(argv[++i]));
+        else if (strcmp(argv[i], "--causal-lag") == 0 && i + 1 < argc)
+            causal_lag = (int) lrint(atof(argv[++i]));
+        else if (strcmp(argv[i], "--blocksize") == 0 && i + 1 < argc)
+            blk = (int) lrint(atof(argv[++i]));
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) out_path = argv[++i];
+        else
+        {
+            fprintf(stderr, "[cacao-calib-maskslave] Unknown mwhite-profile option: %s\n", argv[i]);
+            return 2;
+        }
+    }
+    if (!acf_path || !tcorr_path || !out_path)
+    {
+        fprintf(stderr,
+                "Usage: cacao-calib-maskslave mwhite-profile --acf <fits> --tcorr <fits> "
+                "[--lagd <fits> --pred <fits>] --n-samp N --causal-lag D --blocksize B "
+                "--out <json>\n");
+        return 2;
+    }
+
+    double *acf = NULL, *q = NULL, *rhod = NULL, *pred = NULL;
+    int     na_a = 0, na_q = 0, na_r = 0, na_p = 0;
+    long    ax_a[4] = { 1, 1, 1, 1 }, ax_q[4] = { 1, 1, 1, 1 };
+    long    ax_r[4] = { 1, 1, 1, 1 }, ax_p[4] = { 1, 1, 1, 1 };
+    if (load_fits_f64(acf_path, &acf, &na_a, ax_a) != 0 ||
+        load_fits_f64(tcorr_path, &q, &na_q, ax_q) != 0)
+    {
+        free(acf);
+        free(q);
+        return 1;
+    }
+    if (lagd_path && lagd_path[0] != '\0')
+    {
+        struct stat st;
+        if (stat(lagd_path, &st) == 0) (void) load_fits_f64(lagd_path, &rhod, &na_r, ax_r);
+    }
+    if (pred_path && pred_path[0] != '\0')
+    {
+        struct stat st;
+        if (stat(pred_path, &st) == 0) (void) load_fits_f64(pred_path, &pred, &na_p, ax_p);
+    }
+
+    int m_cnt = 1;
+    for (int i = 0; i < na_q; i++) m_cnt *= (int) ax_q[i];
+    int acf_lag_fast = 0;
+    if (na_a == 2 && ax_a[0] == 64 && ax_a[1] == m_cnt) acf_lag_fast = 1;
+    else if (na_a == 2 && ax_a[0] == m_cnt && ax_a[1] == 64) acf_lag_fast = 0;
+    else
+    {
+        free(acf);
+        free(q);
+        free(rhod);
+        free(pred);
+        return 1;
+    }
+
+    int b0 = (blk > 2) ? blk : 2;
+    if (b0 > m_cnt) b0 = m_cnt;
+    const int max_lag = 20;
+    double    rho_signed[20], rho_rms[20];
+    for (int l = 1; l <= max_lag; l++)
+    {
+        double s = 0.0, s2 = 0.0;
+        for (int m = 0; m < b0; m++)
+        {
+            double v = acf_lag_fast ? acf[(size_t) m * 64u + (size_t) l]
+                                    : acf[(size_t) l * (size_t) m_cnt + (size_t) m];
+            s += v;
+            s2 += v * v;
+        }
+        rho_signed[l - 1] = s / (double) b0;
+        rho_rms[l - 1]    = sqrt(s2 / (double) b0);
+    }
+    double v_sum = 0.0;
+    int    clag  = (causal_lag > 1) ? causal_lag : 1;
+    if (clag > 63) clag = 63;
+    for (int m = 0; m < b0; m++)
+    {
+        double s2 = 0.0;
+        for (int l = 1; l < clag; l++)
+        {
+            double v = acf_lag_fast ? acf[(size_t) m * 64u + (size_t) l]
+                                    : acf[(size_t) l * (size_t) m_cnt + (size_t) m];
+            s2 += v * v;
+        }
+        v_sum += 1.0 + 2.0 * s2;
+    }
+    double v_b0_mean = v_sum / (double) b0;
+
+    FILE *fp = fopen(out_path, "w");
+    if (!fp)
+    {
+        free(acf);
+        free(q);
+        free(rhod);
+        free(pred);
+        return 1;
+    }
+    fprintf(fp,
+            "{\"n_samples\": %d, \"n_modes\": %d, \"blocksize\": %d, \"causal_lag\": %d, "
+            "\"lags\": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], "
+            "\"rho_b0_signed\": [",
+            n_samp, m_cnt, b0, causal_lag);
+    for (int i = 0; i < max_lag; i++) fprintf(fp, "%s%.8g", i ? ", " : "", rho_signed[i]);
+    fprintf(fp, "], \"rho_b0_rms\": [");
+    for (int i = 0; i < max_lag; i++) fprintf(fp, "%s%.8g", i ? ", " : "", rho_rms[i]);
+    fprintf(fp, "], \"v_b0_mean\": %.8g, \"tcorr_mode\": [", v_b0_mean);
+    for (int m = 0; m < m_cnt; m++) fprintf(fp, "%s%.8g", m ? ", " : "", q[m]);
+    fprintf(fp, "], \"acf_lagd_mode\": [");
+    for (int m = 0; m < m_cnt; m++)
+    {
+        double v = rhod ? rhod[m]
+                        : (acf_lag_fast ? acf[(size_t) m * 64u + (size_t) clag]
+                                        : acf[(size_t) clag * (size_t) m_cnt + (size_t) m]);
+        fprintf(fp, "%s%.8g", m ? ", " : "", v);
+    }
+    fprintf(fp, "], \"pred_mode_nm\": [");
+    for (int m = 0; m < m_cnt; m++)
+    {
+        double v = pred ? (1000.0 * pred[m]) : 0.0;
+        fprintf(fp, "%s%.8g", m ? ", " : "", v);
+    }
+    fprintf(fp, "]}\n");
+    fclose(fp);
+
+    free(acf);
+    free(q);
+    free(rhod);
+    free(pred);
+    return 0;
+}
+
+/* ================================================================
+ * 14.  MAIN DISPATCH
  * ============================================================= */
 
 static void print_usage(void)
@@ -1943,7 +2957,11 @@ static void print_usage(void)
            "  harmonic-slave-dm  Banded SPD Cholesky harmonic slaving of 3D DM mode cubes\n"
            "  scale-zpo-tt       BLAS dgemm tip/tilt scaling on 3D zonal RM zrespC\n"
            "  align-kernel       Fractional-lag shift of 1D/2D/3D DM impulse-response kernel\n"
-           "  fits-key           Read a FITS primary header keyword value\n");
+           "  fits-key           Read a FITS primary header keyword value\n"
+           "  fit-dm-tt          Coma-orthogonalized annular tip/tilt fit on a 2D DM surface\n"
+           "  build-tt-proj      Build coma- & island-piston-orth DM or modal TT projector FITS\n"
+           "  fits-concat        Concatenate FITS telemetry cubes (+ optional window/stats/CSV)\n"
+           "  mwhite-profile     Export modalwhite diagnostic FITS arrays to profile JSON\n");
 }
 
 int main(int argc, char **argv)
@@ -1955,12 +2973,12 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "-h1") == 0 || strcmp(argv[1], "--help-oneline") == 0)
     {
-        printf("pure-C PyWFS mask dilation, harmonic DM slaving, ZPO TT scaling, and kernel alignment\n");
+        printf("pure-C PyWFS mask dilation, harmonic DM slaving, TT projectors, and FITS telemetry utils\n");
         return 0;
     }
     if (strcmp(argv[1], "-h2") == 0 || strcmp(argv[1], "--help-description") == 0)
     {
-        printf("High-performance C17/LAPACKE/CFITSIO calibration utility replacing calib_masks_slave.py and inline Python FITS/mask/kernel helpers.\n");
+        printf("High-performance C17/LAPACKE/CFITSIO calibration & telemetry utility replacing bench Python helpers.\n");
         return 0;
     }
     if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 ||
@@ -1976,6 +2994,10 @@ int main(int argc, char **argv)
     if (strcmp(argv[1], "scale-zpo-tt") == 0) return cmd_scale_zpo_tt(argc - 2, argv + 2);
     if (strcmp(argv[1], "align-kernel") == 0) return cmd_align_kernel(argc - 2, argv + 2);
     if (strcmp(argv[1], "fits-key") == 0) return cmd_fits_key(argc - 2, argv + 2);
+    if (strcmp(argv[1], "fit-dm-tt") == 0) return cmd_fit_dm_tt(argc - 2, argv + 2);
+    if (strcmp(argv[1], "build-tt-proj") == 0) return cmd_build_tt_proj(argc - 2, argv + 2);
+    if (strcmp(argv[1], "fits-concat") == 0) return cmd_fits_concat(argc - 2, argv + 2);
+    if (strcmp(argv[1], "mwhite-profile") == 0) return cmd_mwhite_profile(argc - 2, argv + 2);
 
     fprintf(stderr, "[cacao-calib-maskslave] Unknown subcommand: %s\n", argv[1]);
     print_usage();

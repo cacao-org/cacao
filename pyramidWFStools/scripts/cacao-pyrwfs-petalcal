@@ -17,11 +17,15 @@ case "${1-}" in
         ;;
     -h|--help|-hm|--help-mono)
         cat <<'EOF'
-Usage: cacao-pyrwfs-petalcal --caldir <dir> --wfsref <fits> --wfsmask <fits> --outdir <dir> [options...]
-   or: cacao-pyrwfs-petalcal .caldir=<dir> .inwfsref=<fits> .inwfsmask=<fits> .outdir=<dir> [.key=val ...]
+Usage: cacao-pyrwfs-petalcal (--caldir <dir> | --pup <fits>) --wfsref <fits> --wfsmask <fits> --outdir <dir> [options...]
+   or: cacao-pyrwfs-petalcal [.caldir=<dir> | .inpup=<fits>] .inwfsref=<fits> .inwfsmask=<fits> .outdir=<dir> [.key=val ...]
 
 Options:
-  --caldir <dir>      pyWFSfftcal calibration directory (required)
+  --caldir <dir>      pyWFSfftcal calibration directory (optional if --pup given)
+  --pup <path>        Entrance-pupil amplitude FITS/SHM (caldir-free MVM mode)
+  --pup-sep <f>       4-pupil separation fraction of N_fft (default: 0.50 or cal_meta)
+  --fstop-frac <f>    Focal-plane field stop radius fraction (default: 0.45 or cal_meta)
+  --osamp <n>         Optical oversampling for --pup mode (1=native, 2=2x)
   --wfsref <path>     Flat-WF reference image (FITS or SHM, required)
   --wfsmask <path>    Active WFS detector mask (FITS or SHM, required)
   --outdir <dir>      Output petal calibration directory (required)
@@ -48,6 +52,10 @@ fps_args=()
 while (( $# > 0 )); do
     case "$1" in
         --caldir)         fps_args+=(".caldir=$2"); shift 2 ;;
+        --pup)            fps_args+=(".inpup=$2"); shift 2 ;;
+        --pup-sep)        fps_args+=(".pup_sep=$2"); shift 2 ;;
+        --fstop-frac)     fps_args+=(".fstop_frac=$2"); shift 2 ;;
+        --osamp)          fps_args+=(".osamp=$2"); shift 2 ;;
         --wfsref)         fps_args+=(".inwfsref=$2"); shift 2 ;;
         --wfsmask)        fps_args+=(".inwfsmask=$2"); shift 2 ;;
         --outdir)         fps_args+=(".outdir=$2"); shift 2 ;;
@@ -86,7 +94,7 @@ trap cleanup_tmp EXIT
 need_tmp=0
 for a in "${fps_args[@]}"; do
     case "${a}" in
-        .caldir=*|.inwfsref=*|.inwfsmask=*|.outdir=*|.indmmodes=*|.incmwfs=*|.indm2=*)
+        .caldir=*|.inpup=*|.inwfsref=*|.inwfsmask=*|.outdir=*|.indmmodes=*|.incmwfs=*|.indm2=*)
             v="${a#*=}"
             (( ${#v} > 55 )) && need_tmp=1
             ;;
@@ -99,7 +107,7 @@ if (( need_tmp )); then
     idx=0
     for a in "${fps_args[@]}"; do
         case "${a}" in
-            .caldir=*|.inwfsref=*|.inwfsmask=*|.indmmodes=*|.incmwfs=*|.indm2=*)
+            .caldir=*|.inpup=*|.inwfsref=*|.inwfsmask=*|.indmmodes=*|.incmwfs=*|.indm2=*)
                 k="${a%%=*}"
                 v="${a#*=}"
                 if [[ -e "${v}" ]]; then
