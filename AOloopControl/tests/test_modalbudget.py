@@ -420,3 +420,147 @@ def test_ao3k_scexao_30s_parity_and_rt_speed(tmp_path: Path):
         wf = np.asarray(fits.getdata(outwf))
         assert pm.shape == (14, ref["M"]) and np.all(np.isfinite(pm))
         assert wf.shape == (4, len(rows), ref["M"]) and np.all(np.isfinite(wf))
+
+
+def test_modalstatsTUI_live_budget_view(tmp_path: Path):
+    """Verify `cacao-modalstatsTUI-bin` live `[B]` Modal Budget view in a headless PTY."""
+    import fcntl
+    import pty
+    import re
+    import select
+    import struct
+    import termios
+
+    ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    env = make_env(tmp_path)
+    env["TERM"] = "xterm-256color"
+    env["COLORTERM"] = "truecolor"
+    work = tmp_path / "work"
+
+    M = 64
+    z = np.zeros((1, M), dtype=np.float32)
+    g = np.full((1, M), 0.25, dtype=np.float32)
+    a = np.full((1, M), 0.995, dtype=np.float32)
+    u = np.full((1, M), 0.80, dtype=np.float32)
+    lim = np.full((1, M), 1.0, dtype=np.float32)
+
+    # Synthetic [14, M] variance table [nm^2] with a prominent vibration spike on mode 7
+    tbl = np.zeros((14, M), dtype=np.float32)
+    tbl[1, :] = 9.0   # phot = 3.0 nm/mode
+    tbl[2, :] = 1.0   # ron = 1.0 nm/mode
+    tbl[3, :] = 16.0  # lag = 4.0 nm/mode
+    tbl[4, :] = 1.0   # dc = 1.0 nm/mode
+    tbl[5, 7] = 100.0 # vib = 10.0 nm on mode 7!
+    tbl[7, 7] = 25.0  # overshoot = 5.0 nm on mode 7
+    tbl[0, :] = tbl[1] + tbl[2] + tbl[3] + tbl[4] + tbl[5]
+    tbl[9, :] = 120.0 # nopf lag
+    tbl[10, :] = 10.0 # nopf noise
+    tbl[11, :] = 36.0 # wfs obs
+    tbl[12, :] = 36.0 # wfs mod -> closure = 1.0000
+    tbl[13, :] = 10.0 # 1-fr noise
+
+    for sname, arr in (
+        ("aol0_modevalWFS", z),
+        ("aol0_modevalDM", z),
+        ("aol0_modevalDMf", z),
+        ("aol0_modevalOL", z),
+        ("aol0_mgain", g),
+        ("aol0_mmult", a),
+        ("aol0_mlimit", lim),
+        ("aol0_mlimitcntfrac", z),
+        ("aol0_mPFmix", u),
+    ):
+        load_shm(work, env, sname, arr)
+
+    def _run_pty_session(
+        args: list[str], rows: int, cols: int, actions: list[tuple[bytes, float]]
+    ) -> tuple[int, str]:
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        proc = subprocess.Popen(
+            [str(BIN / "cacao-modalstatsTUI-bin"), *args],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            cwd=str(work),
+            close_fds=True,
+        )
+        os.close(slave)
+        buf = bytearray()
+
+        def _pump(dur: float) -> None:
+            end = time.monotonic() + dur
+            while time.monotonic() < end:
+                r, _, _ = select.select([master], [], [], 0.02)
+                if r:
+                    try:
+                        chunk = os.read(master, 65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    except OSError:
+                        break
+
+        try:
+            _pump(0.15)
+            for payload, wait_s in actions:
+                if payload:
+                    os.write(master, payload)
+                _pump(wait_s)
+            proc.wait(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            os.close(master)
+        return proc.returncode, buf.decode("utf-8", errors="replace")
+
+    # 1) Without aol0_modal_varbudget: [B] shows graceful waiting banner and exits cleanly
+    rc_wait, raw_wait = _run_pty_session(["0", "--budget"], 28, 120, [(b"b", 0.12), (b"x", 0.10)])
+    assert rc_wait == 0
+    txt_wait = ansi_re.sub("", raw_wait)
+    assert "Waiting for SHM stream 'aol0_modal_varbudget'" in txt_wait
+    assert "MODE [ gain  mult    lim  ]" in txt_wait
+
+    # 2) With live aol0_modal_varbudget: verify [B], [S] VIB sort, [U] nm^2, [R] bands, and 142-col alignment
+    load_shm(work, env, "aol0_modal_varbudget", tbl)
+    rc_live, raw_live = _run_pty_session(
+        ["0"],
+        30,
+        142,
+        [
+            (b"B", 0.18),      # switch from classic -> budget view
+            (b"S", 0.08),      # Sort:TOT
+            (b"S", 0.08),      # Sort:LAG
+            (b"S", 0.08),      # Sort:PHOT
+            (b"S", 0.12),      # Sort:VIB -> mode 7 (10.00 nm vib) must jump to cursor row 0!
+            (b"U", 0.12),      # toggle nm -> nm^2
+            (b"R", 0.12),      # toggle Bands:OFF
+            (b"x", 0.10),      # clean exit
+        ],
+    )
+    assert rc_live == 0
+    frames = [ansi_re.sub("", f) for f in raw_live.split("\x1b[H") if "└──" in f]
+    assert frames, "No complete bordered frames captured from cacao-modalstatsTUI-bin"
+
+    # Every complete wide budget frame must be exactly 142 visible chars on every line
+    vib_frames = [f for f in frames if "Sort:VIB" in f and "[U] nm " in f]
+    assert vib_frames, "Missing Sort:VIB frame"
+    v_lines = [ln.rstrip("\r") for ln in vib_frames[-1].splitlines() if ln.strip()]
+    assert set(len(ln) for ln in v_lines) == {142}, f"Misaligned row widths: {set(len(ln) for ln in v_lines)}"
+    assert any("Clos=1.0000 OK" in ln for ln in v_lines)
+    assert any("CURSOR m=7" in ln and "Vib Notch / CMODES" in ln for ln in v_lines)
+    assert any("▸   7" in ln and "VIB + LAG" in ln for ln in v_lines)
+
+    # Verify nm^2 toggle and Bands:OFF toggle took effect
+    assert any("nm^2" in f and "100.0" in f for f in frames)
+    assert any("Bands:OFF" in f for f in frames)
+
+    # 3) Narrow 80x24 terminal safety check (no crash or wrap overflow)
+    rc_narrow, raw_narrow = _run_pty_session(["0", "--budget"], 24, 80, [(b"\x1b[B", 0.08), (b"x", 0.10)])
+    assert rc_narrow == 0
+    n_frames = [ansi_re.sub("", f) for f in raw_narrow.split("\x1b[H") if "└──" in f]
+    assert n_frames
+    n_widths = {len(ln.rstrip("\r")) for ln in n_frames[-1].splitlines() if ln.strip()}
+    assert max(n_widths) <= 80, f"Narrow terminal overflowed 80 cols: {n_widths}"
