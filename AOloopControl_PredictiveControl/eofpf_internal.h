@@ -344,6 +344,7 @@ extern "C"
                               uint32_t                j_start,
                               double                  tr,
                               double                  w_emp,
+                              double                  w_prior,
                               double                 *lam_used_out);
 
     void eofpf_accum_block_residual_and_pack(const EOFPF_SOLVER_CFG *cfg,

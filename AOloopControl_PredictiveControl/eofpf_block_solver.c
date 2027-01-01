@@ -366,6 +366,7 @@ int eofpf_solve_pos_block(const EOFPF_SOLVER_CFG *cfg,
                           uint32_t                j_start,
                           double                  tr,
                           double                  w_emp,
+                          double                  w_prior,
                           double                 *lam_used_out)
 {
     uint32_t      P     = cfg->P;
@@ -393,15 +394,18 @@ int eofpf_solve_pos_block(const EOFPF_SOLVER_CFG *cfg,
 
         if (b > 1u && off_ratio > 1.0)
         {
-            /* Effective-DOF Ledoit-Wolf cross-mode covariance shrinkage:
+            /* Effective-DOF cross-mode covariance shrinkage:
              * uses scale-invariant per-mode mean lag-1 autocorrelation to estimate
-             * independent temporal samples n_indep = w_emp / (1 + 0.25*tau_eff),
-             * shrinking spurious cross-mode couplings under cold starts or slow wind
-             * while preserving full B-mode MIMO coupling under nominal wind. */
-            double g_cold = 1.0;
-            if (w_emp < 6.0 * (double) D)
+             * independent empirical samples n_indep = w_emp / (1 + 0.25*tau_eff),
+             * plus any analytical windlayers physics-Gram prior weight w_prior
+             * (which has independent effective DOF and must not be discarded on
+             * cold starts or wind switches). */
+            double w_pri_pos = (w_prior > 0.0) ? w_prior : 0.0;
+            double w_eff     = w_emp + w_pri_pos;
+            double g_cold    = 1.0;
+            if (w_eff < 6.0 * (double) D)
             {
-                g_cold = (w_emp - 1.5 * (double) D) / (4.5 * (double) D);
+                g_cold = (w_eff - 1.5 * (double) D) / (4.5 * (double) D);
                 if (g_cold < 0.0)
                 {
                     g_cold = 0.0;
@@ -433,7 +437,7 @@ int eofpf_solve_pos_block(const EOFPF_SOLVER_CFG *cfg,
                 }
                 double rho1    = (rho1_cnt > 0u) ? (rho1_sum / (double) rho1_cnt) : 0.0;
                 double tau_eff = (1.0 + rho1) / (1.0 - rho1);
-                double n_indep = w_emp / (1.0 + 0.25 * tau_eff);
+                double n_indep = w_emp / (1.0 + 0.25 * tau_eff) + w_pri_pos;
                 g_dof          = n_indep / (n_indep + 0.5 * (double) D);
             }
             gamma_off = (g_cold < g_dof) ? g_cold : g_dof;

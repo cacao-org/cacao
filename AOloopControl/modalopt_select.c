@@ -313,8 +313,29 @@ static double select_optimal_targets(MOPT_STATE            *st,
             if (cfg->pf_mode == 1u && st->pf_hinf_vec[m] > 1.0e-3f)
             {
                 /* Nyquist passivity cap: guarantees Re[1 - mu*(1-gamma)*F(e^iw)*z^-d] >= 0.20
-                 * across f <= fs/4 even under total local optical-gain collapse (gamma -> 0). */
-                double mu_sg = 0.80 / (double) st->pf_hinf_vec[m];
+                 * across f <= fs/4. Well-conditioned, healthy modes retain a 50% sudden
+                 * unmodeled optical-gain collapse margin (g_floor <= 0.50); poorly sensed,
+                 * anomalous, or ringing/clipping modes smoothly revert to g_floor = 0
+                 * (full total-blindness passivity 0.80 / pf_hinf_vec[m]). */
+                double g_floor = 0.0;
+                if (!is_ring && !is_clip && !is_blind_rg && !is_div)
+                {
+                    double og_tr = (og_m < 1.0) ? ((og_m > 0.0) ? og_m : 0.0) : 1.0;
+                    double rv_ex =
+                        (use_rv && rv_lo_ref > 1.0e-24 && (double) st->rv_ol_vec[m] > rv_lo_ref)
+                            ? ((double) st->rv_ol_vec[m] / rv_lo_ref - 1.0)
+                            : 0.0;
+                    g_floor = 0.50 * og_tr / (1.0 + 0.50 * rv_ex + 2.0 * exc_rv);
+                    if (g_floor > 0.50)
+                    {
+                        g_floor = 0.50;
+                    }
+                }
+                double h_pass = (1.0 - g_floor) * (double) st->pf_hinf_vec[m];
+                /* Store effective (1 - g_floor)*H_eff so smooth_and_clamp_published()
+                 * enforces the identical conditioning-aware passivity bound. */
+                st->pf_hinf_vec[m] = (float) h_pass;
+                double mu_sg       = (h_pass > 1.0e-3) ? (0.80 / h_pass) : 1.0;
                 if (mu_cap_m > mu_sg)
                 {
                     mu_cap_m = mu_sg;

@@ -981,7 +981,7 @@ static void run_eof_update(PROCESSINFO             *procinfo,
         }
         else
         {
-            (void) eofpf_solve_pos_block(cfg, ws, b, j_start, tr, w_emp, &lam_rel_used);
+            (void) eofpf_solve_pos_block(cfg, ws, b, j_start, tr, w_emp, w_prior, &lam_rel_used);
         }
         if (blk == 0u)
         {
