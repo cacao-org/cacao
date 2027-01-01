@@ -2438,3 +2438,225 @@ def test_cli_wrappers_and_help(tmp_path: Path):
                  "cacao-pyrwfs-petalcal", "cacao-pyrwfs-petal"):
         out = run_cmd([str(BIN / tool), "-h"], env, work).stdout
         assert len(out.strip()) > 20
+
+
+def test_generic_rnull_bf16_sparse_junc_and_pool_spin(tmp_path: Path):
+    """Verify FP16/BF16 R_null (dense B & Q-factorized), sparse m2p_T, drop_unused & adaptive spin
+    on a generic 3-island pupil (zero 4-island hardcoding)."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    n_fft, n_wf, nact, n_mode = 128, 64, 18, 40
+    pup_sep = 0.50
+
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    dy = yy - 0.5 * (n_wf - 1)
+    dx = xx - 0.5 * (n_wf - 1)
+    rr = np.hypot(dx, dy)
+    pup = ((rr <= 0.44 * n_wf) & (rr >= 0.14 * n_wf)).astype(np.float64)
+    for th in (0.15, 0.15 + 2.0 * math.pi / 3.0, 0.15 - 2.0 * math.pi / 3.0):
+        proj = dx * math.cos(th) + dy * math.sin(th)
+        perp = np.abs(-dx * math.sin(th) + dy * math.cos(th))
+        pup[(proj >= 0.0) & (perp <= 1.8)] = 0.0
+
+    wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=5e5)
+    cm_dm = make_fourier_dm_modes(nact, n_mode)
+    fits.writeto(work / "wfsref3.fits", wfsref, overwrite=True)
+    fits.writeto(work / "cmdm3.fits", cm_dm, overwrite=True)
+    fits.writeto(work / "pup3.fits", pup.astype(np.float32), overwrite=True)
+
+    caldir = work / "cal_3isl_opt"
+    run_cmd(
+        [
+            str(BIN / "cacao-pyrwfs-fftcal"),
+            f".wfsref={work / 'wfsref3.fits'}",
+            f".dmmodes={work / 'cmdm3.fits'}",
+            f".outcaldir={caldir}",
+            f".pup={work / 'pup3.fits'}",
+            ".lambda_um=0.85",
+            f".pup_sep={pup_sep}",
+            ".dm_diam=0.92",
+            ".if_coupling=0.15",
+            ".gain_cal=0",
+        ],
+        env,
+        work,
+    )
+    meta = json.loads((caldir / "cal_meta.json").read_text())
+    assert meta["n_islands"] == 3
+
+    src_c = work / "test_opt_harness.c"
+    exe_c = work / "test_opt_harness"
+    src_c.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "pywfs_fft_core.h"
+
+static float *ld_f32(const char *p, long *nx, long *ny) {
+    fitsfile *f=NULL; int s=0; if (fits_open_file(&f,p,READONLY,&s)) return NULL;
+    int na=0; long sz[4]={1,1,1,1}; fits_get_img_dim(f,&na,&s); fits_get_img_size(f,4,sz,&s);
+    long x=sz[0], y=(na>=2)?sz[1]:1; float *b=malloc((size_t)x*y*4);
+    long fp[4]={1,1,1,1}; int any=0; fits_read_pix(f,TFLOAT,fp,(LONGLONG)x*y,NULL,b,&any,&s); fits_close_file(f,&s);
+    if(nx)*nx=x; if(ny)*ny=y; return b;
+}
+static uint8_t *ld_u8(const char *p) {
+    fitsfile *f=NULL; int s=0; if (fits_open_file(&f,p,READONLY,&s)) return NULL;
+    int na=0; long sz[4]={1,1,1,1}; fits_get_img_dim(f,&na,&s); fits_get_img_size(f,4,sz,&s);
+    size_t n=(size_t)sz[0]*((na>=2)?sz[1]:1); uint8_t *b=malloc(n);
+    long fp[4]={1,1,1,1}; int any=0; fits_read_pix(f,TBYTE,fp,(LONGLONG)n,NULL,b,&any,&s); fits_close_file(f,&s); return b;
+}
+static void load_ctx(const char *cal, int force_q_rnull, pywfs_fft_ctx_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    char path[512]; long nf=0, nc=0, pg=0, pp=0, pm=0, bx=0, by=0;
+    snprintf(path,512,"%s/pup_amp_f.fits",cal); float *pf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pup_mask_f.fits",cal); uint8_t *mf=ld_u8(path);
+    snprintf(path,512,"%s/mfoc_re_f.fits",cal); float *mr=ld_f32(path,&nf,0);
+    snprintf(path,512,"%s/mfoc_im_f.fits",cal); float *mi=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pg_f.fits",cal); float *pgf=ld_f32(path,&pg,0);
+    snprintf(path,512,"%s/i_inc_f.fits",cal); float *iif=ld_f32(path,0,0);
+    pywfs_level_init_ex(&ctx->fine,(int)nf,(int)pg,pf,mf,mr,mi,pgf,iif);
+    free(pf);free(mf);free(mr);free(mi);free(pgf);free(iif);
+    snprintf(path,512,"%s/pup_amp_c.fits",cal); pf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pup_mask_c.fits",cal); mf=ld_u8(path);
+    snprintf(path,512,"%s/mfoc_re_c.fits",cal); mr=ld_f32(path,&nc,0);
+    snprintf(path,512,"%s/mfoc_im_c.fits",cal); mi=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pg_c.fits",cal); pgf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/i_inc_c.fits",cal); iif=ld_f32(path,0,0);
+    pywfs_level_init(&ctx->coarse,(int)nc,pf,mf,mr,mi,pgf,iif); ctx->has_coarse=1;
+    free(pf);free(mf);free(mr);free(mi);free(pgf);free(iif);
+    snprintf(path,512,"%s/p2m.fits",cal); float *p2mr=ld_f32(path,&pp,&pm);
+    snprintf(path,512,"%s/m2p.fits",cal); float *m2pr=ld_f32(path,0,0);
+    int nm=(int)pm, np=ctx->fine.n_pup, npp=ctx->fine.n_pup_pad;
+    ctx->n_mode=nm; ctx->n_mode_hot=nm;
+    ctx->p2m=pywfs_aligned_calloc((size_t)nm*npp,4);
+    ctx->m2p=pywfs_aligned_calloc((size_t)nm*npp,4);
+    for(int m=0;m<nm;m++){
+        memcpy(ctx->p2m+(size_t)m*npp,p2mr+(size_t)m*np,(size_t)np*4);
+        memcpy(ctx->m2p+(size_t)m*npp,m2pr+(size_t)m*np,(size_t)np*4);
+    }
+    pywfs_ctx_init_junc_dm(ctx, m2pr);
+    free(p2mr); free(m2pr);
+    pywfs_ctx_init_prolong_table(ctx);
+    pywfs_ctx_init_lowprec(ctx);
+    snprintf(path,512,"%s/b_null.fits",cal); float *br=force_q_rnull?NULL:ld_f32(path,&bx,&by);
+    snprintf(path,512,"%s/q_dm.fits",cal); float *qr=ld_f32(path,0,0);
+    snprintf(path,512,"%s/rnull_diag.fits",cal); float *rd=ld_f32(path,0,0);
+    pywfs_ctx_init_rnull(ctx, br, force_q_rnull?0:(int)by, qr, rd, NULL, NULL, NULL, 4);
+    free(br); free(qr); free(rd);
+    pywfs_pool_init(&ctx->pool, 4, -2);
+    pywfs_pool_set_inter_spin_us(&ctx->pool, 30u);
+    ctx->flux_trans_ema=1.0f;
+    ctx->phi_prev=pywfs_aligned_calloc(npp,4); ctx->chi_prev=pywfs_aligned_calloc(npp,4);
+    ctx->dm_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->pf_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->dm_del_cur=pywfs_aligned_calloc(nm,4); ctx->dm_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->pf_del_cur=pywfs_aligned_calloc(nm,4); ctx->pf_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->delta_c=pywfs_aligned_calloc(nm,4);
+}
+static double rel_diff(const float *a, const float *b, int n) {
+    double e=0, d=0;
+    for(int i=0;i<n;i++){ double x=a[i]-b[i]; e+=x*x; d+=(double)b[i]*b[i]; }
+    return sqrt(e/(d+1e-18));
+}
+int main(int argc, char **argv) {
+    const char *cal = argv[1];
+    pywfs_fft_ctx_t cB, cQ;
+    load_ctx(cal, 0, &cB);
+    load_ctx(cal, 1, &cQ);
+    int np=cB.fine.n_pup, nm=cB.n_mode, ncam=cB.fine.N_cam;
+
+    /* Synthesize nonlinear multi-island aberrated WFS frame */
+    float *dm = pywfs_aligned_calloc(nm, 4);
+    float *Y  = pywfs_aligned_calloc((size_t)ncam*ncam, 4);
+    for(int m=0;m<nm;m++) dm[m] = ((m%2)?1.0f:-1.0f) * 0.12f / (1.0f + 0.08f*m);
+    for(int p=0;p<np;p++){
+        float v=0.0f;
+        for(int m=0;m<nm;m++) v += dm[m]*cB.m2p[(size_t)m*cB.fine.n_pup_pad + p];
+        cB.fine.phi[p] = v + 0.35f * (float)(cB.fine.wf_quad[cB.fine.pup_yx[p]] == 2);
+    }
+    pywfs_level_build_ep(&cB.fine);
+    pywfs_level_run_prop(&cB.pool, 4, &cB.fine, 0, 200000.0f, 0.0f, 0.25f, 0.25f, NULL, NULL);
+    pywfs_level_unpack_ihat_2d(&cB.fine, Y);
+
+    pywfs_solve_cfg_t cfg; memset(&cfg,0,sizeof(cfg));
+    cfg.hotstart_mode=0; cfg.reg_mode=1; cfg.use_alpha=0; cfg.flux_conserve=1;
+    cfg.n_gn_c=2; cfg.n_cg_c=3; cfg.n_gn_f_cold=3; cfg.n_cg_f_cold=4;
+    cfg.lam_lap=1.5f; cfg.lam_null=0.55f; cfg.lam_l2=0.002f; cfg.ron_e=0.5f; cfg.lat_fr=1.0f;
+
+    float *b32=calloc(nm,4), *b16=calloc(nm,4), *bbf=calloc(nm,4), *bdrop=calloc(nm,4);
+    float *q32=calloc(nm,4), *q16=calloc(nm,4), *qbf=calloc(nm,4), *qdrop=calloc(nm,4);
+    pywfs_solve_stats_t st;
+
+    for(int pass=0; pass<3; pass++){
+        cfg.gemv_prec = pass;
+        cB.has_prev=0; cB.ring_cnt=0; cB.flux_trans_ema=1.0f;
+        pywfs_fft_solve_frame_ex(&cB, Y, dm, NULL, NULL, &cfg, pass==0?b32:(pass==1?b16:bbf), NULL, NULL, &st);
+        cQ.has_prev=0; cQ.ring_cnt=0; cQ.flux_trans_ema=1.0f;
+        pywfs_fft_solve_frame_ex(&cQ, Y, dm, NULL, NULL, &cfg, pass==0?q32:(pass==1?q16:qbf), NULL, NULL, &st);
+    }
+
+    /* Drop unused FP32/BF16 shadows and verify exact parity + NULL safety */
+    pywfs_ctx_rnull_drop_unused(&cB, 1);
+    pywfs_ctx_rnull_drop_unused(&cQ, 1);
+    cfg.gemv_prec = 1;
+    cB.has_prev=0; cB.ring_cnt=0; cB.flux_trans_ema=1.0f;
+    pywfs_fft_solve_frame_ex(&cB, Y, dm, NULL, NULL, &cfg, bdrop, NULL, NULL, &st);
+    cQ.has_prev=0; cQ.ring_cnt=0; cQ.flux_trans_ema=1.0f;
+    pywfs_fft_solve_frame_ex(&cQ, Y, dm, NULL, NULL, &cfg, qdrop, NULL, NULL, &st);
+
+    printf("junc_sparse=%d/%d b_f16=%.3e b_bf16=%.3e q_f16=%.3e q_bf16=%.3e b_vs_q=%.3e drop_b=%.3e drop_q=%.3e dropped_f32=%d\n",
+           cB.n_junc_eval, np,
+           rel_diff(b16,b32,nm), rel_diff(bbf,b32,nm),
+           rel_diff(q16,q32,nm), rel_diff(qbf,q32,nm),
+           rel_diff(b32,q32,nm),
+           rel_diff(bdrop,b16,nm), rel_diff(qdrop,q16,nm),
+           (cB.rnull.B_f32 == NULL && cQ.rnull.Q_f32 == NULL) ? 1 : 0);
+
+    pywfs_pool_free(&cB.pool); pywfs_pool_free(&cQ.pool);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_cacao = Path(__file__).resolve().parent.parent
+    inc_env = Path(sys.executable).resolve().parent.parent / "include"
+    lib_env = Path(sys.executable).resolve().parent.parent / "lib"
+    lib_inst = INST / "lib"
+    run_cmd(
+        [
+            "gcc", "-O2", "-march=native",
+            f"-I{inc_cacao}", f"-I{inc_env}", f"-I{INST / 'include'}",
+            str(src_c),
+            f"-L{lib_inst}", f"-L{lib_env}",
+            f"-Wl,-rpath,{lib_inst}:{lib_env}",
+            "-lcacaopyramidWFStools", "-lcfitsio", "-lfftw3f", "-lm", "-lpthread",
+            "-o", str(exe_c),
+        ],
+        env,
+        work,
+    )
+    out = run_cmd([str(exe_c), str(caldir)], env, work).stdout.strip()
+    kv = {}
+    for tok in out.split():
+        if "=" in tok and "/" not in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = float(v)
+        elif tok.startswith("junc_sparse="):
+            a, b = tok.split("=", 1)[1].split("/")
+            kv["junc_eval"] = int(a)
+            kv["n_pup"] = int(b)
+    assert kv["junc_eval"] < kv["n_pup"], f"Expected sparse junc_eval < n_pup: {out}"
+    assert kv["b_f16"] < 1e-3, f"Dense-B FP16 vs FP32 parity failed: {out}"
+    assert kv["q_f16"] < 1e-3, f"Q-factorized FP16 vs FP32 parity failed: {out}"
+    assert kv["b_bf16"] < 1.5e-2, f"Dense-B BF16 vs FP32 parity failed: {out}"
+    assert kv["q_bf16"] < 1.5e-2, f"Q-factorized BF16 vs FP32 parity failed: {out}"
+    assert kv["b_vs_q"] < 1e-3, f"Dense-B vs Q-factorized R_null parity failed: {out}"
+    assert kv["drop_b"] < 1e-6 and kv["drop_q"] < 1e-6, f"drop_unused changed output: {out}"
+    assert int(kv["dropped_f32"]) == 1, f"Expected FP32 R_null tables freed on AVX-512: {out}"
+

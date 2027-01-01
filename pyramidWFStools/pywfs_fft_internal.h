@@ -125,6 +125,19 @@ typedef struct
 void pywfs_gemv_f16_task(int tid, int nth, void *varg);
 #endif /* __AVX512F__ */
 
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+typedef struct
+{
+    const uint16_t *mat_bf16;
+    const uint16_t *x_bf16;
+    float          *y;
+    int             n_rows;
+    int             n_cols_pad;
+} pywfs_gemv_bf16_arg_t;
+
+void pywfs_gemv_bf16_task(int tid, int nth, void *varg);
+#endif /* __AVX512F__ && __AVX512BF16__ */
+
 /* ============================================================================
  * R_null warm-start & modal floor helpers (pywfs_fft_rnull.c)
  * ============================================================================ */

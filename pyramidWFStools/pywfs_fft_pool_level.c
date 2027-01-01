@@ -23,10 +23,12 @@ static void *pywfs_pool_worker(void *varg)
     {
         uint64_t       g     = 0u;
         uint64_t       spins = 0u;
-        const uint64_t limit = pool->spin_iters;
-
         while ((g = atomic_load_explicit(&pool->go[tid][0], memory_order_acquire)) == seen)
         {
+            const uint64_t limit =
+                atomic_load_explicit(&pool->in_frame, memory_order_acquire)
+                    ? pool->spin_iters
+                    : pool->inter_spin_iters;
             if (spins >= limit)
             {
                 pthread_mutex_lock(&pool->mtx);
@@ -67,7 +69,14 @@ static void *pywfs_pool_worker(void *varg)
 void pywfs_pool_set_spin_us(pywfs_fft_pool_t *pool, uint32_t spin_us)
 {
     /* ~60 pause instructions ~= 1 us on modern x86-64 (AMD Zen 4/5, Intel SPR/EMR) */
-    pool->spin_iters = (uint64_t) spin_us * 60ULL;
+    uint64_t iters         = (uint64_t) spin_us * 60ULL;
+    pool->spin_iters       = iters;
+    pool->inter_spin_iters = iters;
+}
+
+void pywfs_pool_set_inter_spin_us(pywfs_fft_pool_t *pool, uint32_t spin_us)
+{
+    pool->inter_spin_iters = (uint64_t) spin_us * 60ULL;
 }
 
 int pywfs_pool_init(pywfs_fft_pool_t *pool, int nthreads, int base_cpu)
@@ -83,6 +92,7 @@ int pywfs_pool_init(pywfs_fft_pool_t *pool, int nthreads, int base_cpu)
     }
     pool->nthreads = nthreads;
     pywfs_pool_set_spin_us(pool, 2000u); /* 2 ms default: zero wake jitter at >=500 Hz */
+    atomic_init(&pool->in_frame, 0);
     pthread_mutex_init(&pool->mtx, NULL);
     pthread_cond_init(&pool->cv_go, NULL);
 
@@ -242,8 +252,9 @@ int pywfs_level_init_ex(
     lv->m_act   = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
     lv->m_L     = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
     lv->m_R     = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
-    lv->m_U     = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
-    lv->m_D     = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
+    lv->m_U      = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
+    lv->m_D      = (uint16_t *) pywfs_aligned_calloc((size_t) lv->n_chunks, sizeof(uint16_t));
+    lv->chunk_p0 = (int32_t *) pywfs_aligned_calloc((size_t) (lv->n_chunks + 1), sizeof(int32_t));
 
     uint8_t *nbr4_bits = (uint8_t *) calloc((size_t) lv->wf_size, sizeof(uint8_t));
 
@@ -340,24 +351,34 @@ int pywfs_level_init_ex(
         lv->pup_amp2_sum = 1.0;
     }
 
-    for (int ch = 0; ch < lv->n_chunks; ch++)
     {
-        uint16_t ma = 0u, ml = 0u, mr = 0u, mu = 0u, md = 0u;
-        for (int l = 0; l < 16; l++)
+        int p_cur = 0;
+        for (int ch = 0; ch < lv->n_chunks; ch++)
         {
-            int     i2d = ch * 16 + l;
-            uint8_t nb  = nbr4_bits[i2d];
-            if (lv->act_2d[i2d]) ma |= (uint16_t) (1u << l);
-            if (nb & 1u) ml |= (uint16_t) (1u << l);
-            if (nb & 2u) mr |= (uint16_t) (1u << l);
-            if (nb & 4u) mu |= (uint16_t) (1u << l);
-            if (nb & 8u) md |= (uint16_t) (1u << l);
+            const int off = ch * 16;
+            while (p_cur < n_pup && lv->pup_2d_i[p_cur] < off)
+            {
+                p_cur++;
+            }
+            lv->chunk_p0[ch] = p_cur;
+            uint16_t ma = 0u, ml = 0u, mr = 0u, mu = 0u, md = 0u;
+            for (int l = 0; l < 16; l++)
+            {
+                int     i2d = off + l;
+                uint8_t nb  = nbr4_bits[i2d];
+                if (lv->act_2d[i2d]) ma |= (uint16_t) (1u << l);
+                if (nb & 1u) ml |= (uint16_t) (1u << l);
+                if (nb & 2u) mr |= (uint16_t) (1u << l);
+                if (nb & 4u) mu |= (uint16_t) (1u << l);
+                if (nb & 8u) md |= (uint16_t) (1u << l);
+            }
+            lv->m_act[ch] = ma;
+            lv->m_L[ch]   = ml;
+            lv->m_R[ch]   = mr;
+            lv->m_U[ch]   = mu;
+            lv->m_D[ch]   = md;
         }
-        lv->m_act[ch] = ma;
-        lv->m_L[ch]   = ml;
-        lv->m_R[ch]   = mr;
-        lv->m_U[ch]   = mu;
-        lv->m_D[ch]   = md;
+        lv->chunk_p0[lv->n_chunks] = n_pup;
     }
 
     /* Build generic multi-island spider-boundary junction SPD Laplacian weights.
@@ -913,6 +934,7 @@ void pywfs_level_free(pywfs_fft_level_t *lv)
     free(lv->m_R);
     free(lv->m_U);
     free(lv->m_D);
+    free(lv->chunk_p0);
     free(lv->junc_w);
     free(lv->junc_diag);
     free(lv->junc_wL_2d);

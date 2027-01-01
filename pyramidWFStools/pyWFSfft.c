@@ -408,6 +408,26 @@ static uint8_t *pywfs_load_fits_u8(const char *path, long *naxis1_out, long *nax
     return buf;
 }
 
+static int pywfs_detect_l3_cores(void)
+{
+    FILE *fp = fopen("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list", "r");
+    if (fp != NULL)
+    {
+        int a = 0, b = 0;
+        int n = fscanf(fp, "%d-%d", &a, &b);
+        fclose(fp);
+        if (n == 2 && b >= a)
+        {
+            int c = b - a + 1;
+            if (c >= 4 && c <= 64)
+            {
+                return c;
+            }
+        }
+    }
+    return 8;
+}
+
 static int pywfs_ctx_load_caldir(
     pywfs_fft_ctx_t *ctx,
     const char      *caldir,
@@ -538,7 +558,7 @@ static int pywfs_ctx_load_caldir(
     pywfs_ctx_init_junc_dm(ctx, m2p_raw);
     free(p2m_raw);
     free(m2p_raw);
-    pywfs_ctx_init_lowprec(ctx);
+    pywfs_ctx_init_lowprec_ex(ctx, (int) p_gemv_prec);
 
     /* Optionally load null-space regularizer R_null (B_null or Q-factorized) & Fisher tables */
     char bpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
@@ -551,14 +571,18 @@ static int pywfs_ctx_load_caldir(
     {
         long   bn_x = 0, bn_y = 0, rd_x = 0, rd_y = 0, qx = 0, qy = 0;
         float *b_raw = (access(bpath, R_OK) == 0) ? pywfs_load_fits_f32(bpath, &bn_x, &bn_y) : NULL;
-        float *q_raw = (access(qpath, R_OK) == 0) ? pywfs_load_fits_f32(qpath, &qx, &qy) : NULL;
-        float *rdiag = pywfs_load_fits_f32(dpath, &rd_x, &rd_y);
         if (b_raw != NULL && (bn_x != np || bn_y <= 0))
         {
             free(b_raw);
             b_raw = NULL;
             bn_y  = 0;
         }
+        /* Skip unused q_dm.fits (~50 MB) when dense b_null.fits is loaded & faint modal floor is off */
+        const int need_q = (b_raw == NULL || p_faint_noise_max > 0.0f) ? 1 : 0;
+        float    *q_raw  = (need_q && access(qpath, R_OK) == 0)
+                               ? pywfs_load_fits_f32(qpath, &qx, &qy)
+                               : NULL;
+        float    *rdiag  = pywfs_load_fits_f32(dpath, &rd_x, &rd_y);
         if (q_raw != NULL && (qx != np || qy != nm))
         {
             free(q_raw);
@@ -585,6 +609,7 @@ static int pywfs_ctx_load_caldir(
             const float *mnvar_q = (mfish_t != NULL && fy >= 2) ? (mfish_t + nm) : NULL;
             pywfs_ctx_init_rnull(ctx, b_raw, (int) bn_y, q_raw, rdiag, mfish_q, mnvar_q, mnvar_m,
                                  nthreads);
+            pywfs_ctx_rnull_drop_unused(ctx, (int) p_gemv_prec);
             free(mfish_t);
             free(mnvar_m);
         }
@@ -609,26 +634,18 @@ static int pywfs_ctx_load_caldir(
     int eff_base_cpu = base_cpu;
     if (eff_base_cpu == -1 && nthreads > 1)
     {
-        /* Estimate FP16 modal + R_null working set; if it exceeds a single
-         * EPYC CCD L3 slice (~20 MB), leave threads unpinned so each thread's
-         * row slice stays resident across multiple L3 caches instead of
-         * thrashing a single CCD. */
-        size_t ws_bytes = (size_t) nm * (size_t) np_pad * 2u;
-        if (ctx->rnull.active)
-        {
-            const int rrows = ctx->rnull.use_q_rnull ? nm : ctx->rnull.n_null;
-            ws_bytes += (size_t) rrows * (size_t) np_pad * 2u;
-        }
-        if (ws_bytes > 20u * 1024u * 1024u)
-        {
-            eff_base_cpu = -2;
-        }
-        else
-        {
-            long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
-            int  cand  = 32 + (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * 8u);
-            eff_base_cpu = (ncpus >= 48L && cand + nthreads <= (int) ncpus) ? cand : -2;
-        }
+        /* Pin threads to whole L3 cache domains (e.g. 8-core EPYC CCDs) on large multi-CCD
+         * servers so all 2D FFT / CG threads [0..min(nth,8)-1] stay inside one L3 domain (zero
+         * cross-CCD transpose traffic) while extra R_null threads spill into the adjacent L3 on
+         * the same NUMA node with zero inter-stage overlap. */
+        long ncpus    = sysconf(_SC_NPROCESSORS_ONLN);
+        int  l3_cores = pywfs_detect_l3_cores();
+        int  stride   = ((nthreads + l3_cores - 1) / l3_cores) * l3_cores;
+        int  base_off = ((32 + l3_cores - 1) / l3_cores) * l3_cores;
+        int  cand     = base_off +
+                        (int) ((p_loopindex > 0u ? (p_loopindex - 1u) : 0u) * (uint32_t) stride);
+        int  numa_lim = (ncpus >= 128L) ? 128 : (int) ncpus;
+        eff_base_cpu  = (ncpus >= 64L && cand + nthreads <= numa_lim) ? cand : -2;
     }
     pywfs_pool_init(&ctx->pool, nthreads, eff_base_cpu);
     return 0;
@@ -651,10 +668,17 @@ static void pywfs_ctx_free(pywfs_fft_ctx_t *ctx)
     free(ctx->p2m_bf16);
     free(ctx->phi_bf16);
     free(ctx->m2p);
+    free(ctx->junc_eval_idx);
+    free(ctx->junc_eval_out);
+    free(ctx->junc_act_idx);
+    free(ctx->junc_int_p);
+    free(ctx->junc_int_q);
     free(ctx->m2p_T);
     free(ctx->m2p_T_f16);
     free(ctx->m2p_T_f16_sc);
+    free(ctx->m2p_T_bf16);
     free(ctx->dm_del_pad);
+    free(ctx->dm_del_bf16);
     free(ctx->phi_prev);
     free(ctx->chi_prev);
     free(ctx->dm_ring);
@@ -872,6 +896,13 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         free(m2p_all);
     }
 
+    /* Release FP32 p2m shadow once Fisher init is done when running low-precision GEMV (~34-43 MB) */
+    if (p_gemv_prec >= 1u && (ctx.has_f16 || ctx.has_bf16) && ctx.p2m != NULL)
+    {
+        free(ctx.p2m);
+        ctx.p2m = NULL;
+    }
+
     /* Optional 2D phase, beam amplitude, and monochromatic residual streams */
     IMGID img_phi     = { .ID = -1 };
     IMGID img_amp     = { .ID = -1 };
@@ -943,6 +974,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     o_fish_dt_us   = 0.0f;
     o_fish_og_med  = 1.0f;
 
+    struct timespec ts_prev_end  = { 0, 0 };
+    int             has_prev_end = 0;
+    float           idle_ema_us  = 0.0f;
+    int             spin_throttled = 0;
+
     MILK_PROCINFO_INIT(self)
     MILK_PROCINFO_LOOPSTART(self)
     {
@@ -966,7 +1002,8 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         if (p_spin_us != last_spin_us)
         {
             pywfs_pool_set_spin_us(&ctx.pool, p_spin_us);
-            last_spin_us = p_spin_us;
+            last_spin_us   = p_spin_us;
+            spin_throttled = 0;
         }
 
         /* Lazy-attach optional DM/PF/ZPO streams if created after startup (rate-limited) */
@@ -1070,11 +1107,33 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
 
         struct timespec ts0, ts1;
         clock_gettime(CLOCK_MONOTONIC, &ts0);
+        if (has_prev_end)
+        {
+            float idle_us = (float) (((double) (ts0.tv_sec - ts_prev_end.tv_sec) * 1e6) +
+                                     ((double) (ts0.tv_nsec - ts_prev_end.tv_nsec) * 1e-3));
+            if (idle_us < 0.0f) idle_us = 0.0f;
+            idle_ema_us = (o_nframes <= 1u) ? idle_us : (0.85f * idle_ema_us + 0.15f * idle_us);
+            if (p_spin_us > 30u && o_nframes >= 8u)
+            {
+                if (!spin_throttled && idle_ema_us > 1.25f * (float) p_spin_us)
+                {
+                    pywfs_pool_set_inter_spin_us(&ctx.pool, 30u);
+                    spin_throttled = 1;
+                }
+                else if (spin_throttled && idle_ema_us < 0.85f * (float) p_spin_us)
+                {
+                    pywfs_pool_set_inter_spin_us(&ctx.pool, p_spin_us);
+                    spin_throttled = 0;
+                }
+            }
+        }
         pywfs_solve_stats_t stats;
         pywfs_fft_solve_frame_ex(&ctx, wfs_copy, dm_ptr, pf_ptr, ps_ptr, &scfg, out_buf,
                                  (img_recgain.ID != -1) ? recgain_buf : NULL,
                                  (img_recvar.ID != -1) ? recvar_buf : NULL, &stats);
         clock_gettime(CLOCK_MONOTONIC, &ts1);
+        ts_prev_end  = ts1;
+        has_prev_end = 1;
         float dt_us = (float) (((double) (ts1.tv_sec - ts0.tv_sec) * 1e6) +
                                ((double) (ts1.tv_nsec - ts0.tv_nsec) * 1e-3));
 

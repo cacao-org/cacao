@@ -66,6 +66,7 @@ struct pywfs_fft_pool
     int             nthreads;
     int             shutdown;
     uint64_t        spin_iters;
+    uint64_t        inter_spin_iters;
     pthread_t       threads[PYWFS_FFT_MAX_THREADS];
     int             tids[PYWFS_FFT_MAX_THREADS];
     void           *wargs[PYWFS_FFT_MAX_THREADS][2];
@@ -77,6 +78,7 @@ struct pywfs_fft_pool
     void    *cur_arg;
     int      cur_nth;
     uint64_t wseq[PYWFS_FFT_MAX_THREADS];
+    _Alignas(64) _Atomic int in_frame;
 
     /* Per-worker isolated 64-byte cache lines */
     _Alignas(64) _Atomic uint64_t go[PYWFS_FFT_MAX_THREADS][8];
@@ -86,17 +88,18 @@ struct pywfs_fft_pool
 };
 
 void pywfs_pool_set_spin_us(pywfs_fft_pool_t *pool, uint32_t spin_us);
+void pywfs_pool_set_inter_spin_us(pywfs_fft_pool_t *pool, uint32_t spin_us);
 int  pywfs_pool_init(pywfs_fft_pool_t *pool, int nthreads, int base_cpu);
 void pywfs_pool_free(pywfs_fft_pool_t *pool);
 
 static inline void pywfs_pool_begin_frame(pywfs_fft_pool_t *pool)
 {
-    (void) pool;
+    atomic_store_explicit(&pool->in_frame, 1, memory_order_release);
 }
 
 static inline void pywfs_pool_end_frame(pywfs_fft_pool_t *pool)
 {
-    (void) pool;
+    atomic_store_explicit(&pool->in_frame, 0, memory_order_release);
 }
 
 static inline void pywfs_pool_run(pywfs_fft_pool_t *pool, int nth, pywfs_task_fn_t fn, void *arg)
@@ -206,6 +209,7 @@ typedef struct
     uint16_t *m_R;        /* [n_chunks] 16-lane same-island right neighbor bitmask */
     uint16_t *m_U;        /* [n_chunks] 16-lane same-island up neighbor bitmask */
     uint16_t *m_D;        /* [n_chunks] 16-lane same-island down neighbor bitmask */
+    int32_t  *chunk_p0;   /* [n_chunks + 1] compact pixel start index for each 2D chunk */
 
     /* Generic multi-island spider-boundary junction SPD Laplacian (exact no-op on 1-island) */
     int    has_junc_reg;
@@ -557,19 +561,24 @@ typedef struct
     int       use_q_rnull; /* 1: factorized R_null = (I - Q^T Q) L (I - Q^T Q), no dense B_null */
     int       n_pup;
     int       n_pup_pad;
+    int       mat_stride;  /* Row stride for 16-bit B/Q tables (cache-set stagger when pow2) */
     int       n_mode;
     int       n_mode_pad;
     int       n_null;
     int       n_null_pad;
     float    *B_f32;       /* [n_null * n_pup_pad] exact PSD factor B: B^T B = N_perp L N_perp */
-    uint16_t *B_f16;       /* [n_null * n_pup_pad] row-scaled FP16 for 1P-FP16-Tiled */
+    uint16_t *B_f16;       /* [n_null * mat_stride] row-scaled FP16 for 1P-FP16-Tiled */
     float    *B_f16_sc;    /* [n_null_pad] per-row FP16 scale */
-    uint16_t *Bt_f16;      /* [n_pup * n_null_pad] optional transpose for 2G-FP16 (16t N~160) */
-    float    *Bt_f16_sc;   /* [n_pup_pad] */
-    float    *Q_f32;       /* [n_mode * n_pup_pad] orthonormal DM basis (optional faint R_mod) */
-    uint16_t *Q_f16;       /* [n_mode * n_pup_pad] row-scaled FP16 Q_dm */
+    uint16_t *B_bf16;      /* [n_null * mat_stride] optional BF16 for 1P-BF16-Tiled (gemv_prec=2) */
+    uint16_t *Bt_f16;      /* Legacy unused field (kept NULL for struct compatibility) */
+    float    *Bt_f16_sc;   /* Legacy unused field */
+    float    *Q_f32;       /* [n_mode * n_pup_pad] orthonormal DM basis (Q-factorized or faint R_mod) */
+    uint16_t *Q_f16;       /* [n_mode * mat_stride] row-scaled FP16 Q_dm */
     float    *Q_f16_sc;    /* [n_mode_pad] */
+    uint16_t *Q_bf16;      /* [n_mode * mat_stride] optional BF16 Q_dm (gemv_prec=2) */
     float    *rnull_diag;  /* [n_pup_pad] exact diag(N_perp L N_perp) for Jacobi precond */
+    float    *rnull_diag_2d; /* [wf_size] 2D-padded exact diag(N_perp L N_perp) */
+    float    *r_ones;      /* [n_pup_pad] precomputed exact R_null @ 1 for GN linearity reuse */
     float    *mode_fish_q; /* [n_mode] unit-flux diag(H_Q) in Q_dm basis */
     float    *mode_nvar_q; /* [n_mode] exact unit-flux diag(H_Q^-1) in Q_dm basis */
     float    *mode_nvar_m; /* [n_mode] exact unit-flux noise var of output DM modes */
@@ -577,11 +586,14 @@ typedef struct
     float     n_det_lit;   /* effective lit detector pixels for floor+RON Fisher weighting */
 
     /* Pre-allocated scratch buffers (zero heap allocations on real-time path) */
-    float *v_comp;   /* [n_pup_pad] */
-    float *w_comp;   /* [n_pup_pad] */
-    float *u_comp;   /* [n_pup_pad] Q-factorized R_null scratch u = (I - Q^T Q) v */
-    float *t_comp;   /* [n_pup_pad] Q-factorized R_null scratch t = L u */
-    float *y_null;   /* [n_null_pad] */
+    float    *v_comp;   /* [n_pup_pad] */
+    float    *w_comp;   /* [n_pup_pad] */
+    float    *u_comp;   /* [n_pup_pad] Q-factorized R_null scratch u = (I - Q^T Q) v */
+    float    *t_comp;   /* [n_pup_pad] Q-factorized R_null scratch t = L u */
+    float    *r_phi;    /* [n_pup_pad] cached R_op @ phi across GN iters */
+    float    *r_d;      /* [n_pup_pad] accumulated R_op @ d during CG */
+    uint16_t *v_bf16;   /* [mat_stride] BF16 scratch input vector */
+    float    *y_null;   /* [n_null_pad] */
     float *c_mode;   /* [n_mode_pad] */
     float *local_w;  /* [PYWFS_FFT_MAX_THREADS * n_pup_pad] */
     float *ws_tmp;   /* [n_pup_pad] branch-safe unwrap scratch */
@@ -613,12 +625,22 @@ typedef struct
     uint16_t *phi_bf16;      /* [n_pup_pad] scratch BF16 phase vector */
     int       has_bf16;      /* 1 if p2m_bf16 built and CPU supports AVX-512 BF16 */
     float    *m2p;           /* [n_mode_hot * n_pup_pad] float32 row-major */
-    int       nm_pad;        /* (n_mode + 15) & ~15 for full-mode m2p_T GEMV */
-    int       has_m2p_T;     /* 1 if full-mode transpose m2p_T is initialized (multi-island) */
-    float    *m2p_T;         /* [n_pup * nm_pad] FP32 transpose fallback */
-    uint16_t *m2p_T_f16;     /* [n_pup * nm_pad] row-scaled IEEE FP16 transpose of full m2p */
-    float    *m2p_T_f16_sc;  /* [n_pup] per-pixel FP32 scale for m2p_T_f16 */
+    int       nm_pad;        /* (n_mode + 31) & ~31 for sparse junction m2p_T GEMV */
+    int       has_m2p_T;     /* 1 if sparse junction transpose m2p_T is initialized (multi-island) */
+    int       n_junc_eval;   /* Number of pupil pixels evaluated by sparse m2p_T */
+    int       n_junc_act;    /* Number of pixels with junc_diag > 0 */
+    int       n_junc_int_e;  /* Number of strided interior edges for sig_g2_cam */
+    int32_t  *junc_eval_idx; /* [n_junc_eval] compact pupil indices evaluated by m2p_T */
+    float    *junc_eval_out; /* [n_junc_eval] scratch output of sparse m2p_T GEMV */
+    int32_t  *junc_act_idx;  /* [n_junc_act] compact pupil indices with junc_diag > 0 */
+    int32_t  *junc_int_p;    /* [n_junc_int_e] interior edge endpoint p */
+    int32_t  *junc_int_q;    /* [n_junc_int_e] interior edge endpoint q */
+    float    *m2p_T;         /* [n_junc_eval * nm_pad] FP32 transpose fallback */
+    uint16_t *m2p_T_f16;     /* [n_junc_eval * nm_pad] row-scaled IEEE FP16 sparse transpose */
+    float    *m2p_T_f16_sc;  /* [n_junc_eval] per-row FP32 scale for m2p_T_f16 */
+    uint16_t *m2p_T_bf16;    /* [n_junc_eval * nm_pad] optional BF16 sparse transpose */
     float    *dm_del_pad;    /* [nm_pad] zero-padded delayed DM modal vector */
+    uint16_t *dm_del_bf16;   /* [nm_pad] BF16 scratch delayed DM modal vector */
 
     /* Optional null-space regularizer & Fisher noise telemetry */
     pywfs_rnull_t rnull;
@@ -647,8 +669,10 @@ typedef struct
 } pywfs_fft_ctx_t;
 
 void pywfs_ctx_init_prolong_table(pywfs_fft_ctx_t *ctx);
+void pywfs_ctx_init_lowprec_ex(pywfs_fft_ctx_t *ctx, int gemv_prec);
 void pywfs_ctx_init_lowprec(pywfs_fft_ctx_t *ctx);
 void pywfs_ctx_init_junc_dm(pywfs_fft_ctx_t *ctx, const float *m2p_all_raw);
+void pywfs_ctx_rnull_drop_unused(pywfs_fft_ctx_t *ctx, int gemv_prec);
 
 static inline void pywfs_ctx_init_bf16(pywfs_fft_ctx_t *ctx)
 {

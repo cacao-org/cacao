@@ -335,46 +335,84 @@ static void pywfs_dict_extract_pca_feat(pywfs_dict_t *dict, const float *Y_fine_
     }
 
     const float inv_f = (fsum > 1e-12) ? (float) (1.0 / fsum) : 0.0f;
+#if defined(__AVX512F__)
+    {
+        const __m512 vinv = _mm512_set1_ps(inv_f);
+        const __m512 vz   = _mm512_setzero_ps();
+        int          i    = 0;
+        for (; i + 15 < d_in; i += 16)
+        {
+            __m512 v = _mm512_max_ps(_mm512_mul_ps(_mm512_load_ps(dict->bin_buf + i), vinv), vz);
+            _mm512_store_ps(dict->feat_in + i,
+                            _mm512_sub_ps(_mm512_sqrt_ps(v), _mm512_load_ps(dict->pca_mean + i)));
+        }
+        for (; i < d_in; i++)
+        {
+            float v = dict->bin_buf[i] * inv_f;
+            dict->feat_in[i] = ((v > 0.0f) ? sqrtf(v) : 0.0f) - dict->pca_mean[i];
+        }
+    }
+#else
     for (int i = 0; i < d_in; i++)
     {
         float v = dict->bin_buf[i] * inv_f;
         dict->feat_in[i] = ((v > 0.0f) ? sqrtf(v) : 0.0f) - dict->pca_mean[i];
     }
+#endif
     for (int i = d_in; i < dict->d_in_pad; i++)
     {
         dict->feat_in[i] = 0.0f;
     }
 
-    /* Project centered Hellinger feature onto PCA basis [d_pca x d_in_pad] */
+    /* Project centered Hellinger feature onto PCA basis [d_pca x d_in_pad] (4-row unrolled AVX-512) */
     const int d_pad = dict->d_in_pad;
-    for (int r = 0; r < dict->d_pca; r++)
-    {
-        const float *row = dict->pca_mat + (size_t) r * (size_t) d_pad;
 #if defined(__AVX512F__)
-        __m512 acc0 = _mm512_setzero_ps();
-        __m512 acc1 = _mm512_setzero_ps();
-        int    c    = 0;
-        for (; c + 31 < d_pad; c += 32)
+    int r = 0;
+    for (; r + 4 <= dict->d_pca; r += 4)
+    {
+        const float *m0 = dict->pca_mat + (size_t) (r + 0) * (size_t) d_pad;
+        const float *m1 = m0 + d_pad;
+        const float *m2 = m1 + d_pad;
+        const float *m3 = m2 + d_pad;
+        __m512       s0 = _mm512_setzero_ps();
+        __m512       s1 = _mm512_setzero_ps();
+        __m512       s2 = _mm512_setzero_ps();
+        __m512       s3 = _mm512_setzero_ps();
+        for (int c = 0; c < d_pad; c += 16)
         {
-            acc0 = _mm512_fmadd_ps(_mm512_load_ps(row + c), _mm512_load_ps(dict->feat_in + c), acc0);
-            acc1 = _mm512_fmadd_ps(_mm512_load_ps(row + c + 16),
-                                   _mm512_load_ps(dict->feat_in + c + 16), acc1);
+            __m512 fx = _mm512_load_ps(dict->feat_in + c);
+            s0        = _mm512_fmadd_ps(_mm512_load_ps(m0 + c), fx, s0);
+            s1        = _mm512_fmadd_ps(_mm512_load_ps(m1 + c), fx, s1);
+            s2        = _mm512_fmadd_ps(_mm512_load_ps(m2 + c), fx, s2);
+            s3        = _mm512_fmadd_ps(_mm512_load_ps(m3 + c), fx, s3);
         }
-        acc0 = _mm512_add_ps(acc0, acc1);
-        for (; c < d_pad; c += 16)
+        dict->q_pca[r + 0] = _mm512_reduce_add_ps(s0);
+        dict->q_pca[r + 1] = _mm512_reduce_add_ps(s1);
+        dict->q_pca[r + 2] = _mm512_reduce_add_ps(s2);
+        dict->q_pca[r + 3] = _mm512_reduce_add_ps(s3);
+    }
+    for (; r < dict->d_pca; r++)
+    {
+        const float *row  = dict->pca_mat + (size_t) r * (size_t) d_pad;
+        __m512       acc0 = _mm512_setzero_ps();
+        for (int c = 0; c < d_pad; c += 16)
         {
             acc0 = _mm512_fmadd_ps(_mm512_load_ps(row + c), _mm512_load_ps(dict->feat_in + c), acc0);
         }
         dict->q_pca[r] = _mm512_reduce_add_ps(acc0);
+    }
 #else
-        float acc = 0.0f;
+    for (int r = 0; r < dict->d_pca; r++)
+    {
+        const float *row = dict->pca_mat + (size_t) r * (size_t) d_pad;
+        float        acc = 0.0f;
         for (int c = 0; c < d_in; c++)
         {
             acc += row[c] * dict->feat_in[c];
         }
         dict->q_pca[r] = acc;
-#endif
     }
+#endif
 }
 
 int pywfs_dict_query_warmstart(
