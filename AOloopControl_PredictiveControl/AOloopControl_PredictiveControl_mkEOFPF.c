@@ -165,10 +165,11 @@ static uint32_t o_reghist_rows   = 0;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "EOF solve stride [buffers]")    \
     X(".NBmodeMax", &p_nbmodemax, FPTYPE_UINT32, 0,                                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "max modes predicted")           \
-    X(".reglambda", &p_reglambda, FPTYPE_FLOAT32, 0,                                              \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "EOF relative Tikhonov lambda")  \
+    X(".reg_damping", &p_reglambda, FPTYPE_FLOAT32, 0,                                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "EOF relative regularization damping")                                                      \
     X(".diagreglambda", &p_diagreglambda, FPTYPE_FLOAT32, 0,                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "bootstrap diag AR lambda")      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "bootstrap diag AR damping")     \
     X(".maxnorm2", &p_maxnorm2, FPTYPE_FLOAT32, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "EOF p95 row ||F_m||_2^2 cap")   \
     X(".diagmaxnorm2", &p_diagmaxnorm2, FPTYPE_FLOAT32, 0,                                        \
@@ -180,15 +181,15 @@ static uint32_t o_reghist_rows   = 0;
       "max off-diag spectral inflation ||W_blk||_2 / ||W_diag||_inf before LW shrinkage (<=0=off)") \
     X(".loopgain", &p_loopgain, FPTYPE_FLOAT32, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "filter EMA update gain")        \
-    X(".zoh_ridge", &p_zoh_ridge, FPTYPE_ONOFF, 0,                                                \
+    X(".zoh_prior", &p_zoh_ridge, FPTYPE_ONOFF, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "center ridge toward unity-DC ZOH/EWMA prior (vs zero)")                                    \
+      "regularize deviations toward unity-DC zero-order-hold prior (vs zero)")                    \
     X(".zoh_decay", &p_zoh_decay, FPTYPE_FLOAT32, 0,                                              \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "exponential decay a in [0..0.95) for unity-DC low-pass ridge prior (0=1-tap ZOH)")         \
-    X(".gram_halflife", &p_gram_halflife, FPTYPE_FLOAT32, 0,                                      \
+      "exponential decay a in [0..0.95) for unity-DC low-pass prior (0=1-tap ZOH)")               \
+    X(".cov_halflife", &p_gram_halflife, FPTYPE_FLOAT32, 0,                                       \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "extended-memory Gram half-life [frames] (0=sliding NBtrain)")                              \
+      "exponential covariance-memory half-life [frames] (0=sliding NBtrain)")                     \
     X(".dm_kernel", p_dm_kernel, FPTYPE_FITSFILENAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
       "optional Pass-2 H_diag/H_mimo FITS for Filtered-X EOF")                                    \
     X(".wl_layers", p_wl_layers, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
@@ -208,9 +209,9 @@ static uint32_t o_reghist_rows   = 0;
       "windlayers physics-Gram prior sample weight (0=off)")                                      \
     X(".wl_switch_decay", &p_wl_switch_decay, FPTYPE_FLOAT32, 0,                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "empirical Gram discount on wind switch (0..1)")                                            \
+      "empirical covariance discount on wind switch (0..1)")                                      \
     X(".regime_kmax", &p_regime_kmax, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
-      "max regime Gram library anchors (0=off, 2..16=on)")                                        \
+      "max regime covariance-library anchors (0=off, 2..16=on)")                                  \
     X(".regime_kappa", &p_regime_kappa, FPTYPE_FLOAT32, 0,                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "regime weight floor kappa for dissimilar anchors")                                         \
@@ -227,19 +228,19 @@ static uint32_t o_reghist_rows   = 0;
       "scale wind descriptor by actuator-crossing shift v*tau_lat/d_act (dimensionless)")         \
     X(".regime_merge", &p_regime_merge, FPTYPE_ONOFF, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "enable closed-form Gram merge & modal-bootstrap orphan eviction")                          \
+      "enable covariance-memory merge & modal-bootstrap orphan eviction")                         \
     X(".regime_metric_adapt", &p_regime_metric_adapt, FPTYPE_ONOFF, 0,                            \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "enable online NNLS descriptor metric refinement from KxK transfer-loss")                   \
+      "enable online non-negative distance-weight calibration from transfer-loss")                \
     X(".regime_bw_adapt", &p_regime_bw_adapt, FPTYPE_ONOFF, 0,                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "enable 4-bandwidth causal OOS ladder for regime Gram blending")                              \
+      "enable adaptive 4-bandwidth blending across regime covariance anchors")                    \
     X(".regime_merge_thresh", &p_regime_merge_thresh, FPTYPE_FLOAT32, 0,                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "Gram merge ratio threshold (<thresh => merge redundant anchors)")                          \
+      "covariance merge ratio threshold (<thresh => merge redundant anchors)")                    \
     X(".regime_merge_tau", &p_regime_merge_tau, FPTYPE_FLOAT32, 0,                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "autocorrelation time [frames] for Gram merge variance test")                               \
+      "autocorrelation time [frames] for covariance merge variance test")                         \
     X(".regime_s0", &p_regime_s0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "loss-calibrated metric scale on descriptor axis 0")                                        \
     X(".regime_s1", &p_regime_s1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
@@ -263,16 +264,16 @@ static uint32_t o_reghist_rows   = 0;
       "difference-space lookback tap order (0=diagorder, 2..64)")                                 \
     X(".diff_reg", &p_diff_reg, FPTYPE_FLOAT32, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "difference-space relative Tikhonov lambda")                                                \
+      "difference-space relative regularization damping")                                         \
     X(".diff_maxnorm2", &p_diff_maxnorm2, FPTYPE_FLOAT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "difference-space position-equivalent ||W_m||_2^2 cap")                                     \
     X(".diff_maxdcgain", &p_diff_maxdcgain, FPTYPE_FLOAT32, 0,                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "difference-space exact self-DC gain (0.9..0.99995)")                                       \
-    X(".oos_guard", &p_oos_guard, FPTYPE_ONOFF, 0,                                                \
+    X(".heldout_guard", &p_oos_guard, FPTYPE_ONOFF, 0,                                            \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "guard imgoutPF publish against NaN/degraded OOS fits & false switches")                    \
+      "guard imgoutPF publish against NaN/degraded held-out fits & false switches")               \
     X(".diff_basis", &p_diff_basis, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "unified difference-basis block-EOF for all modes (replaces diff_nmode split)")             \
     X(".trans_mode", &p_trans_mode, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
@@ -283,10 +284,10 @@ static uint32_t o_reghist_rows   = 0;
       "optional coupled low-order core size in translation mode (0..32)")                         \
     X(".trans_lo_perp", &p_trans_lo_perp, FPTYPE_FLOAT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "anisotropic ridge multiplier on non-translational low-order cross-modes")                  \
+      "anisotropic damping multiplier on non-translational low-order cross-modes")                \
     X(".trans_dmmask", p_trans_dmmask, FPTYPE_FITSFILENAME, 0,                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
-      "optional 2D DM illuminated mask FITS for RKHS analytical continuation")                    \
+      "optional 2D DM illuminated mask FITS for smooth pupil-edge continuation")                  \
     X(".trans_ops", p_trans_ops, FPTYPE_FITSFILENAME, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                    \
       "optional cached sparse [K,M,3] (Dx,Dy) operators FITS file")                               \

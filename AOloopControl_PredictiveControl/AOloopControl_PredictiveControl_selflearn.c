@@ -127,7 +127,7 @@ static uint32_t o_intrinsic_k5     = 0;
     X(".outtweak", p_outtweak, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "output pure learned tweak telemetry stream")                                               \
     X(".savedir", p_savedir, FPTYPE_DIRNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
-      "optional directory to save GRIC anchors on stop")                                          \
+      "optional directory to save regime atlas anchors on stop")                                  \
     X(".out_mode", &p_out_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "0=PF synchronous PSOL, 1=auxDM additive tweak")                                            \
     X(".nl_mode", &p_nl_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
@@ -137,7 +137,7 @@ static uint32_t o_intrinsic_k5     = 0;
     X(".NBmodeMax", &p_nbmodemax, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "max modal dimension tweaked")                                                              \
     X(".kmax", &p_kmax, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                \
-      "max GRIC cluster anchors (1..64)")                                                         \
+      "max regime atlas cluster anchors (1..64)")                                                 \
     X(".qshared", &p_qshared, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
       "shared low-order cross-talk features (0..8)")                                              \
     X(".nwarmup", &p_nwarmup, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
@@ -147,15 +147,15 @@ static uint32_t o_intrinsic_k5     = 0;
     X(".rampsteps", &p_rampsteps, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
       "PF active-status fade-in ramp steps")                                                      \
     X(".blend_soft", &p_blend_soft, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
-      "soft Gaussian LWPR blending across GRIC anchors")                                          \
+      "soft Gaussian kernel blending across regime atlas anchors")                                \
     X(".rlim", &p_rlim, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,               \
-      "GRIC cluster spawn radius in standardized key space")                                      \
+      "regime cluster spawn radius in standardized key space")                                    \
     X(".gate_mult", &p_gate_mult, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "fail-safe distance gate multiplier (dist <= gate_mult*rlim)")                              \
     X(".blend_bw", &p_blend_bw, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
       "soft Gaussian kernel bandwidth multiplier vs rlim")                                        \
     X(".tm_mix", &p_tm_mix, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,           \
-      "GRIC Markov temporal transition mixing coeff")                                             \
+      "regime temporal transition mixing coeff")                                                  \
     X(".latency", &p_latency, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
       "causal prediction horizon [frames]")                                                       \
     X(".dc_leak", &p_dc_leak, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
@@ -177,21 +177,21 @@ static uint32_t o_intrinsic_k5     = 0;
     X(".gamma1", &p_gamma1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,           \
       "Level-1 RLS exponential forgetting factor")                                                \
     X(".gate_eta", &p_gate_eta, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
-      "causal OOS Stein gate EMA decay")                                                          \
+      "held-out shrinkage safety-gate EMA decay")                                                 \
     X(".max_tweak", &p_max_tweak, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "hard per-mode absolute tweak clamp [modal units]")                                         \
     X(".outlier_sig", &p_outlier, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
       "outlier update rejection threshold [sigma]")                                               \
     X(".bw_adapt", &p_bw_adapt, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
-      "enable 4-bandwidth causal OOS ladder over GRIC anchors")                                   \
+      "enable adaptive 4-bandwidth blending over regime atlas anchors")                           \
     X(".merge_on", &p_merge_on, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,         \
-      "enable periodic closed-form Gram merge of redundant clusters")                             \
+      "enable periodic covariance-memory merge of redundant clusters")                            \
     X(".metric_adapt", &p_metric_adapt, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
-      "enable periodic online NNLS key-metric refinement")                                        \
+      "enable periodic online non-negative distance-weight calibration")                          \
     X(".merge_thresh", &p_merge_thresh, FPTYPE_FLOAT32, 0,                                        \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "Gram merge ratio threshold (<thresh => merge)")   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "covariance merge ratio threshold (<thresh => merge)") \
     X(".merge_tau", &p_merge_tau, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,     \
-      "autocorrelation time [frames] for Gram merge variance test")                               \
+      "autocorrelation time [frames] for covariance merge variance test")                         \
     X(".key_s0", &p_ks0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "loss-calibrated scale weight on key axis 0")                                               \
     X(".key_s1", &p_ks1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
@@ -211,36 +211,36 @@ static uint32_t o_intrinsic_k5     = 0;
       "apply Level-0 global online RLS correction")                                               \
     X(".enable_l1", &p_enable_l1, FPTYPE_ONOFF, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "apply Level-1 GRIC cluster-specific correction")                                           \
+      "apply Level-1 regime cluster-specific correction")                                         \
     X(".apply_gain", &p_apply_gain, FPTYPE_FLOAT32, 0,                                            \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
       "live scalar blend multiplier [0..1] on tweak")                                             \
     X(".reset", &p_reset, FPTYPE_ONOFF, 0,                                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
-      "one-shot reset of GRIC clusters and RLS state")                                            \
+      "one-shot reset of regime clusters and RLS state")                                          \
     X(".out.frames", &o_frames, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT, "frames processed")      \
     X(".out.updates", &o_updates, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                        \
       "causal delayed RLS updates")                                                               \
     X(".out.outliers", &o_outliers, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT,                      \
       "outlier frames skipped")                                                                   \
-    X(".out.gric_active", &o_gric_active, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
-      "1 if libgric C API is active")                                                             \
+    X(".out.atlas_active", &o_gric_active, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "1 if clustered regime atlas C API is active")                                              \
     X(".out.n_clusters", &o_n_clusters, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \
-      "active GRIC cluster count")                                                                \
+      "active regime cluster count")                                                              \
     X(".out.last_cid", &o_last_cid, FPTYPE_INT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
       "last assigned cluster ID")                                                                 \
     X(".out.last_dist", &o_last_dist, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
       "last key distance to assigned anchor")                                                     \
-    X(".out.alpha_l0", &o_alpha_l0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "live causal OOS Stein gate for Level 0 [0..1]")                                            \
-    X(".out.alpha_l1", &o_alpha_l1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "live causal OOS Stein gate for Level 1 [0..1]")                                            \
-    X(".out.oos_vr_l0_pct", &o_oos_vr_l0_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
-      "causal OOS Level-0 variance reduction [%]")                                                \
-    X(".out.oos_vr_l1_pct", &o_oos_vr_l1_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
-      "causal OOS Level-1 extra variance reduction over L0 [%]")                                  \
-    X(".out.oos_vr_tot_pct", &o_oos_vr_tot_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
-      "causal OOS total variance reduction [%]")                                                  \
+    X(".out.safety_gate_l0", &o_alpha_l0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "live held-out shrinkage safety gate for Level 0 [0..1]")                                   \
+    X(".out.safety_gate_l1", &o_alpha_l1, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
+      "live held-out shrinkage safety gate for Level 1 [0..1]")                                   \
+    X(".out.heldout_vr_l0_pct", &o_oos_vr_l0_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "held-out Level-0 variance reduction [%]")                                                  \
+    X(".out.heldout_vr_l1_pct", &o_oos_vr_l1_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \
+      "held-out Level-1 extra variance reduction over L0 [%]")                                    \
+    X(".out.heldout_vr_tot_pct", &o_oos_vr_tot_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,     \
+      "held-out total variance reduction [%]")                                                    \
     X(".out.tweak_rms", &o_tweak_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
       "instantaneous applied tweak RMS")                                                          \
     X(".out.l1_rms", &o_l1_rms, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
@@ -558,10 +558,10 @@ const MILK_RUNNABLE runnable_AOloopControl_PredictiveControl_selflearn = {
     .kind    = MILK_RUNNABLE_FPS,
     .app     = { .fps_name    = "selflearn",
                  .cmdkey      = "selflearn",
-                 .description = "online GRIC-clustered self-learning AO tweak controller",
+                 .description = "online regime-clustered self-learning AO tweak controller",
                  .description_long =
-                     "Online state-space clustering via libgric paired with 2-level hierarchical "
-                     "factorized forgetting RLS and causal OOS Stein gating, learning and "
+                     "Online state-space regime clustering paired with 2-level hierarchical "
+                     "factorized forgetting RLS and held-out shrinkage safety gating, learning and "
                      "exercising bounded corrective tweaks in real time." },
     .srcfile = __FILE__,
     MILK_PARAMS_REF(cacaopc_selflearn),

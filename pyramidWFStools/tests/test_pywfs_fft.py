@@ -653,7 +653,7 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
             ".dm_diam=0.90",
             ".if_coupling=0.15",
             ".gain_cal=OFF",
-            f".fish_blk_nmode={n_blk}",
+            f".sens_blk_nmode={n_blk}",
         ],
         env,
         work,
@@ -707,8 +707,8 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
             f"iofits.loadfits {in_f.name} @S:tf_wfs 1; "
             f"cacao-fpsexec-pywfsfft -n {tag} fpsinit "
             f".inwfs=tf_wfs .outcoeff=tf_c .outphi=tf_phi .outrecgain=tf_rg "
-            f".outfishdiag=tf_fd .outfishblk=tf_fb .caldir={cdir.name} "
-            f".nthreads=2 .base_cpu=-2 .fish_base_cpu=-2 .hotstart_mode=0 "
+            f".outsensdiag=tf_fd .outsensblk=tf_fb .caldir={cdir.name} "
+            f".nthreads=2 .base_cpu=-2 .sens_base_cpu=-2 .hotstart_mode=0 "
             f".pub_phi=ON .use_alpha=OFF {extra}; "
             f"milk-fps-set -q {tag}.procinfo.loopcntMax={nfr} {tag}.procinfo.triggermode=0"
         )
@@ -733,21 +733,21 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
     # 1. Flat WF (conditional mode): static (mode=0), live coarse (mode=1), live fine (mode=2) vs FD
     f_fd_flat = fd_fisher(caldir, np.zeros((n_wf, n_wf)), flux, 0.5, n_blk)
     _, _, _, fb_m0 = run_fish(
-        "fm0", caldir, wfsref, 1, f".ron_e=0.5 .fish_mode=0 .fish_marginal=OFF .fish_nmode={n_blk}"
+        "fm0", caldir, wfsref, 1, f".ron_e=0.5 .sens_mode=0 .sens_marginal=OFF .sens_nmode={n_blk}"
     )
     _, _, _, fb_m1 = run_fish(
         "fm1",
         caldir,
         wfsref,
         2,
-        f".ron_e=0.5 .fish_mode=1 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .sens_mode=1 .sens_marginal=OFF .sens_nmode={n_blk} .sens_nthreads=2 .sens_nprobe=8",
     )
     _, _, _, fb_m2 = run_fish(
         "fm2",
         caldir,
         wfsref,
         2,
-        f".ron_e=0.5 .fish_mode=2 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .sens_mode=2 .sens_marginal=OFF .sens_nmode={n_blk} .sens_nthreads=2 .sens_nprobe=8",
     )
     assert np.linalg.norm(fb_m2 - f_fd_flat) / np.linalg.norm(f_fd_flat) < 1e-3
     assert np.linalg.norm(fb_m0 - f_fd_flat) / np.linalg.norm(f_fd_flat) < 1.5e-2
@@ -767,8 +767,8 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
             caldir,
             wfsref,
             2 if fmode > 0 else 1,
-            f".ron_e=0.0 .fish_mode={fmode} .fish_marginal=ON .fish_nmode={n_blk} "
-            f".fish_nthreads=2 .fish_nprobe=8",
+            f".ron_e=0.0 .sens_mode={fmode} .sens_marginal=ON .sens_nmode={n_blk} "
+            f".sens_nthreads=2 .sens_nprobe=8",
         )
         cov_est = np.linalg.inv(fb_mm) * flux
         rel_cov = float(np.linalg.norm(cov_est - cmarg_cal) / np.linalg.norm(cmarg_cal))
@@ -781,14 +781,14 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
     wfs_faint = (wfsref * (2000.0 / flux)).astype(np.float32)
     f_fd_faint = fd_fisher(caldir, np.zeros((n_wf, n_wf)), 2000.0, 2.0, n_blk)
     faint_base = (
-        f".ron_e=2.0 .faint_noise_max_rad=0.15 .fish_marginal=OFF .fish_nmode={n_blk} "
-        f".fish_nthreads=2 .fish_nprobe=8"
+        f".ron_e=2.0 .faint_noise_max_rad=0.15 .sens_marginal=OFF .sens_nmode={n_blk} "
+        f".sens_nthreads=2 .sens_nprobe=8"
     )
     _, rg_f, fd_f2, fb_f2 = run_fish(
-        "ff2", caldir, wfs_faint, 8, f"{faint_base} .fish_mode=2"
+        "ff2", caldir, wfs_faint, 8, f"{faint_base} .sens_mode=2"
     )
     _, _, _, fb_f1 = run_fish(
-        "ff1", caldir, wfs_faint, 8, f"{faint_base} .fish_mode=1"
+        "ff1", caldir, wfs_faint, 8, f"{faint_base} .sens_mode=1"
     )
     assert float(np.median(rg_f)) < 0.90
     assert np.linalg.norm(fb_f2 - f_fd_faint) / np.linalg.norm(f_fd_faint) < 1e-2
@@ -810,7 +810,7 @@ def test_fisher_calibration_and_live_streams(tmp_path: Path):
         caldir,
         wfs_ab,
         3,
-        f".ron_e=0.5 .fish_mode=2 .fish_marginal=OFF .fish_nmode={n_blk} .fish_nthreads=2 .fish_nprobe=8",
+        f".ron_e=0.5 .sens_mode=2 .sens_marginal=OFF .sens_nmode={n_blk} .sens_nthreads=2 .sens_nprobe=8",
     )
     f_fd_ab = fd_fisher(caldir, phi_rec, flux, 0.5, n_blk)
     rel_live = float(np.linalg.norm(fb_ab - f_fd_ab) / np.linalg.norm(f_fd_ab))

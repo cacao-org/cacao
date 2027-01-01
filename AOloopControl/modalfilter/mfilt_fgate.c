@@ -181,7 +181,7 @@ void mfilt_fgate_init(MFILT_FGATE_STATE *fg,
     }
     else
     {
-        WRITE_IMAGENAME(fg->fishdiag_name, "aol%lu_wfsFishDiag", loop_idx);
+        WRITE_IMAGENAME(fg->fishdiag_name, "aol%lu_wfsSensDiag", loop_idx);
     }
     if (infishblk_param != NULL && infishblk_param[0] != '\0')
     {
@@ -189,7 +189,7 @@ void mfilt_fgate_init(MFILT_FGATE_STATE *fg,
     }
     else
     {
-        WRITE_IMAGENAME(fg->fishblk_name, "aol%lu_wfsFishBlk", loop_idx);
+        WRITE_IMAGENAME(fg->fishblk_name, "aol%lu_wfsSensBlk", loop_idx);
     }
 
     char outname[STRINGMAXLEN_STREAMNAME];

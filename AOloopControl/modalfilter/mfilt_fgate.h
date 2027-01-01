@@ -4,11 +4,11 @@
 
 /**
  * @file    mfilt_fgate.h
- * @brief   Live Fisher-information dynamical information-gate matrix W_k for mfilt (Layer-1 add-on)
+ * @brief   Live wavefront-sensitivity dynamical gate matrix W_k for mfilt (Layer-1 add-on)
  *
- * Consumes optional unregularized live Fisher information streams from pyWFSfft:
- *   - aol<N>_wfsFishDiag  [NBmode x 1]   (1D marginal Fisher precision 1/sigma_m^2)
- *   - aol<N>_wfsFishBlk   [M_lo x M_lo]  (Schur-complement coupled Fisher block F_lo)
+ * Consumes optional unregularized live modal sensitivity streams from pyWFSfft:
+ *   - aol<N>_wfsSensDiag  [NBmode x 1]   (1D marginal Fisher precision 1/sigma_m^2)
+ *   - aol<N>_wfsSensBlk   [M_lo x M_lo]  (Schur-complement coupled sensitivity block F_lo)
  *
  * Computes per-frame symmetric PSD Bayesian gate operators W_k^abs and W_k^inc via
  * eigen-subspace gating (unconditionally ||W_k||_2 <= 1), optional blind-subspace

@@ -208,7 +208,7 @@ const MILK_RUNNABLE runnable_AOloopControl_PredictiveControl_applyARPF = {
                  .cmdkey      = "applyARPF",
                  .description = "apply modal AR predictive filter in real time",
                  .description_long =
-                     "Apply learned Wiener auto-regressive (AR) modal predictive filter to live "
+                     "Apply learned regularized auto-regressive (AR) modal predictive filter to live "
                      "pseudo-open-loop (PSOL) modes and publish predicted modal values." },
     .srcfile = __FILE__,
     MILK_PARAMS_REF(cacaopc_applyARPF),

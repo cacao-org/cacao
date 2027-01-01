@@ -100,8 +100,8 @@ def test_absolute_matrix_gate_rotated_blind_subspace(tmp_path: Path):
 
     def run_case(tag: str, blk_en: str, wfs_vec: np.ndarray) -> np.ndarray:
         load_shm(work, env, "aol0_modevalWFS", wfs_vec.reshape(1, n_mode))
-        load_shm(work, env, "aol0_wfsFishDiag", F_diag.reshape(1, n_mode))
-        load_shm(work, env, "aol0_wfsFishBlk", F_blk)
+        load_shm(work, env, "aol0_wfsSensDiag", F_diag.reshape(1, n_mode))
+        load_shm(work, env, "aol0_wfsSensBlk", F_blk)
         init_cmd = (
             f"cacao-fpsexec-mfilt -n {tag} fpsinit "
             f".AOloopindex=0 .inmval=aol0_modevalWFS .outmval=aol0_modevalDM "
@@ -152,8 +152,8 @@ def test_incremental_gate_zero_shrinkage_blind_reject_and_clamp(tmp_path: Path):
     D_ref = np.array([20.0, 20.0, 10.0, 1.0, 10.0, 1.0, 0.2, 5.0], dtype=np.float32)
 
     load_shm(work, env, "aol0_modevalWFS", np.zeros((1, n_mode), dtype=np.float32))
-    load_shm(work, env, "aol0_wfsFishDiag", D_ref.reshape(1, n_mode))
-    load_shm(work, env, "aol0_wfsFishBlk", F_ref)
+    load_shm(work, env, "aol0_wfsSensDiag", D_ref.reshape(1, n_mode))
+    load_shm(work, env, "aol0_wfsSensBlk", F_ref)
 
     tag = "fg_inc"
     init_cmd = (
@@ -196,8 +196,8 @@ def test_incremental_gate_zero_shrinkage_blind_reject_and_clamp(tmp_path: Path):
         F_drop[:2, :2] = 14.0 * np.outer(u_good, u_good)
         D_drop = D_ref.copy()
         D_drop[6] = 0.0  # sudden complete blackout on high-order mode 6
-        load_shm(work, env, "aol0_wfsFishDiag", D_drop.reshape(1, n_mode))
-        load_shm(work, env, "aol0_wfsFishBlk", F_drop)
+        load_shm(work, env, "aol0_wfsSensDiag", D_drop.reshape(1, n_mode))
+        load_shm(work, env, "aol0_wfsSensBlk", F_drop)
 
         dm_b1, cnt = step_and_read(-np.array([1.0, 1.0, 0, 0, 0, 0, 1.0, 0], dtype=np.float32), cnt)
         assert np.linalg.norm(dm_b1[:2]) < 1e-3, f"W_inc failed to null rotated blind dir: {dm_b1[:2]}"
@@ -210,8 +210,8 @@ def test_incremental_gate_zero_shrinkage_blind_reject_and_clamp(tmp_path: Path):
         # Step C: Sudden 10x flux brightening -> eigenvalues must be strictly clamped <= 1.0 (zero amplification!)
         F_bright = 10.0 * F_ref
         D_bright = 10.0 * D_ref
-        load_shm(work, env, "aol0_wfsFishDiag", D_bright.reshape(1, n_mode))
-        load_shm(work, env, "aol0_wfsFishBlk", F_bright)
+        load_shm(work, env, "aol0_wfsSensDiag", D_bright.reshape(1, n_mode))
+        load_shm(work, env, "aol0_wfsSensBlk", F_bright)
         dm_c, cnt = step_and_read(-e_test, cnt)
         assert np.allclose(dm_c, e_test, atol=2e-3), f"W_inc amplified on brightening: {dm_c} vs {e_test}"
     finally:
@@ -238,8 +238,8 @@ def test_blind_subspace_leak_and_gated_psol_shielding(tmp_path: Path):
     F_diag = np.array([250.0, 250.0, 500.0, 0.0, 500.0, 0.0, 500.0, 500.0], dtype=np.float32)
 
     load_shm(work, env, "aol0_modevalWFS", np.zeros((1, n_mode), dtype=np.float32))
-    load_shm(work, env, "aol0_wfsFishDiag", F_diag.reshape(1, n_mode))
-    load_shm(work, env, "aol0_wfsFishBlk", F_blk)
+    load_shm(work, env, "aol0_wfsSensDiag", F_diag.reshape(1, n_mode))
+    load_shm(work, env, "aol0_wfsSensBlk", F_blk)
     # Preload integrator via external modevalDMf: 1.0 along u_blind=[1,1]/sqrt(2) + 1.0 along u_good=[1,-1]/sqrt(2)
     # i.e. [sqrt(2), 0, 1.0, 1.0, 1.0, 1.0, 0, 0]
     u_init = np.array([np.sqrt(2.0), 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0], dtype=np.float32)
@@ -294,8 +294,8 @@ def test_blind_subspace_leak_and_gated_psol_shielding(tmp_path: Path):
     F_ref = np.diag([100.0, 100.0, 100.0, 100.0]).astype(np.float32)
     D_ref = np.full(n_mode, 100.0, dtype=np.float32)
     load_shm(work, env, "aol1_modevalWFS", np.zeros((1, n_mode), dtype=np.float32))
-    load_shm(work, env, "aol1_wfsFishDiag", D_ref.reshape(1, n_mode))
-    load_shm(work, env, "aol1_wfsFishBlk", F_ref)
+    load_shm(work, env, "aol1_wfsSensDiag", D_ref.reshape(1, n_mode))
+    load_shm(work, env, "aol1_wfsSensBlk", F_ref)
 
     tag2 = "fg_psol"
     init_cmd2 = (
@@ -333,8 +333,8 @@ def test_blind_subspace_leak_and_gated_psol_shielding(tmp_path: Path):
         F_drop[:2, :2] = 100.0 * np.outer(u_good, u_good)
         D_drop = D_ref.copy()
         D_drop[5] = 0.0
-        load_shm(work, env, "aol1_wfsFishDiag", D_drop.reshape(1, n_mode))
-        load_shm(work, env, "aol1_wfsFishBlk", F_drop)
+        load_shm(work, env, "aol1_wfsSensDiag", D_drop.reshape(1, n_mode))
+        load_shm(work, env, "aol1_wfsSensBlk", F_drop)
 
         # Since DM=0 (loopgain=0, PF.mixcoeff=0), ol_raw == wfs_in!
         # Innovation = +10 * [1,1] (blind) + 0.5 * [1,-1] (good), +10 on mode 5 (blind), +0.5 on mode 4 (good)
@@ -369,8 +369,8 @@ def test_stage1_scale_rt_latency(tmp_path: Path):
     wfs = rng.normal(0.0, 0.01, size=(1, n_mode)).astype(np.float32)
 
     load_shm(work, env, "aol0_modevalWFS", wfs)
-    load_shm(work, env, "aol0_wfsFishDiag", F_diag.reshape(1, n_mode))
-    load_shm(work, env, "aol0_wfsFishBlk", F_blk)
+    load_shm(work, env, "aol0_wfsSensDiag", F_diag.reshape(1, n_mode))
+    load_shm(work, env, "aol0_wfsSensBlk", F_blk)
 
     def bench(tag: str, fgate_on: str) -> float:
         init_cmd = (

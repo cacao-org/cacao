@@ -63,8 +63,8 @@ static float    o_var_red_pct = 0.0f;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "min samples before 1st solve")  \
     X(".NBmodeMax", &p_nbmodemax, FPTYPE_UINT32, 0,                                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "max modes predicted")           \
-    X(".reglambda", &p_reglambda, FPTYPE_FLOAT32, 0,                                              \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "relative Tikhonov damping")     \
+    X(".reg_damping", &p_reglambda, FPTYPE_FLOAT32, 0,                                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "relative regularization damping") \
     X(".priorgain", &p_priorgain, FPTYPE_FLOAT32, 0,                                              \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "DC gain of low-pass prior")     \
     X(".priordecay", &p_priordecay, FPTYPE_FLOAT32, 0,                                            \
@@ -546,7 +546,7 @@ const MILK_RUNNABLE runnable_AOloopControl_PredictiveControl_mkARPF = {
                  .cmdkey      = "mkARPF",
                  .description = "build modal AR predictive filter from PSOL telemetry",
                  .description_long =
-                     "Continuously learn regularized Wiener auto-regressive (AR) modal predictive "
+                     "Continuously learn regularized auto-regressive (AR) modal predictive "
                      "filters from pseudo-open-loop (PSOL) telemetry buffers." },
     .srcfile = __FILE__,
     MILK_PARAMS_REF(cacaopc_mkARPF),

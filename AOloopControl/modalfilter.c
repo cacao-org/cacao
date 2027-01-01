@@ -663,12 +663,12 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       "also apply 1/wfsRecGain inside leaky integrator (capped at 0.95)")                          \
     X(".comp.fgate.enable", &fgate_enable, FPTYPE_ONOFF, 0,                                        \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
-      "enable live Fisher-information dynamical gate matrix W_k")                                  \
+      "enable live wavefront-sensitivity dynamical gate matrix W_k")                               \
     X(".comp.fgate.mode", &fgate_mode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,   \
       "gate mode: 0=incremental vs F_ref, 1=absolute (F+Lam0)^-1 F, 2=auto handoff")               \
     X(".comp.fgate.blk_enable", &fgate_blk_enable, FPTYPE_ONOFF, 0,                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,                                                      \
-      "use coupled wfsFishBlk matrix (OFF=diagonal-only wfsFishDiag)")                             \
+      "use coupled wfsSensBlk matrix (OFF=diagonal-only wfsSensDiag)")                             \
     X(".comp.fgate.psol", &fgate_psol, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,    \
       "shield EOF PSOL innovation with W_k using delayed mvalPF predictions")                      \
     X(".comp.fgate.sig_source", &fgate_sig_source, FPTYPE_UINT32, 0,                               \
@@ -690,10 +690,10 @@ static MILK_HOT void modal_filter_step(PROCESSINFO *processinfo,
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "minimum eigenvalue floor on W_k [0..0.95]")         \
     X(".comp.fgate.min_period", &fgate_min_period, FPTYPE_UINT32, 0,                               \
       FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN, "min frames between full block W_k solves")          \
-    X(".comp.fgate.infishdiag", fgate_infishdiag, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,      \
-      "optional Fisher diagonal stream (empty = auto aolN_wfsFishDiag)")                           \
-    X(".comp.fgate.infishblk", fgate_infishblk, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
-      "optional Fisher block stream (empty = auto aolN_wfsFishBlk)")                               \
+    X(".comp.fgate.insensdiag", fgate_infishdiag, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,      \
+      "optional modal sensitivity diagonal stream (empty = auto aolN_wfsSensDiag)")                \
+    X(".comp.fgate.insensblk", fgate_infishblk, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT,        \
+      "optional modal sensitivity block stream (empty = auto aolN_wfsSensBlk)")                    \
     X(".comp.fgate.w_min_out", &fgate_out_w_min, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,         \
       "minimum live Fisher gate weight across modes")                                              \
     X(".comp.fgate.w_lo_med", &fgate_out_w_lo_med, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,       \

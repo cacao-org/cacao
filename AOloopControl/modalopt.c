@@ -216,10 +216,12 @@ static uint32_t o_cmodes_rot_m  = 0;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "faint low-SNR memory time [s]") \
     X(".snr_mid", &p_snr_mid, FPTYPE_FLOAT32, 0,                                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "SNR midpoint for memory scale") \
-    X(".eb_enable", &p_eb_enable, FPTYPE_ONOFF, 0,                                                \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "James-Stein radial EB pooling") \
-    X(".eb_bw", &p_eb_bw, FPTYPE_FLOAT32, 0,                                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "radial EB bandwidth sqrt(m+1)") \
+    X(".radial_pool_on", &p_eb_enable, FPTYPE_ONOFF, 0,                                           \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "radial spatial-frequency shrinkage pooling")                                               \
+    X(".radial_pool_bw", &p_eb_bw, FPTYPE_FLOAT32, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "radial pooling bandwidth sqrt(m+1)")                                                       \
     X(".n_free", &p_n_free, FPTYPE_UINT32, 0,                                                     \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "leading unpooled modes")        \
     X(".chg_ratio", &p_chg_ratio, FPTYPE_FLOAT32, 0,                                              \
@@ -1242,7 +1244,7 @@ const MILK_RUNNABLE runnable_AOloopControl_modalopt = {
                      "Asynchronously optimizes per-mode leaky-integrator gains and leaks from "
                      "mfilt PSOL double buffers using Parseval-exact unclamped 2-band "
                      "multi-resolution PSDs, exact discrete plant stability margins, SNR-adaptive "
-                     "faint-star memory, dual change detection, James-Stein radial EB pooling, "
+                     "faint-star memory, dual change detection, radial shrinkage pooling, "
                      "and closed-loop lag-d ringing protection." },
     .srcfile = __FILE__,
     MILK_PARAMS_REF(cacao_modalopt),

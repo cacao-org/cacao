@@ -122,9 +122,9 @@ static float    o_cal_sec     = 0.0f;
     X(".dm_sign", &p_dm_sign, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "optical OPD sign of +1 um DM surface (-1 reflective, +1 inverted)")                       \
     X(".proj_ridge", &p_proj_ridge, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
-      "Tikhonov ridge fraction for phase-to-mode projector p2m")                                 \
+      "regularization damping fraction for phase-to-mode projector p2m")                         \
     X(".seg_islands", &p_seg_islands, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
-      "BFS-segment disconnected spider islands in pup_mask bits 2..4 (up to 7 islands)")         \
+      "segment disconnected spider islands in pup_mask bits 2..4 (up to 7 islands)")             \
     X(".gain_cal", &p_gain_cal, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "empirical small-signal Jacobian gain calibration against incmwfs")                        \
     X(".null_islands", &p_null_islands, FPTYPE_ONOFF, 0,                                         \
@@ -135,9 +135,9 @@ static float    o_cal_sec     = 0.0f;
     X(".n_inc_samples", &p_n_inc_samples, FPTYPE_UINT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
       "Monte Carlo random-phase samples for incoherent halo template i_inc")                     \
-    X(".fish_blk_nmode", &p_fish_blk_nmode, FPTYPE_UINT32, 0,                                    \
+    X(".sens_blk_nmode", &p_fish_blk_nmode, FPTYPE_UINT32, 0,                                    \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "leading DM modes saved in flat-WF output Fisher block mode_fish_blk.fits (0=off)")        \
+      "leading DM modes saved in flat-WF modal sensitivity block mode_fish_blk.fits (0=off)")    \
     X(".out.n_fft_f", &o_n_fft_f, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
       "calibrated fine FFT grid size N")                                                         \
     X(".out.n_pup_f", &o_n_pup_f, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \

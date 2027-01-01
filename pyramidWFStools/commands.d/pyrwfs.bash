@@ -512,13 +512,13 @@ pyrwfs.fftcal() {
           'plate_k2:float=0.0:continuous-facesheet membrane stiffness k2 (0=MEMS)' \
           'plate_k4:float=0.0:continuous-facesheet biharmonic bending stiffness k4' \
           'dm_sign:float=-1.0:optical OPD sign of +1 um DM surface (-1 reflective, +1 inverted)' \
-          'proj_ridge:float=1e-4:Tikhonov ridge fraction for phase-to-mode projector p2m' \
-          'seg_islands:bool=1:BFS-segment disconnected spider islands in pup_mask' \
+          'proj_ridge:float=1e-4:regularization damping fraction for phase-to-mode projector p2m' \
+          'seg_islands:bool=1:segment disconnected spider islands in pup_mask' \
           'gain_cal:bool=1:empirical small-signal Jacobian gain calibration against cmwfs' \
           'null_islands:bool=0:oblique island-piston nulling in p2m' \
           'osamp:int=0:optical grid oversampling (0=auto, 1=native, 2=2x)' \
           'n_inc_samples:int=64:Monte Carlo samples for super-Nyquist halo template i_inc' \
-          'fish_blk_nmode:int=128:leading modes in flat-WF Fisher block (0=off)' \
+          'sens_blk_nmode:int=128:leading modes in flat-WF modal sensitivity block (0=off)' \
           'fpsname:str=:optional FPS unit name (default pywfsfftcal-<seq>)' -- "$@"
 
     local _seq=$((++__PYRWFS_SEQ))
@@ -553,7 +553,7 @@ pyrwfs.fftcal() {
         ".null_islands=${_ni_s}"
         ".osamp=${osamp}"
         ".n_inc_samples=${n_inc_samples}"
-        ".fish_blk_nmode=${fish_blk_nmode}"
+        ".sens_blk_nmode=${sens_blk_nmode}"
     )
     if [[ -n "${pup}" ]]; then
         __pyrwfs_short_path _sp "${pup}" _links || { __pyrwfs_cleanup_links _links; return 1; }
@@ -586,15 +586,15 @@ pyrwfs.fft_start() {
           'inwfs:str=:input dark-sub WFS stream (default aol<loop>_imWFS0)' \
           'outcoeff:str=:output modal WFS stream (default aol<loop>_modevalWFS)' \
           'outrecgain:str=:optional live reconstructor modal transfer stream (default aol<loop>_wfsRecGain)' \
-          'outrecvar:str=:optional live Fisher noise variance stream (default aol<loop>_wfsRecVar)' \
-          'outfishdiag:str=:optional unregularized live Fisher diagonal stream (empty=off)' \
-          'outfishblk:str=:optional unregularized Fisher block stream (empty=off)' \
-          'fish_mode:int=0:Fisher mode (0=static flat-WF, 1=async live coarse, 2=async live fine)' \
-          'fish_marginal:bool=1:Schur-complement marginal Fisher (B_perp + S_cal)' \
-          'fish_nmode:int=64:coupled leading modes M_lo for Fisher block stream' \
-          'fish_nthreads:int=4:background threads for async live Fisher (fish_mode=1 or 2)' \
-          'fish_nprobe:int=16:fine-grid radial OG probe modes for m >= fish_nmode (0=off)' \
-          'fish_stride:int=1:min frame stride between async Fisher snapshot submissions' \
+          'outrecvar:str=:optional live modal noise variance stream (default aol<loop>_wfsRecVar)' \
+          'outsensdiag:str=:optional unregularized live modal sensitivity diagonal stream (empty=off)' \
+          'outsensblk:str=:optional unregularized modal sensitivity block stream (empty=off)' \
+          'sens_mode:int=0:sensitivity matrix mode (0=static flat-WF, 1=async live coarse, 2=async live fine)' \
+          'sens_marginal:bool=1:marginal modal sensitivity accounting for unmodeled modes' \
+          'sens_nmode:int=64:coupled leading modes M_lo for sensitivity block stream' \
+          'sens_nthreads:int=4:background threads for async live sensitivity (sens_mode=1 or 2)' \
+          'sens_nprobe:int=16:fine-grid radial OG probe modes for m >= sens_nmode (0=off)' \
+          'sens_stride:int=1:min frame stride between async sensitivity snapshot submissions' \
           'trigger:str=:optional trigger stream (default aol<loop>_imWFS2 if present)' \
           'outphi:str=:optional 2D reconstructed phase stream (default aol<loop>_fft_phi)' \
           'outamp:str=:optional 2D reconstructed beam amplitude stream (default aol<loop>_fft_amp)' \
@@ -635,7 +635,7 @@ pyrwfs.fft_start() {
     (( pub_phi ))       && _pp_s="ON"
     (( pub_amp ))       && _pa_s="ON"
     (( flux_conserve )) && _fc_s="ON"
-    (( fish_marginal )) && _fm_s="ON"
+    (( sens_marginal )) && _fm_s="ON"
 
     local _trig="${trigger}"
     if [[ -z "${_trig}" ]]; then
@@ -658,14 +658,14 @@ pyrwfs.fft_start() {
         ".outcoeff=${_out}"
         ".outrecgain=${_rg}"
         ".outrecvar=${_rv}"
-        ".outfishdiag=${outfishdiag}"
-        ".outfishblk=${outfishblk}"
-        ".fish_mode=${fish_mode}"
-        ".fish_marginal=${_fm_s}"
-        ".fish_nmode=${fish_nmode}"
-        ".fish_nthreads=${fish_nthreads}"
-        ".fish_nprobe=${fish_nprobe}"
-        ".fish_stride=${fish_stride}"
+        ".outsensdiag=${outsensdiag}"
+        ".outsensblk=${outsensblk}"
+        ".sens_mode=${sens_mode}"
+        ".sens_marginal=${_fm_s}"
+        ".sens_nmode=${sens_nmode}"
+        ".sens_nthreads=${sens_nthreads}"
+        ".sens_nprobe=${sens_nprobe}"
+        ".sens_stride=${sens_stride}"
         ".outphi=${_phi}"
         ".outamp=${_amp}"
         ".indm=${_dm}"

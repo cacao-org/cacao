@@ -4,16 +4,18 @@
 
 /**
  * @file    modalwhite.c
- * @brief   Controller-agnostic closed-loop residual whiteness & predictability monitor
+ * @brief   Controller-agnostic closed-loop residual temporal correlation & predictability monitor
  *
  * Subscribes asynchronously to double-buffered modal WFS telemetry (aol<N>_modevalWFS_buff)
  * and optional DM telemetry (aol<N>_modevalDM_buff), accumulating a sliding window of NBwin
  * frames and evaluating:
- *   1. Exact MA(d-1) Bartlett-corrected Ljung-Box whiteness Q_tilde_m for lags k >= ceil(tau)
- *   2. Exact Isserlis/Bartlett cross-mode whiteness Q_xmode on Block 0 and cross-block B0xB1
- *   3. Chronological 2-fold split-half out-of-sample recoverable WFE (Delta WFE_recov, PRF_m)
- *   4. WFS-vs-DM lag >= d cross-correlation r_{wu}(d), Q_{wu}, and W|U recoverable WFE
- *   5. Signed rho(d) ringing / lag / ZPO-ramp diagnostic alert bitmask
+ *   1. Blind-window-normalized post-latency temporal correlation score (lags k >= ceil(tau))
+ *      [Ljung & Box 1978; Bartlett 1946]
+ *   2. Parameter-free cross-mode coupling score on Block 0 and cross-block B0xB1 [Isserlis 1918]
+ *   3. Chronological 2-fold held-out predictable residual WFE (pred_wfe_nm, pred_frac)
+ *   4. WFS-vs-DM lag >= d cross-correlation (wfs_dm_corr), leakage score (wfs_dm_leak), and
+ *      DM-predictable WFE (dm_pred_wfe_nm)
+ *   5. Signed lag-d autocorrelation ringing / lag / zero-point-offset (ZPO) alert bitmask
  */
 
 // MILK_CMAKE_REQUEST_BLAS
@@ -82,52 +84,54 @@ static uint32_t o_alert_flags   = 0;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "loop latency [frames]")         \
     X(".NBwin", &p_nbwin, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "sliding analysis window [frames]")                                                         \
-    X(".K_lags", &p_klags, FPTYPE_UINT32, 0,                                                      \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "Bartlett lag count K")          \
-    X(".P_recov", &p_precov, FPTYPE_UINT32, 0,                                                    \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "OOS AR order (1..16)")          \
+    X(".corr_lags", &p_klags, FPTYPE_UINT32, 0,                                                   \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "post-latency correlation lags evaluated")                                                  \
+    X(".pred_order", &p_precov, FPTYPE_UINT32, 0,                                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "held-out predictor order (1..16)") \
     X(".P_ctrl", &p_pctrl, FPTYPE_UINT32, 0,                                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "controller lookback P")         \
     X(".blocksize", &p_blocksize, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
-      "Block-0 mode count for Q_xmode")                                                           \
-    X(".reglambda", &p_reglambda, FPTYPE_FLOAT32, 0,                                              \
-      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "OOS ridge relative lambda")     \
+      "Block-0 mode count for cross-mode coupling")                                               \
+    X(".reg_damping", &p_reglambda, FPTYPE_FLOAT32, 0,                                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                  \
+      "held-out predictor regularization damping")                                                \
     X(".out.n_samples", &o_n_samples, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                    \
       "active frames in sliding window")                                                          \
-    X(".out.d_ceil", &o_d_ceil, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                          \
-      "effective lag cutoff ceil(latency_fr)")                                                    \
+    X(".out.causal_lag", &o_d_ceil, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                      \
+      "causal lag cutoff ceil(latency_fr)")                                                       \
     X(".out.wfs_rms_nm", &o_wfs_rms_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
       "quadrature modal WFS RMS [nm]")                                                            \
-    X(".out.recov_wfe_nm", &o_recov_wfe_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,             \
-      "OOS lag>=d recoverable WFE [nm]")                                                          \
-    X(".out.recov_var_pct", &o_recov_var_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
-      "OOS lag>=d recoverable variance [%]")                                                      \
-    X(".out.b0_recov_wfe_nm", &o_b0_recov_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
-      "Block-0 OOS recoverable WFE [nm]")                                                         \
-    X(".out.Q_vw_all", &o_Q_vw_all, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "variance-weighted Bartlett Q (all)")                                                       \
-    X(".out.Q_vw_b0", &o_Q_vw_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                       \
-      "variance-weighted Bartlett Q (Block 0)")                                                   \
-    X(".out.Q_lo20", &o_Q_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                         \
-      "variance-weighted Bartlett Q (modes 0..19)")                                               \
-    X(".out.Q_beyond_b0", &o_Q_beyond_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
-      "Zone-2 Bartlett Q beyond floor(tau)+P_ctrl")                                               \
-    X(".out.Q_xmode_b0", &o_Q_xmode_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
-      "Block-0 off-diag Bartlett Q_xmode")                                                        \
-    X(".out.Q_xblk_b01", &o_Q_xblk_b01, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
-      "Cross-block B0xB1 Bartlett Q_xmode")                                                       \
-    X(".out.rho_d_b0", &o_rho_d_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
-      "signed Block-0 variance-weighted rho(d)")                                                  \
-    X(".out.cliff_ratio_b0", &o_cliff_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,               \
-      "MA(d-1) cliff |rho(d-1)| / |rho(d)| (B0)")                                                 \
-    X(".out.rwu_d_lo20", &o_rwu_d_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
-      "signed WFS-DM r_wu(d) on modes 0..19")                                                     \
-    X(".out.Q_wu_lo20", &o_Q_wu_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
-      "Bartlett WFS-DM Q_wu on modes 0..19")                                                      \
-    X(".out.wu_recov_wfe_nm", &o_wu_recov_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
-      "OOS WFS-from-DM recoverable WFE [nm]")                                                     \
+    X(".out.pred_wfe_nm", &o_recov_wfe_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
+      "held-out lag>=d predictable residual WFE [nm]")                                            \
+    X(".out.pred_var_pct", &o_recov_var_pct, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "held-out lag>=d predictable residual variance [%]")                                        \
+    X(".out.b0_pred_wfe_nm", &o_b0_recov_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "Block-0 held-out predictable residual WFE [nm]")                                           \
+    X(".out.tcorr_all", &o_Q_vw_all, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                    \
+      "residual temporal correlation score (all modes, ideal=1.0)")                               \
+    X(".out.tcorr_b0", &o_Q_vw_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                      \
+      "residual temporal correlation score (Block 0, ideal=1.0)")                                 \
+    X(".out.tcorr_lo20", &o_Q_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                     \
+      "residual temporal correlation score (modes 0..19, ideal=1.0)")                             \
+    X(".out.tcorr_longlag_b0", &o_Q_beyond_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,          \
+      "long-lag temporal correlation beyond floor(tau)+P_ctrl (Block 0)")                         \
+    X(".out.xmode_b0", &o_Q_xmode_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
+      "cross-mode coupling score (Block 0 off-diagonal, ideal=1.0)")                              \
+    X(".out.xblk_b01", &o_Q_xblk_b01, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
+      "cross-block coupling score (B0 x B1, ideal=1.0)")                                          \
+    X(".out.acf_lagd_b0", &o_rho_d_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \
+      "signed Block-0 lag-d autocorrelation (>0 lag, <0 ringing)")                                \
+    X(".out.lag_drop_b0", &o_cliff_b0, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \
+      "post-latency autocorrelation drop ratio |rho(d-1)|/|rho(d)| (B0)")                         \
+    X(".out.wfs_dm_corr_lo20", &o_rwu_d_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,           \
+      "signed WFS-DM lag-d correlation on modes 0..19")                                           \
+    X(".out.wfs_dm_leak_lo20", &o_Q_wu_lo20, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "WFS-DM leakage score on modes 0..19 (ideal=1.0)")                                          \
+    X(".out.dm_pred_wfe_nm", &o_wu_recov_nm, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,            \
+      "held-out WFS residual WFE predictable from past DM commands [nm]")                         \
     X(".out.alert_flags", &o_alert_flags, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                \
-      "bitmask: 1=lag 2=ringing 4=xmode 8=ZPO/DM")
+      "bitmask: 1=lag 2=ringing 4=cross-mode 8=WFS-DM/ZPO")
 
 MILK_PARAMS_DEFINE(cacao_modalwhite, FPS_PARAMS_MODALWHITE);
 
@@ -464,17 +468,17 @@ static MILK_HOT errno_t modalwhite_compute(const MILK_RUNNABLE *self)
     // Create output SHM streams
     char  sname[STRINGMAXLEN_IMGNAME];
     IMGID imgQ, imgRhod, imgPrf, imgRecov, imgRwud, imgQwu, imgAcf;
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_Q", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_tcorr", p_loopindex);
     imgQ = stream_connect_create_2Df32(sname, NBmode, 1);
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_rhod", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_acf_lagd", p_loopindex);
     imgRhod = stream_connect_create_2Df32(sname, NBmode, 1);
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_prf", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_pred_frac", p_loopindex);
     imgPrf = stream_connect_create_2Df32(sname, NBmode, 1);
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_recov", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_pred_wfe", p_loopindex);
     imgRecov = stream_connect_create_2Df32(sname, NBmode, 1);
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_rwud", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_wfs_dm_corr", p_loopindex);
     imgRwud = stream_connect_create_2Df32(sname, NBmode, 1);
-    WRITE_IMAGENAME(sname, "aol%lu_mwhite_Qwu", p_loopindex);
+    WRITE_IMAGENAME(sname, "aol%lu_mwhite_wfs_dm_leak", p_loopindex);
     imgQwu = stream_connect_create_2Df32(sname, NBmode, 1);
     WRITE_IMAGENAME(sname, "aol%lu_mwhite_acf", p_loopindex);
     imgAcf = stream_connect_create_2Df32(sname, MWHITE_MAX_LAG, NBmode);
@@ -975,11 +979,11 @@ const MILK_RUNNABLE runnable_AOloopControl_modalwhite = {
     .kind    = MILK_RUNNABLE_FPS,
     .app     = { .fps_name    = "modalwhite",
                  .cmdkey      = "modalwhite",
-                 .description = "closed-loop residual whiteness and predictability monitor",
+                 .description = "closed-loop residual temporal correlation and predictability monitor",
                  .description_long =
-                     "Monitor closed-loop modal WFS and DM buffers for MA(d-1) lag>=ceil(tau) "
-                     "Bartlett whiteness, cross-mode wind coupling, OOS recoverable WFE, and "
-                     "WFS-DM leakage/ZPO ramp diagnostics." },
+                     "Monitor closed-loop modal WFS and DM buffers for post-latency (lag>=ceil(tau)) "
+                     "temporal correlation, cross-mode wind coupling, held-out predictable WFE, and "
+                     "WFS-DM leakage / zero-point-offset (ZPO) ramp diagnostics." },
     .srcfile = __FILE__,
     MILK_PARAMS_REF(cacao_modalwhite),
     .compute = modalwhite_compute,

@@ -136,13 +136,13 @@ static float    o_fish_og_med  = 1.0f;
     X(".outrecgain", p_outrecgain, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,\
       "optional live reconstructor modal transfer stream (e.g. aolN_wfsRecGain)")                \
     X(".outrecvar", p_outrecvar, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
-      "optional live single-frame Fisher noise variance stream (e.g. aolN_wfsRecVar)")           \
-    X(".outfishdiag", p_outfishdiag, FPTYPE_STREAMNAME, 0,                                       \
+      "optional live single-frame modal noise variance stream (e.g. aolN_wfsRecVar)")            \
+    X(".outsensdiag", p_outfishdiag, FPTYPE_STREAMNAME, 0,                                       \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "optional unregularized live modal Fisher diagonal stream (e.g. aolN_wfsFishDiag)")        \
-    X(".outfishblk", p_outfishblk, FPTYPE_STREAMNAME, 0,                                         \
+      "optional unregularized live modal sensitivity diagonal stream (e.g. aolN_wfsSensDiag)")   \
+    X(".outsensblk", p_outfishblk, FPTYPE_STREAMNAME, 0,                                         \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "optional unregularized modal Fisher block stream [fish_nmode^2] (e.g. aolN_wfsFishBlk)")  \
+      "optional unregularized modal sensitivity block stream [sens_nmode^2] (aolN_wfsSensBlk)")  \
     X(".outphi", p_outphi, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "optional 2D reconstructed pupil phase stream [rad]")                                      \
     X(".outamp", p_outamp, FPTYPE_STREAMNAME, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
@@ -268,25 +268,25 @@ static float    o_fish_og_med  = 1.0f;
     X(".spin_us", &p_spin_us, FPTYPE_UINT32, 0,                                                  \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "worker pool inter-frame spin window [us] before sleep (0=immediate sleep)")               \
-    X(".fish_mode", &p_fish_mode, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
-      "Fisher matrix mode: 0=static flat-WF scaled, 1=async live coarse, 2=async live fine")     \
-    X(".fish_marginal", &p_fish_marginal, FPTYPE_ONOFF, 0,                                       \
+    X(".sens_mode", &p_fish_mode, FPTYPE_INT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
+      "modal sensitivity matrix mode: 0=static flat-WF scaled, 1=async live coarse, 2=async live fine") \
+    X(".sens_marginal", &p_fish_marginal, FPTYPE_ONOFF, 0,                                       \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "Schur-complement marginal Fisher (ON=exact marginal via B_perp+S_cal, OFF=conditional)")  \
-    X(".fish_nmode", &p_fish_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
-      "coupled leading modes M_lo for Fisher block stream (default 64, max 256)")                \
-    X(".fish_nthreads", &p_fish_nthreads, FPTYPE_UINT32, 0,                                      \
+      "marginal modal sensitivity accounting for unmodeled modes (ON=exact marginal, OFF=cond)") \
+    X(".sens_nmode", &p_fish_nmode, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,   \
+      "coupled leading modes M_lo for sensitivity block stream (default 64, max 256)")           \
+    X(".sens_nthreads", &p_fish_nthreads, FPTYPE_UINT32, 0,                                      \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "background worker threads for async live Fisher (fish_mode=1 or 2)")                      \
-    X(".fish_base_cpu", &p_fish_base_cpu, FPTYPE_INT32, 0,                                       \
+      "background worker threads for async live sensitivity (sens_mode=1 or 2)")                 \
+    X(".sens_base_cpu", &p_fish_base_cpu, FPTYPE_INT32, 0,                                       \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "base CPU for Fisher worker pinning (-1=auto offset from RTI, -2=none)")                   \
-    X(".fish_nprobe", &p_fish_nprobe, FPTYPE_UINT32, 0,                                          \
+      "base CPU for sensitivity worker pinning (-1=auto offset from RTI, -2=none)")              \
+    X(".sens_nprobe", &p_fish_nprobe, FPTYPE_UINT32, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                                                   \
-      "fine-grid radial optical-gain probe modes for m >= fish_nmode (0=off)")                   \
-    X(".fish_stride", &p_fish_stride, FPTYPE_UINT32, 0,                                          \
+      "fine-grid radial optical-gain probe modes for m >= sens_nmode (0=off)")                   \
+    X(".sens_stride", &p_fish_stride, FPTYPE_UINT32, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
-      "min frame stride between async Fisher snapshot submissions")                              \
+      "min frame stride between async sensitivity snapshot submissions")                         \
     X(".reset", &p_reset, FPTYPE_ONOFF, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_WRITERUN,               \
       "reset hot-start phase memory")                                                            \
     X(".out.nframes", &o_nframes, FPTYPE_UINT64, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,     \
@@ -318,12 +318,12 @@ static float    o_fish_og_med  = 1.0f;
       "median live reconstructor modal transfer H_reg (1.0 when R_mod=0)")                       \
     X(".out.dt_us", &o_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,        \
       "EMA per-frame solve wall time [us]")                                                      \
-    X(".out.fish_updates", &o_fish_updates, FPTYPE_UINT64, 0,                                    \
-      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "completed async live Fisher matrix updates")     \
-    X(".out.fish_dt_us", &o_fish_dt_us, FPTYPE_FLOAT32, 0,                                       \
-      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "EMA async live Fisher wall compute time [us]")   \
-    X(".out.fish_og_med", &o_fish_og_med, FPTYPE_FLOAT32, 0,                                     \
-      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "median live Fisher optical gain vs flat-WF")
+    X(".out.sens_updates", &o_fish_updates, FPTYPE_UINT64, 0,                                    \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "completed async live sensitivity updates")       \
+    X(".out.sens_dt_us", &o_fish_dt_us, FPTYPE_FLOAT32, 0,                                       \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "EMA async live sensitivity wall time [us]")      \
+    X(".out.sens_og_med", &o_fish_og_med, FPTYPE_FLOAT32, 0,                                     \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "median live sensitivity optical gain vs flat-WF")
 
 MILK_PARAMS_DEFINE(pyWFSfft, FPS_PARAMS_PYWFSFFT);
 

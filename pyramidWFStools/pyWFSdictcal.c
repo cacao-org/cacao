@@ -83,7 +83,7 @@ static float    o_build_sec   = 0.0f;
     X(".caldir", p_caldir, FPTYPE_DIRNAME, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,   \
       "pyWFSfftcal calibration directory")                                                       \
     X(".outdir", p_outdir, FPTYPE_DIRNAME, 1, FPFLAG_DEFAULT_INPUT | FPFLAG_PRIMARY_CLI_INPUT,   \
-      "output GRIC warm-start dictionary directory")                                             \
+      "output clustered warm-start dictionary directory")                                        \
     X(".n_petals", &p_n_petals, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
       "synthetic multi-island petal + mild-turb frames (0 = gust-only, e.g. Vis Stage 2)")       \
     X(".n_gusts", &p_n_gusts, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
@@ -93,9 +93,9 @@ static float    o_build_sec   = 0.0f;
     X(".pca_dim", &p_pca_dim, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,          \
       "PCA feature dimensionality (default 64)")                                                 \
     X(".maxcl", &p_maxcl, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
-      "maximum GRIC clusters for Pass-1 index")                                                  \
+      "maximum regime clusters for Pass-1 index")                                                \
     X(".rlim", &p_rlim, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
-      "GRIC cluster radius (<=0: auto 20th-percentile pairwise distance)")                        \
+      "regime cluster radius (<=0: auto 20th-percentile pairwise distance)")                     \
     X(".flux", &p_flux, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "simulated WFS total flux [photons/frame] (>=1e9 disables shot noise)")                    \
     X(".ron", &p_ron, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                \
@@ -117,7 +117,7 @@ static float    o_build_sec   = 0.0f;
     X(".out.n_islands", &o_n_islands, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
       "pupil islands detected in caldir")                                                        \
     X(".out.n_clusters", &o_n_clusters, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                 \
-      "GRIC clusters built")                                                                     \
+      "regime clusters built")                                                                   \
     X(".out.pca_var_exp", &o_pca_var_exp, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,              \
       "fraction of Hellinger feature variance captured by PCA")                                  \
     X(".out.build_sec", &o_build_sec, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \

@@ -130,7 +130,7 @@ static float o_max_step_gain   = 0.0f;
     X(".dt_us", &p_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "override 3D RM time-bin width [us] (<= 0 = read DT_SEC)")                                   \
     X(".lambda_ctrl", &p_lambda_ctrl, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
-      "Tikhonov control-effort penalty on ||C||^2")                                                \
+      "regularization control-effort penalty on ||C||^2")                                          \
     X(".lambda_diff", &p_lambda_diff, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,  \
       "temporal smoothness & zero-tail penalty on ||dC||^2")                                       \
     X(".max_gain", &p_max_gain, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,        \
@@ -172,11 +172,11 @@ static float o_max_step_gain   = 0.0f;
     X(".sstat.bend_beta", &p_sstat_bend_beta, FPTYPE_FLOAT32, 0,                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "flexural dispersion beta [m^2/s] (.sstat.mode=1)") \
     X(".sstat.rim_bc", &p_sstat_rim_bc, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, \
-      "plate PDE rim BC for .sstat.mode=1: 1=free Neumann | 0=clamped Dirichlet")                  \
+      "plate PDE rim BC for .sstat.mode=1: 1=free rim | 0=clamped rim")                            \
     X(".sstat.rad", &p_sstat_rad, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,       \
       "static zonal stencil radius R_s (1..5, default 2 -> 5x5)")                                  \
     X(".sstat.reg", &p_sstat_reg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,      \
-      "optional high-k Tikhonov regularization on S_STAT (0 = exact plate inverse)")               \
+      "optional high-k regularization damping on S_STAT (0 = exact plate inverse)")                \
     X(".out.err_before", &o_err_before, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                  \
       "unshaped tracking error norm vs ideal target")                                              \
     X(".out.err_after", &o_err_after, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT,                    \

@@ -115,7 +115,7 @@ static uint32_t o_pass_id    = 0;
     X(".bias_defoc", &p_bias_defoc, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,    \
       "fallback defocus diversity coefficient [cmd/act^2] for Mode 2A when .biasfits empty")       \
     X(".svdlim", &p_svdlim, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
-      "Tikhonov SVD cutoff for optical PSF-to-DM Jacobian inversion")                              \
+      "regularization SVD cutoff for optical PSF-to-DM Jacobian inversion")                        \
     X(".verbose", &p_verbose, FPTYPE_INT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,            \
       "diagnostic verbosity (0=quiet, 1=summary)")                                                 \
     X(".out.nmodes_fit", &o_nmodes_fit, FPTYPE_UINT32, 0, FPFLAG_DEFAULT_OUTPUT,                   \
