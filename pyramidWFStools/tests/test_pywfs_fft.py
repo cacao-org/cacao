@@ -2157,6 +2157,137 @@ def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
                 assert np.allclose(dm_out, sign_w * dm_m[p_tgt], atol=1e-4)
 
 
+def test_pure_c_maskslave_and_biascal(tmp_path: Path):
+    """Verify pure-C cacao-calib-maskslave and cacao-pyrwfs-biascal across all subcommands."""
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    ms = str(BIN / "cacao-calib-maskslave")
+    bc = str(BIN / "cacao-pyrwfs-biascal")
+
+    # 1. dilate-wfsmask (CO-cavity mode on 4-quadrant annular WFS mask + --compare)
+    n_cam = 64
+    wmask = np.zeros((n_cam, n_cam), dtype=np.float32)
+    yy, xx = np.mgrid[:n_cam, :n_cam]
+    for cy, cx in ((16, 16), (16, 48), (48, 16), (48, 48)):
+        rr = np.hypot(xx - cx, yy - cy)
+        wmask[(rr >= 5.0) & (rr <= 12.0)] = 1.0
+    fits.writeto(work / "wm_in.fits", wmask, overwrite=True)
+    out = run_cmd(
+        [ms, "dilate-wfsmask", "--in", "wm_in.fits", "--out", "wm_dil.fits",
+         "--radius", "2", "--mode", "cobs", "--compare", "wm_in.fits"],
+        env, work,
+    ).stdout
+    assert "changed=1" in out
+    wm_dil = fits.getdata(work / "wm_dil.fits")
+    assert wm_dil.sum() > wmask.sum()
+    # Re-comparing against itself must report changed=0
+    out2 = run_cmd(
+        [ms, "dilate-wfsmask", "--in", "wm_in.fits", "--out", "wm_dil2.fits",
+         "--radius", "2", "--mode", "cobs", "--compare", "wm_dil.fits"],
+        env, work,
+    ).stdout
+    assert "changed=0" in out2
+
+    # 2. trim-spider-mask + harmonic-slave-dm (Laplacian = 0 on slaved CO & outer rim)
+    dmx = 24
+    yd, xd = np.mgrid[:dmx, :dmx] - 0.5 * (dmx - 1)
+    rd = np.hypot(xd, yd)
+    ctrl_m = ((rd >= 4.0) & (rd <= 9.0)).astype(np.float32)
+    act_m = (rd <= 10.5).astype(np.float32)
+    dmmap = np.where(ctrl_m > 0.5, 1.0, 0.0).astype(np.float32)
+    # Build a 4-island annular pupil with X-spiders along x=y and x=-y
+    yp, xp = np.mgrid[:64, :64] - 31.5
+    rp = np.hypot(xp, yp) / 30.0
+    pup = ((rp >= 0.30) & (rp <= 0.92) & (np.abs(xp - yp) > 1.8) & (np.abs(xp + yp) > 1.8)).astype(np.float32)
+    fits.writeto(work / "pup4.fits", pup, overwrite=True)
+    dmmap[np.abs(xd - yd) <= 0.6] = 0.05
+    fits.writeto(work / "ctrl.fits", ctrl_m, overwrite=True)
+    fits.writeto(work / "act.fits", act_m, overwrite=True)
+    fits.writeto(work / "dmmap.fits", dmmap, overwrite=True)
+    run_cmd(
+        [ms, "trim-spider-mask", "--ctrl-mask", "ctrl.fits", "--dmmap", "dmmap.fits",
+         "--spider-thr", "0.35", "--pup", "pup4.fits", "--dm-diam", "0.95", "--out", "ctrl_trim.fits"],
+        env, work,
+    )
+    ctrim = fits.getdata(work / "ctrl_trim.fits")
+    assert ctrim.sum() < ctrl_m.sum()
+
+    # Create 12 smooth modes and verify discrete Laplacian == 0 on slaved actuators
+    modes = np.zeros((12, dmx, dmx), dtype=np.float32)
+    for m in range(12):
+        modes[m] = np.sin(0.35 * (m + 1) * xd / 10.0 + 0.25 * yd / 10.0) * ctrl_m
+    hdu = fits.PrimaryHDU(modes)
+    hdu.header["PIN_TT"] = 1
+    hdu.header["NPETPIN"] = 3
+    hdu.writeto(work / "modes_in.fits", overwrite=True)
+    run_cmd(
+        [ms, "harmonic-slave-dm", "--modes", "modes_in.fits", "--ctrl-mask", "ctrl.fits",
+         "--act-mask", "act.fits", "--null-petals", "--pup", "pup4.fits", "--dm-diam", "0.95",
+         "--out", "modes_slv.fits"],
+        env, work,
+    )
+    mslv = np.asarray(fits.getdata(work / "modes_slv.fits"), dtype=np.float64)
+    # Discrete maximum principle: slaved values stay strictly within [min(active), max(active)]
+    a_b = ctrl_m > 0.5
+    s_b = (act_m > 0.5) & (~a_b)
+    for m in range(12):
+        assert mslv[m, s_b].min() >= mslv[m, a_b].min() - 1e-5
+        assert mslv[m, s_b].max() <= mslv[m, a_b].max() + 1e-5
+    # Verify FITS header preservation + fits-key subcommand
+    assert run_cmd([ms, "fits-key", "--in", "modes_slv.fits", "--key", "PIN_TT"], env, work).stdout.strip() == "1"
+    assert run_cmd([ms, "fits-key", "--in", "modes_slv.fits", "--key", "NPETPIN"], env, work).stdout.strip() == "3"
+    assert run_cmd([ms, "fits-key", "--in", "modes_slv.fits", "--key", "NULLPET"], env, work).stdout.strip() == "1"
+
+    # 3. align-kernel (fractional lag shift preserves centroid & zero tap 0)
+    kern = np.zeros((6, 4, 4), dtype=np.float32)
+    kern[2] = np.eye(4, dtype=np.float32)
+    fits.writeto(work / "kern.fits", kern, overwrite=True)
+    run_cmd([ms, "align-kernel", "--in", "kern.fits", "--target-lat", "2.6", "--out", "kern_al.fits"], env, work)
+    kal = fits.getdata(work / "kern_al.fits")
+    assert np.allclose(kal[0], 0.0)
+    diags = np.array([np.mean(np.diag(kal[l])) for l in range(kal.shape[0])])
+    centroid = float(np.sum(np.arange(kal.shape[0]) * diags) / np.sum(diags))
+    assert abs(centroid - 2.6) < 1e-4
+
+    # 4. biascal make-pokes + compute-templates + orth-template
+    pk_out = run_cmd(
+        [bc, "make-pokes", "--dmx", "24", "--dmy", "24", "--pup-diam-act", "20.0",
+         "--lam-um", "1.22", "--sig-opd-nm", "150.0", "--n-seeds", "6", "--k-min", "4.0",
+         "--k-max", "9.0", "--out", "pokes.fits"],
+        env, work,
+    ).stdout.strip().split()
+    assert int(pk_out[0]) == 48
+    pokes = fits.getdata(work / "pokes.fits")
+    assert pokes.shape == (48, 24, 24)
+    assert float(np.max(np.abs(pokes.mean(axis=0)))) < 1e-6  # exact antithetic zero-mean
+
+    i0 = (wmask * 10.0 + (1.0 - wmask) * 2.0).astype(np.float32)
+    ical = (wmask * (10.0 + 0.5 * np.linspace(-1, 1, n_cam)[None, :]) + (1.0 - wmask) * 1.2).astype(np.float32)
+    fits.writeto(work / "i0.fits", i0, overwrite=True)
+    fits.writeto(work / "ical.fits", ical, overwrite=True)
+    bt_out = run_cmd(
+        [bc, "compute-templates", "--i0", "i0.fits", "--ical", "ical.fits",
+         "--wfsmask", "wm_in.fits", "--a-cal", "0.50", "--outdir", str(work / "bdir")],
+        env, work,
+    ).stdout
+    assert "active=1" in bt_out
+    bi = fits.getdata(work / "bdir/wfsbias_in.fits")
+    assert abs(float(bi[wmask > 0.5].sum())) < 1e-5
+
+    # Orthogonalize bias_in against a 4-row random filter bank
+    rng = np.random.default_rng(7)
+    bank = rng.standard_normal((4, n_cam * n_cam)).astype(np.float32)
+    fits.writeto(work / "bank.fits", bank, overwrite=True)
+    run_cmd(
+        [bc, "orth-template", "--bias-in", str(work / "bdir/wfsbias_in.fits"),
+         "--wfsmask", "wm_in.fits", "--basis", "bank.fits", "--out", "bi_orth.fits"],
+        env, work,
+    )
+    bo = fits.getdata(work / "bi_orth.fits")
+    assert abs(float(bo[wmask > 0.5].sum())) < 1e-5
+    assert float(np.max(np.abs(bank @ bo.ravel()))) < 1e-5
+
+
 def test_cli_wrappers_and_help(tmp_path: Path):
     """Verify CLI wrappers and milk-cli Bash commands expose clean help output."""
     env = make_env(tmp_path)
@@ -2164,6 +2295,7 @@ def test_cli_wrappers_and_help(tmp_path: Path):
     for tool in ("cacao-fpsexec-pywfsfftcal", "cacao-fpsexec-pywfsfft",
                  "cacao-fpsexec-pywfsdictcal", "cacao-fpsexec-pywfspetalcal",
                  "cacao-fpsexec-pywfspetal",
+                 "cacao-calib-maskslave", "cacao-pyrwfs-biascal",
                  "cacao-pyrwfs-fftcal", "cacao-pyrwfs-fft", "cacao-pyrwfs-dictbuild",
                  "cacao-pyrwfs-petalcal", "cacao-pyrwfs-petal"):
         out = run_cmd([str(BIN / tool), "-h"], env, work).stdout

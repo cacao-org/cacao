@@ -31,6 +31,9 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__AVX512F__) || defined(__AVX2__)
+#    include <immintrin.h>
+#endif
 
 #include "milk_runnable.h"
 #include "COREMOD_memory/COREMOD_memory.h"
@@ -279,8 +282,34 @@ static int petal_try_attach_shm(const char *sname, IMGID *out, IMAGE *imgarr, lo
 
 static inline float dot_f32(const float *a, const float *b, size_t n)
 {
+    size_t i = 0;
+#if defined(__AVX512F__)
+    __m512 acc0 = _mm512_setzero_ps();
+    __m512 acc1 = _mm512_setzero_ps();
+    for (; i + 32 <= n; i += 32)
+    {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc0);
+        acc1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16), acc1);
+    }
+    acc0       = _mm512_add_ps(acc0, acc1);
+    double acc = (double) _mm512_reduce_add_ps(acc0);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (; i + 16 <= n; i += 16)
+    {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    float tmp8[8];
+    _mm256_storeu_ps(tmp8, acc0);
+    double acc = (double) tmp8[0] + (double) tmp8[1] + (double) tmp8[2] + (double) tmp8[3] +
+                 (double) tmp8[4] + (double) tmp8[5] + (double) tmp8[6] + (double) tmp8[7];
+#else
     double acc = 0.0;
-    for (size_t i = 0; i < n; i++) acc += (double) a[i] * (double) b[i];
+#endif
+    for (; i < n; i++) acc += (double) a[i] * (double) b[i];
     return (float) acc;
 }
 
