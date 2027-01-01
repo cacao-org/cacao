@@ -64,8 +64,8 @@ static int64_t  p_bin_fac                              = 4;
 static int64_t  p_pca_dim                              = 64;
 static int64_t  p_maxcl                                = 512;
 static double   p_rlim                                 = 0.0; /* <=0: auto 20th percentile */
-static double   p_flux                                 = 20000.0;
-static double   p_ron                                  = 0.8;
+static double   p_flux                                 = 0.0; /* <=0 or >=1e9: noiseless */
+static double   p_ron                                  = 0.0;
 static double   p_petal_max_rad                        = 2.8;
 static double   p_gust_lo_rad                          = 0.5;
 static double   p_gust_hi_rad                          = 2.5;
@@ -97,9 +97,9 @@ static float    o_build_sec   = 0.0f;
     X(".rlim", &p_rlim, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
       "regime cluster radius (<=0: auto 20th-percentile pairwise distance)")                     \
     X(".flux", &p_flux, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,              \
-      "simulated WFS total flux [photons/frame] (>=1e9 disables shot noise)")                    \
+      "optional simulated WFS flux [ph/frame] for synthetic noise (<=0 or >=1e9: noiseless)")   \
     X(".ron", &p_ron, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,                \
-      "simulated WFS readout noise [e-/pixel]")                                                  \
+      "optional simulated WFS readout noise [e-/pixel] when flux enables noise (default 0)")     \
     X(".petal_max_rad", &p_petal_max_rad, FPTYPE_FLOAT64, 0,                                     \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT, "max uniform random island piston [rad]")         \
     X(".gust_lo_rad", &p_gust_lo_rad, FPTYPE_FLOAT64, 0, FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT,\
@@ -770,34 +770,33 @@ static MILK_HOT errno_t pyWFSdictcal_compute(const MILK_RUNNABLE *self)
         pywfs_level_run_prop(&pool, nth_fft, &lv, 0, 1.0f, 0.0f, 0.25f, 0.25f, NULL, NULL);
         pywfs_level_unpack_ihat_2d(&lv, i_cam);
 
-        const size_t npix = (size_t) n_cam * (size_t) n_cam;
-        double       fsum = 0.0;
-        for (size_t i = 0; i < npix; i++)
-        {
-            if (i_cam[i] > 0.0f) fsum += (double) i_cam[i];
-        }
-        float fscale = (fsum > 1e-12 && p_flux > 0.0) ? (float) (p_flux / fsum) : 1.0f;
-        int   do_shot = (p_flux > 0.0 && p_flux < 1e9);
+        const size_t npix    = (size_t) n_cam * (size_t) n_cam;
+        const int    do_shot = (p_flux > 0.0 && p_flux < 1e9);
         if (do_shot)
         {
+            double fsum = 0.0;
+            for (size_t i = 0; i < npix; i++)
+            {
+                if (i_cam[i] > 0.0f) fsum += (double) i_cam[i];
+            }
+            float fscale = (fsum > 1e-12) ? (float) (p_flux / fsum) : 1.0f;
             for (size_t i = 0; i < npix; i++)
             {
                 float v = (i_cam[i] > 0.0f) ? (i_cam[i] * fscale) : 0.0f;
                 v       = dict_rng_poisson(&rng, v);
                 if (p_ron > 0.0) v += (float) (p_ron * dict_rng_norm(&rng));
-                i_cam[i] = (v > 0.0f) ? v : 0.0f;
+                i_cam[i] = v;
             }
         }
         else
         {
             for (size_t i = 0; i < npix; i++)
             {
-                float v  = i_cam[i] * fscale;
-                i_cam[i] = (v > 0.0f) ? v : 0.0f;
+                if (i_cam[i] < 0.0f) i_cam[i] = 0.0f;
             }
         }
 
-        /* 4. Bin bin_fac x bin_fac + flux-normalize + Hellinger sqrt */
+        /* 4. Bin bin_fac x bin_fac (signed sum, clamp after binning) + flux-normalize + Hellinger */
         float *fdst = X_feat + (size_t) f * (size_t) d_in;
         double bsum = 0.0;
         for (int by = 0; by < n_bin; by++)
@@ -811,6 +810,7 @@ static MILK_HOT errno_t pyWFSdictcal_compute(const MILK_RUNNABLE *self)
                                        (size_t) (bx * bin_fac);
                     for (int dx = 0; dx < bin_fac; dx++) s += row[dx];
                 }
+                if (s < 0.0f) s = 0.0f;
                 fdst[by * n_bin + bx] = s;
                 bsum += (double) s;
             }
@@ -995,6 +995,8 @@ static MILK_HOT errno_t pyWFSdictcal_compute(const MILK_RUNNABLE *self)
     clock_gettime(CLOCK_MONOTONIC, &ts1);
     double dt_s = (double) (ts1.tv_sec - ts0.tv_sec) + 1e-9 * (double) (ts1.tv_nsec - ts0.tv_nsec);
 
+    const int is_noiseless = !(p_flux > 0.0 && p_flux < 1e9);
+
     snprintf(path, sizeof(path), "%s/dict_meta.json", p_outdir);
     FILE *mfp = fopen(path, "w");
     if (mfp != NULL)
@@ -1015,14 +1017,15 @@ static MILK_HOT errno_t pyWFSdictcal_compute(const MILK_RUNNABLE *self)
                 "  \"pca_var_explained\": %.5f,\n"
                 "  \"n_pup_c\": %d,\n"
                 "  \"n_islands\": %d,\n"
+                "  \"noiseless\": %s,\n"
                 "  \"flux\": %.1f,\n"
                 "  \"ron\": %.3f,\n"
                 "  \"gric_cluster\": {\"ran\": %s, \"rlim\": %.6f, \"clusters\": %d, \"attempts\": %d},\n"
                 "  \"build_sec\": %.3f\n"
                 "}\n",
                 p_caldir, n_tot, n_pet, n_gust, n_fft, n_cam, osamp, bin_fac, d_in, d_pca, var_exp,
-                n_pup_c, n_isl, p_flux, p_ron, gric_ran ? "true" : "false", gric_rlim, gric_ncl,
-                gric_att, dt_s);
+                n_pup_c, n_isl, is_noiseless ? "true" : "false", p_flux, p_ron,
+                gric_ran ? "true" : "false", gric_rlim, gric_ncl, gric_att, dt_s);
         fclose(mfp);
     }
 

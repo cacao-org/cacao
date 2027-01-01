@@ -1195,6 +1195,10 @@ def test_gric_dict_warmstart_4island(tmp_path: Path):
     assert (dictdir / "dict_phi_c.fits").exists()
     assert (dictdir / "features.bin").exists()
     assert (dictdir / "clusterdat").is_dir()
+    dmeta4 = json.loads((dictdir / "dict_meta.json").read_text(encoding="utf-8"))
+    assert dmeta4["noiseless"] is True
+    assert dmeta4["flux"] == 0.0
+    assert dmeta4["ron"] == 0.0
 
     # 3. Synthesize 20 hard 4-island petal jumps + mild turbulence and test live pyWFSfft FPS
     mask_f = np.asarray(fits.getdata(caldir / "pup_mask_f.fits"), dtype=np.uint8)
@@ -1224,7 +1228,7 @@ def test_gric_dict_warmstart_4island(tmp_path: Path):
         Ew = np.fft.ifft2(np.fft.fft2(E) * mfoc_c)
         I = (Ew.real**2 + Ew.imag**2) * pg_f
         I *= 5e4 / max(float(np.sum(I)), 1e-12)
-        frames[i] = rng.poisson(np.maximum(I, 0.0)).astype(np.float32)
+        frames[i] = (rng.poisson(np.maximum(I, 0.0)) + rng.normal(0.0, 0.8, size=I.shape)).astype(np.float32)
 
     # Compile small live C runner against installed libcacaopyramidWFStools + libgric
     src_c = work / "run_dict_test.c"
@@ -2068,6 +2072,7 @@ def test_generic_k_island_petalcal_and_unwrapper(tmp_path: Path):
             dmeta = json.loads((dictdir6 / "dict_meta.json").read_text(encoding="utf-8"))
             assert dmeta["n_islands"] == 6
             assert dmeta["n_dict"] == 600
+            assert dmeta["noiseless"] is True
             assert (dictdir6 / "features.bin").exists()
             assert (dictdir6 / "clusterdat").is_dir()
 

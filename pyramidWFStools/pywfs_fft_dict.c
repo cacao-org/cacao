@@ -281,6 +281,9 @@ static void pywfs_dict_extract_pca_feat(pywfs_dict_t *dict, const float *Y_fine_
     const int nb   = dict->n_bin;
     const int d_in = dict->d_in;
 
+    /* Sum signed camera pixels inside each bin_fac x bin_fac block FIRST and clamp only after
+     * binning so zero-mean readout noise on dark pixels averages down rather than rectifying
+     * into a positive Hellinger pedestal against the noiseless simulated dictionary. */
     double fsum = 0.0;
     if (bf == 4)
     {
@@ -294,18 +297,11 @@ static void pywfs_dict_extract_pca_feat(pywfs_dict_t *dict, const float *Y_fine_
             for (int bx = 0; bx < nb; bx++)
             {
                 int   x0 = bx * 4;
-                float s  = 0.0f;
-                for (int dx = 0; dx < 4; dx++)
-                {
-                    float v0 = r0[x0 + dx];
-                    float v1 = r1[x0 + dx];
-                    float v2 = r2[x0 + dx];
-                    float v3 = r3[x0 + dx];
-                    if (v0 > 0.0f) s += v0;
-                    if (v1 > 0.0f) s += v1;
-                    if (v2 > 0.0f) s += v2;
-                    if (v3 > 0.0f) s += v3;
-                }
+                float s  = (r0[x0 + 0] + r0[x0 + 1] + r0[x0 + 2] + r0[x0 + 3]) +
+                           (r1[x0 + 0] + r1[x0 + 1] + r1[x0 + 2] + r1[x0 + 3]) +
+                           (r2[x0 + 0] + r2[x0 + 1] + r2[x0 + 2] + r2[x0 + 3]) +
+                           (r3[x0 + 0] + r3[x0 + 1] + r3[x0 + 2] + r3[x0 + 3]);
+                if (s < 0.0f) s = 0.0f;
                 dst[bx] = s;
                 fsum += (double) s;
             }
@@ -324,10 +320,10 @@ static void pywfs_dict_extract_pca_feat(pywfs_dict_t *dict, const float *Y_fine_
                     const float *row = Y_fine_2d + (size_t) (by * bf + dy) * (size_t) N + bx * bf;
                     for (int dx = 0; dx < bf; dx++)
                     {
-                        float v = row[dx];
-                        if (v > 0.0f) s += v;
+                        s += row[dx];
                     }
                 }
+                if (s < 0.0f) s = 0.0f;
                 dst[bx] = s;
                 fsum += (double) s;
             }

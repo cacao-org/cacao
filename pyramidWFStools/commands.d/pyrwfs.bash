@@ -738,8 +738,8 @@ pyrwfs.dictbuild() {
           'pca_dim:int=64:PCA descriptor dimensionality' \
           'maxcl:int=512:max GRIC Pass-1 clusters' \
           'rlim:float=0.0:GRIC clustering radius (<=0: auto 20th percentile)' \
-          'flux:float=20000.0:simulated WFS flux [ph/frame]' \
-          'ron:float=0.8:simulated WFS readout noise [e-/px]' \
+          'flux:float=0.0:optional simulated WFS flux [ph/frame] for noise (<=0: noiseless)' \
+          'ron:float=0.0:optional simulated WFS readout noise [e-/px] when flux > 0' \
           'petal_max_rad:float=2.8:max random island piston [rad]' \
           'gust_lo_rad:float=0.5:min von Karman gust RMS [rad]' \
           'gust_hi_rad:float=2.5:max von Karman gust RMS [rad]' \
