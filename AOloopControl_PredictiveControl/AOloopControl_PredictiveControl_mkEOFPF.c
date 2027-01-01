@@ -866,8 +866,9 @@ static void run_eof_update(PROCESSINFO             *procinfo,
     memset(&stats, 0, sizeof(stats));
     stats.w_eff_b0 = (double) nrows;
 
+    uint32_t lat_vpad  = (cfg->lat_i + 2u > 3u) ? (cfg->lat_i + 2u) : 3u;
     uint32_t t1_vel    = cfg->use_fx ? ((n_valid > 2u) ? (n_valid - 2u) : 0u)
-                                     : ((n_valid > cfg->lat_i + 2u) ? (n_valid - cfg->lat_i - 2u) : 0u);
+                                     : ((n_valid > lat_vpad) ? (n_valid - lat_vpad) : 0u);
     uint32_t nrows_vel = (t1_vel > t0_idx) ? (t1_vel - t0_idx) : 0u;
 
     memset(ws->w_stage, 0, sizeof(float) * (size_t) NBmode * stride);

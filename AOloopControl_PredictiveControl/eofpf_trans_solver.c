@@ -1790,11 +1790,14 @@ static void trans_update_bulk_vel_fallback(const EOFPF_SOLVER_CFG *cfg,
  * Full-Frame Block-Free [Self, Dx, Dy] (+ optional N_lo Core) Solver
  * --------------------------------------------------------------------------- */
 
-/* Multi-rate zero-DC [Self, Dx, Dy] velocity filter solve with James-Stein shrinkage */
+/* Multi-rate zero-DC [Self, Dx, Dy] velocity filter solve with strictly-future
+ * causal target, optional wind-anchored Bayesian prior, and James-Stein shrinkage */
 static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
                                   const EOFPF_WORKSPACE  *ws,
                                   const EOFPF_TRANS_OPS  *tops,
                                   const EOFPF_TRANS_WS   *tws,
+                                  const EOFPF_TRANS_PHYS *tphys,
+                                  double                  n_prior_vel,
                                   const float            *hist_x,
                                   uint32_t                n_valid,
                                   uint32_t                eff_modes,
@@ -1809,11 +1812,11 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
     }
     memset(w_vel_stage_out, 0, sizeof(float) * (size_t) NBmode * stride);
 
-    uint32_t t0_idx = cfg->use_fx ? (cfg->fx_t0 + P - 1u) : (P - 1u);
-    uint32_t t1_vel = cfg->use_fx
-                          ? ((n_valid > 2u) ? (n_valid - 2u) : 0u)
-                          : ((n_valid > cfg->lat_i + 2u) ? (n_valid - cfg->lat_i - 2u) : 0u);
-    uint32_t nrows_v = (t1_vel > t0_idx) ? (t1_vel - t0_idx) : 0u;
+    uint32_t t0_idx   = cfg->use_fx ? (cfg->fx_t0 + P - 1u) : (P - 1u);
+    uint32_t lat_vpad = (cfg->lat_i + 2u > 3u) ? (cfg->lat_i + 2u) : 3u;
+    uint32_t t1_vel   = cfg->use_fx ? ((n_valid > 2u) ? (n_valid - 2u) : 0u)
+                                    : ((n_valid > lat_vpad) ? (n_valid - lat_vpad) : 0u);
+    uint32_t nrows_v  = (t1_vel > t0_idx) ? (t1_vel - t0_idx) : 0u;
     if (nrows_v < 16u)
     {
         return 0.0;
@@ -1832,50 +1835,70 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
     double       hard_vn2  = 1.75 * vel_n2cap;
     double       lam_base  = cfg->reg_init * vel_rmult;
     double       sum_var_v = 0.0;
+    double       np_v      = n_prior_vel;
+    if (np_v > 0.75 * (double) nrows_v)
+    {
+        np_v = 0.75 * (double) nrows_v;
+    }
+    int use_tphys_v = (tphys != NULL && tphys->has_layers && np_v > 0.0);
 
 #pragma omp parallel reduction(+ : sum_var_v)
     {
         double *Xd   = (double *) malloc(sizeof(double) * (size_t) nrows_v * D_d);
         double *yv   = (double *) malloc(sizeof(double) * nrows_v);
         double *Gd   = (double *) malloc(sizeof(double) * dd2);
+        double *Gtot = (double *) malloc(sizeof(double) * dd2);
         double *Ad   = (double *) malloc(sizeof(double) * dd2);
+        double *Gp   = use_tphys_v ? (double *) malloc(sizeof(double) * dd2) : NULL;
         double *rd   = (double *) malloc(sizeof(double) * D_d);
+        double *rtot = (double *) malloc(sizeof(double) * D_d);
+        double *Rp   = use_tphys_v ? (double *) malloc(sizeof(double) * D_d) : NULL;
         double *vd   = (double *) malloc(sizeof(double) * D_d);
         double *Gv   = (double *) malloc(sizeof(double) * D_d);
         double *wpos = (double *) malloc(sizeof(double) * D_d);
 
-        if (Xd && yv && Gd && Ad && rd && vd && Gv && wpos)
+        if (Xd && yv && Gd && Gtot && Ad && rd && rtot && vd && Gv && wpos &&
+            (!use_tphys_v || (Gp && Rp)))
         {
 #pragma omp for schedule(static)
             for (uint32_t m = 0u; m < eff_modes; m++)
             {
-                double y2 = 0.0;
+                double y2   = 0.0;
+                double sm_s = 0.0;
+                double sm_x = 0.0;
+                double sm_y = 0.0;
                 for (uint32_t r = 0u; r < nrows_v; r++)
                 {
                     uint32_t tk = t0_idx + r;
                     double   tc = use_fx ? (double) tk : ((double) tk + lat_fr);
-                    double   vy = eofpf_eval_cr_vel_target(hist_fm, n_valid, NBmode, m, tc);
-                    yv[r]       = vy;
-                    y2         += vy * vy;
+                    double   vy =
+                        eofpf_eval_causal_vel_target(hist_fm, n_valid, NBmode, m, tk, tc, use_fx);
+                    yv[r] = vy;
+                    y2   += vy * vy;
+
+                    size_t o_cur = (size_t) tk * NBmode + m;
+                    sm_s        += (double) hist_x[o_cur];
+                    sm_x        += (double) hist_gx[o_cur];
+                    sm_y        += (double) hist_gy[o_cur];
 
                     /* Window-centered [Self, Gx, Gy]: spans exact zero-DC subspace with unit
                      * ridge norm on in-phase spatial advection -v . grad(a). */
-                    double ms = 0.0;
-                    double mx = 0.0;
-                    double my = 0.0;
+                    double  ms = 0.0;
+                    double  mx = 0.0;
+                    double  my = 0.0;
                     double *xr = &Xd[(size_t) r * D_d];
                     for (uint32_t k = 0u; k < P; k++)
                     {
-                        size_t o0        = (size_t) (tk - k) * NBmode + m;
-                        double xs        = (double) hist_x[o0];
-                        double xx        = (double) hist_gx[o0];
-                        double xy        = (double) hist_gy[o0];
-                        xr[k]            = xs;
-                        xr[P + k]        = xx;
-                        xr[2u * P + k]   = xy;
-                        ms              += xs;
-                        mx              += xx;
-                        my              += xy;
+                        size_t o0      = (size_t) (tk - k) * NBmode + m;
+                        double xs      = (double) hist_x[o0];
+                        double xx      = (double) hist_gx[o0];
+                        double xy      = (double) hist_gy[o0];
+                        xr[k]          = xs;
+                        xr[P + k]      = xx;
+                        xr[2u * P + k] = xy;
+                        ms            += xs;
+                        mx            += xx;
+                        my            += xy;
                     }
                     ms *= inv_p;
                     mx *= inv_p;
@@ -1901,10 +1924,66 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
                 cblas_dgemv(CblasRowMajor, CblasTrans, (int) nrows_v, (int) D_d, 1.0, Xd,
                             (int) D_d, yv, 1, 0.0, rd, 1);
 
+                /* Optional wind-anchored Bayesian velocity prior (DC-free lag-0/1 covs) */
+                int has_prior_m = 0;
+                if (use_tphys_v)
+                {
+                    double inv_n = 1.0 / (double) nrows_v;
+                    double mu_s  = sm_s * inv_n;
+                    double mu_x  = sm_x * inv_n;
+                    double mu_y  = sm_y * inv_n;
+                    double c0_s  = 0.0;
+                    double r1_s  = 0.0;
+                    double c0_x  = 0.0;
+                    double r1_x  = 0.0;
+                    double c0_y  = 0.0;
+                    double r1_y  = 0.0;
+                    for (uint32_t r = 0u; r < nrows_v; r++)
+                    {
+                        uint32_t tk = t0_idx + r;
+                        size_t   o0 = (size_t) tk * NBmode + m;
+                        size_t   o1 = (size_t) (tk - 1u) * NBmode + m;
+                        double   ds = (double) hist_x[o0] - mu_s;
+                        double   dx = (double) hist_gx[o0] - mu_x;
+                        double   dy = (double) hist_gy[o0] - mu_y;
+                        c0_s       += ds * ds;
+                        c0_x       += dx * dx;
+                        c0_y       += dy * dy;
+                        r1_s       += ds * ((double) hist_x[o1] - mu_s);
+                        r1_x       += dx * ((double) hist_gx[o1] - mu_x);
+                        r1_y       += dy * ((double) hist_gy[o1] - mu_y);
+                    }
+                    c0_s *= inv_n;
+                    r1_s *= inv_n;
+                    c0_x *= inv_n;
+                    r1_x *= inv_n;
+                    c0_y *= inv_n;
+                    r1_y *= inv_n;
+                    has_prior_m = eofpf_trans_phys_assemble_vel_mode(
+                        tphys, m, c0_s, r1_s, c0_x, r1_x, c0_y, r1_y, (double) nrows_v, Gp, Rp);
+                }
+
+                if (has_prior_m > 0)
+                {
+                    for (size_t i = 0; i < dd2; i++)
+                    {
+                        Gtot[i] = Gd[i] + np_v * Gp[i];
+                    }
+                    for (uint32_t i = 0u; i < D_d; i++)
+                    {
+                        rtot[i] = rd[i] + np_v * Rp[i];
+                    }
+                }
+                else
+                {
+                    memcpy(Gtot, Gd, sizeof(double) * dd2);
+                    memcpy(rtot, rd, sizeof(double) * D_d);
+                }
+
                 double tr_d = 0.0;
                 for (uint32_t i = 0u; i < D_d; i++)
                 {
-                    tr_d += Gd[(size_t) i * D_d + i];
+                    tr_d += Gtot[(size_t) i * D_d + i];
                 }
                 tr_d /= (double) D_d;
                 if (tr_d <= 1.0e-26)
@@ -1926,14 +2005,14 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
 
                 for (int attempt = 0; attempt < 10; attempt++)
                 {
-                    memcpy(Ad, Gd, sizeof(double) * dd2);
+                    memcpy(Ad, Gtot, sizeof(double) * dd2);
                     for (uint32_t i = 0u; i < D_d; i++)
                     {
-                        double gi = Gd[(size_t) i * D_d + i];
+                        double gi = Gtot[(size_t) i * D_d + i];
                         double di = (gi > diag_floor_v) ? gi : diag_floor_v;
                         Ad[(size_t) i * D_d + i] += lam_v * di;
                     }
-                    memcpy(vd, rd, sizeof(double) * D_d);
+                    memcpy(vd, rtot, sizeof(double) * D_d);
                     if (LAPACKE_dpotrf(LAPACK_ROW_MAJOR, 'L', (lapack_int) D_d, Ad,
                                        (lapack_int) D_d) != 0)
                     {
@@ -1979,19 +2058,36 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
                     continue;
                 }
 
-                /* Exact effective-DOF James-Stein shrinkage (zeroes noise-only modes) */
+                /* Exact empirical-leverage James-Stein shrinkage (zeroes noise-only modes) */
                 double df_eff = (double) (D_d - 3u);
                 if (LAPACKE_dpotri(LAPACK_ROW_MAJOR, 'L', (lapack_int) D_d, Ad,
                                    (lapack_int) D_d) == 0)
                 {
-                    double tr_li = 0.0;
-                    for (uint32_t i = 0u; i < D_d; i++)
+                    if (has_prior_m > 0)
                     {
-                        double gi = Gd[(size_t) i * D_d + i];
-                        double di = (gi > diag_floor_v) ? gi : diag_floor_v;
-                        tr_li    += (lam_ok * di) * Ad[(size_t) i * D_d + i];
+                        double tr_ag = 0.0;
+                        for (uint32_t i = 0u; i < D_d; i++)
+                        {
+                            tr_ag += Ad[(size_t) i * D_d + i] * Gd[(size_t) i * D_d + i];
+                            for (uint32_t j = 0u; j < i; j++)
+                            {
+                                tr_ag +=
+                                    2.0 * Ad[(size_t) i * D_d + j] * Gd[(size_t) i * D_d + j];
+                            }
+                        }
+                        df_eff = tr_ag;
                     }
-                    df_eff = (double) D_d - tr_li;
+                    else
+                    {
+                        double tr_li = 0.0;
+                        for (uint32_t i = 0u; i < D_d; i++)
+                        {
+                            double gi = Gd[(size_t) i * D_d + i];
+                            double di = (gi > diag_floor_v) ? gi : diag_floor_v;
+                            tr_li    += (lam_ok * di) * Ad[(size_t) i * D_d + i];
+                        }
+                        df_eff = (double) D_d - tr_li;
+                    }
                     if (df_eff < 1.0)
                     {
                         df_eff = 1.0;
@@ -2015,12 +2111,24 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
                 {
                     res2 = 0.0;
                 }
+                double vGtotv = vGv;
+                if (has_prior_m > 0)
+                {
+                    cblas_dsymv(CblasRowMajor, CblasLower, (int) D_d, 1.0, Gtot, (int) D_d, vd, 1,
+                                0.0, Gv, 1);
+                    vGtotv = 0.0;
+                    for (uint32_t i = 0u; i < D_d; i++)
+                    {
+                        vGtotv += vd[i] * Gv[i];
+                    }
+                }
                 double dof_den = ((double) nrows_v > df_eff + 1.0)
                                      ? ((double) nrows_v - df_eff)
                                      : 1.0;
                 double sig2_e  = res2 / dof_den;
                 double js_mult = 1.5 + 3.0 / sqrt(df_eff);
-                double alpha_s = (vGv > 1.0e-30) ? (1.0 - js_mult * df_eff * sig2_e / vGv) : 0.0;
+                double alpha_s =
+                    (vGtotv > 1.0e-30) ? (1.0 - js_mult * df_eff * sig2_e / vGtotv) : 0.0;
                 if (alpha_s <= 0.0)
                 {
                     continue;
@@ -2052,8 +2160,12 @@ static double trans_solve_vel_all(const EOFPF_SOLVER_CFG *cfg,
         free(wpos);
         free(Gv);
         free(vd);
+        free(Rp);
+        free(rtot);
         free(rd);
+        free(Gp);
         free(Ad);
+        free(Gtot);
         free(Gd);
         free(yv);
         free(Xd);
@@ -2771,8 +2883,20 @@ int eofpf_trans_solve_all(const EOFPF_SOLVER_CFG *cfg,
     stats_out->last_lam     = (float) lam_m0;
     if (cfg->mr_on && w_vel_stage_out != NULL)
     {
-        stats_out->sum_var_vel = trans_solve_vel_all(cfg, ws, tops, tws, hist_x, n_valid,
-                                                     eff_modes, w_vel_stage_out);
+        double np_vel = 0.0;
+        if (tphys != NULL && tphys->has_layers && cfg->n_prior > 0.0)
+        {
+            if (tphys->has_wl_layers)
+            {
+                np_vel = 0.5 * cfg->n_prior;
+            }
+            else if (n_prior_eff > 0.0)
+            {
+                np_vel = 0.5 * n_prior_eff;
+            }
+        }
+        stats_out->sum_var_vel = trans_solve_vel_all(cfg, ws, tops, tws, tphys, np_vel, hist_x,
+                                                     n_valid, eff_modes, w_vel_stage_out);
     }
     return 1;
 }

@@ -929,9 +929,10 @@ void eofpf_solve_vel_block(const EOFPF_SOLVER_CFG *cfg,
         double  *yrow = &Y_blk[(size_t) r * b];
         for (uint32_t j = 0; j < b; j++)
         {
-            double yv = eofpf_eval_cr_vel_target(hist_fm, n_valid, NBmode, s0 + j, tc);
-            yrow[j]   = yv;
-            b_v2     += yv * yv;
+            double yv =
+                eofpf_eval_causal_vel_target(hist_fm, n_valid, NBmode, s0 + j, tk, tc, use_fx);
+            yrow[j] = yv;
+            b_v2   += yv * yv;
         }
     }
     *sum_var_vel_io += b_v2 / (double) nrows_vel;

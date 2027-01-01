@@ -122,6 +122,9 @@ extern "C"
         float   *c_xx;    /* [n_modes * 2*P] E[Dx(t+tau) Dx(t)] */
         float   *c_xy;    /* [n_modes * 2*P] E[Dx(t+tau) Dy(t)] */
         float   *c_yy;    /* [n_modes * 2*P] E[Dy(t+tau) Dy(t)] */
+        float   *c_vs;    /* [n_modes * P] E[a_dot(t+lat+k)*dt * a(t)] */
+        float   *c_vx;    /* [n_modes * P] E[a_dot(t+lat+k)*dt * Dx(t)] */
+        float   *c_vy;    /* [n_modes * P] E[a_dot(t+lat+k)*dt * Dy(t)] */
         double   vbar_x;
         double   vbar_y;
         double   v_std;
@@ -202,6 +205,17 @@ extern "C"
                                         double                  w_emp,
                                         double                 *G_phys_out,
                                         double                 *R_phys_out);
+    int  eofpf_trans_phys_assemble_vel_mode(const EOFPF_TRANS_PHYS *tp,
+                                            uint32_t                m,
+                                            double                  c0_s,
+                                            double                  r1_s,
+                                            double                  c0_x,
+                                            double                  r1_x,
+                                            double                  c0_y,
+                                            double                  r1_y,
+                                            double                  n_obs,
+                                            double                 *G_vel_out,
+                                            double                 *R_vel_out);
 
     /* ---- eofpf_trans_solver.c: block-free [Self, Dx, Dy] Gram, solver & OOS ---- */
 

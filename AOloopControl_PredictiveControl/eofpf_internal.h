@@ -211,6 +211,61 @@ extern "C"
                eofpf_eval_cr_sample(hist_fm, n_valid, NBmode, m, t_center - 0.5);
     }
 
+    static inline double eofpf_eval_lerp_sample(const float *hist_fm,
+                                                uint32_t     n_valid,
+                                                uint32_t     NBmode,
+                                                uint32_t     m,
+                                                double       t_f)
+    {
+        int64_t n  = (int64_t) n_valid;
+        int64_t i0 = (int64_t) floor(t_f);
+        double  u  = t_f - (double) i0;
+        if (i0 < 0)
+        {
+            i0 = 0;
+            u  = 0.0;
+        }
+        if (i0 >= n)
+        {
+            i0 = n - 1;
+            u  = 0.0;
+        }
+        int64_t i1 = (i0 + 1 < n) ? (i0 + 1) : (n - 1);
+        double  p0 = (double) hist_fm[(size_t) i0 * NBmode + m];
+        double  p1 = (double) hist_fm[(size_t) i1 * NBmode + m];
+        return p0 + u * (p1 - p0);
+    }
+
+    /* Strictly-future causal velocity target for multi-rate training: when !use_fx,
+     * never touches hist_fm[<= tk], eliminating white-noise target-to-regressor leakage
+     * that flips velocity sign on faint stars when lat_fr < 2.5 frames. */
+    static inline double eofpf_eval_causal_vel_target(const float *hist_fm,
+                                                      uint32_t     n_valid,
+                                                      uint32_t     NBmode,
+                                                      uint32_t     m,
+                                                      uint32_t     tk,
+                                                      double       t_center,
+                                                      int          use_fx)
+    {
+        if (use_fx || t_center >= (double) tk + 2.5)
+        {
+            return eofpf_eval_cr_vel_target(hist_fm, n_valid, NBmode, m, t_center);
+        }
+        if (t_center >= (double) tk + 1.5)
+        {
+            return eofpf_eval_lerp_sample(hist_fm, n_valid, NBmode, m, t_center + 0.5) -
+                   eofpf_eval_lerp_sample(hist_fm, n_valid, NBmode, m, t_center - 0.5);
+        }
+        uint32_t i1 = (tk + 1u < n_valid) ? (tk + 1u) : (n_valid - 1u);
+        uint32_t i2 = (tk + 2u < n_valid) ? (tk + 2u) : (n_valid - 1u);
+        uint32_t i3 = (tk + 3u < n_valid) ? (tk + 3u) : (n_valid - 1u);
+        double   d  = t_center - (double) (tk + 1u);
+        double   p1 = (double) hist_fm[(size_t) i1 * NBmode + m];
+        double   p2 = (double) hist_fm[(size_t) i2 * NBmode + m];
+        double   p3 = (double) hist_fm[(size_t) i3 * NBmode + m];
+        return (d - 1.5) * p1 + (2.0 - 2.0 * d) * p2 + (d - 0.5) * p3;
+    }
+
     /* Populate unit-DC geometric-decay ZOH/EWMA ridge prior weights of length P. */
     static inline void eofpf_fill_zoh_prior_weights(uint32_t P, double a_z, double *w_out)
     {
