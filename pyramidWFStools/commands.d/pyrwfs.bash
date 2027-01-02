@@ -692,11 +692,11 @@ pyrwfs.fft_start() {
         ".spin_us=${spin_us}"
     )
 
-    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS="${nthreads}" cacao-fpsexec-pywfsfft -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pywfsfft -n "${_fps}" -loops fpsinit "${_args[@]}" || return 1
     if [[ -n "${_trig}" ]]; then
         milk-fps-set -q "${_fps}.procinfo.triggermode=3" "${_fps}.procinfo.triggersname=${_trig}" || return 1
     fi
-    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS="${nthreads}" cacao-fpsexec-pywfsfft -n "${_fps}" runstart || return 1
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 cacao-fpsexec-pywfsfft -n "${_fps}" runstart || return 1
     declare -F __fpspipe_track_unit >/dev/null 2>&1 && __fpspipe_track_unit "${_fps}"
     printf 'pyrwfs.fft_start: running %s on %s -> %s (caldir=%s)\n' \
         "${_fps}" "${_wfs}" "${_out}" "${caldir}"

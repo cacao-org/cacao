@@ -61,14 +61,15 @@ static float    p_mzpo_gain                                = 1.0f;
 
 static uint32_t p_nthreads      = 4;
 static int32_t  p_base_cpu      = -1; /* >=0 pins threads to [base_cpu..base_cpu+nth-1] */
-static int32_t  p_hotstart_mode     = 3; /* 0=cold TURBO, 1=PSOL DM, 2=EOF-guided, 3=temporal */
+static int32_t  p_hotstart_mode     = 1; /* 0=cold TURBO, 1=PSOL DM, 2=EOF-guided, 3=temporal */
 static int32_t  p_reg_mode          = 1; /* 0=legacy pixel Lap, 1=null-space R_null (auto fallback) */
-static uint32_t p_n_gn_c            = 3;
+static uint32_t p_n_gn_c            = 2;
 static uint32_t p_n_cg_c            = 3;
 static uint32_t p_n_gn_f_cold       = 2;
-static uint32_t p_n_cg_f_cold       = 3;
+static uint32_t p_n_cg_f_cold       = 2;
 static uint32_t p_n_gn_rti          = 1;
 static uint32_t p_n_cg_rti          = 2;
+static int64_t  p_rti_coarse        = 1;
 static uint32_t p_n_gn_c_warm       = 1;
 static uint32_t p_n_gn_f_warm       = 1;
 static uint32_t p_dict_k            = 5;
@@ -83,11 +84,20 @@ static float    p_ws_ema            = 0.0f;
 static float    p_lam_lap_amp       = 30.0f;
 static float    p_lam_l2_amp        = 8.0f;
 static float    p_ron_e             = 0.50f;
-static float    p_gamma             = 0.98f;
+static float    p_gamma             = 0.96f;
 static float    p_gamma_amp         = 0.95f;
 static float    p_lat_fr            = 2.50f;
 static float    p_eof_beta          = 0.50f;
 static float    p_chi2_cold_thr     = 2.5f;
+static float    p_early_chi2        = 0.0f;
+static float    p_early_step        = 0.0f;
+static float    p_coarse_step_tol   = 0.0f;
+static float    p_cg_rel_tol        = 0.0f;
+static uint32_t p_refine_max_gn     = 3;
+static uint32_t p_refine_ncg        = 2;
+static int64_t  p_refine_coarse     = 1;
+static float    p_refine_step_tol   = 0.025f;
+static float    p_refine_chi2_tol   = 1.05f;
 static int64_t  p_pub_phi           = 0;
 static int64_t  p_solve_amp         = 0;
 static int64_t  p_pub_amp           = 0;
@@ -112,6 +122,7 @@ static uint64_t o_nframes      = 0;
 static uint64_t o_n_cold       = 0;
 static uint64_t o_n_dict_hit   = 0;
 static uint64_t o_n_dict_miss  = 0;
+static uint64_t o_n_dict_skip  = 0;
 static float    o_dict_dt_us   = 0.0f;
 static float    o_dict_dist1   = 0.0f;
 static float    o_chi2_pred    = 0.0f;
@@ -121,8 +132,14 @@ static float    o_scint_rms    = 0.0f;
 static float    o_flux_ph      = 0.0f;
 static float    o_coh_sr       = 1.0f;
 static float    o_recgain_med  = 1.0f;
-static float    o_dt_us        = 0.0f;
-static uint64_t o_fish_updates = 0;
+static float    o_dt_us          = 0.0f;
+static float    o_gn_c_avg       = 0.0f;
+static float    o_gn_f_avg       = 0.0f;
+static float    o_cg_f_avg       = 0.0f;
+static float    o_refine_gn_avg  = 0.0f;
+static float    o_refine_dt_us   = 0.0f;
+static uint64_t o_refine_preempt = 0;
+static uint64_t o_fish_updates   = 0;
 static float    o_fish_dt_us   = 0.0f;
 static float    o_fish_og_med  = 1.0f;
 
@@ -190,6 +207,9 @@ static float    o_fish_og_med  = 1.0f;
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine GN iters (hot-start RTI)")\
     X(".n_cg_rti", &p_n_cg_rti, FPTYPE_UINT32, 0,                                                \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "fine CG iters (hot-start RTI)")\
+    X(".rti_coarse", &p_rti_coarse, FPTYPE_ONOFF, 0,                                             \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "run 1 coarse-delta V-cycle before fine RTI (eliminates low-order lag at 0 extra fine FFTs)")\
     X(".n_gn_c_warm", &p_n_gn_c_warm, FPTYPE_UINT32, 0,                                          \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "coarse GN iters for libgric WarmMG (default 1)")                                          \
@@ -240,6 +260,33 @@ static float    o_fish_og_med  = 1.0f;
     X(".chi2_cold_thr", &p_chi2_cold_thr, FPTYPE_FLOAT32, 0,                                     \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "reduced-chi2 threshold triggering Cold TURBO rescue (0=off)")                             \
+    X(".early_chi2", &p_early_chi2, FPTYPE_FLOAT32, 0,                                           \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "dynamic fine GN early-stop reduced-chi2 threshold (0=off, e.g. 1.15)")                    \
+    X(".early_step", &p_early_step, FPTYPE_FLOAT32, 0,                                           \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "dynamic fine GN early-stop max step_rms [rad] (0=off, e.g. 0.35)")                        \
+    X(".coarse_step_tol", &p_coarse_step_tol, FPTYPE_FLOAT32, 0,                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "dynamic coarse GN early-stop max step_rms [rad] (0=off, e.g. 0.15)")                      \
+    X(".cg_rel_tol", &p_cg_rel_tol, FPTYPE_FLOAT32, 0,                                           \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "dynamic inner CG relative preconditioned residual tol (0=off, e.g. 0.08)")                \
+    X(".refine_max_gn", &p_refine_max_gn, FPTYPE_UINT32, 0,                                      \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "max inter-frame Phase-B refinement fine GN iters after handoff (0=off)")                  \
+    X(".refine_ncg", &p_refine_ncg, FPTYPE_UINT32, 0,                                            \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "inner CG iters per Phase-B refinement GN step (default 2)")                               \
+    X(".refine_coarse", &p_refine_coarse, FPTYPE_ONOFF, 0,                                       \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "run coarse-delta V-cycle first in Phase-B refinement when Phase A skipped coarse")        \
+    X(".refine_step_tol", &p_refine_step_tol, FPTYPE_FLOAT32, 0,                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "Phase-B refinement converged stop threshold on step_rms [rad] (default 0.025)")           \
+    X(".refine_chi2_tol", &p_refine_chi2_tol, FPTYPE_FLOAT32, 0,                                 \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "Phase-B refinement converged stop threshold on reduced chi2 (0=off, default 1.05)")       \
     X(".pub_phi", &p_pub_phi, FPTYPE_ONOFF, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "publish 2D outphi stream")     \
     X(".solve_amp", &p_solve_amp, FPTYPE_ONOFF, 0,                                               \
@@ -297,6 +344,8 @@ static float    o_fish_og_med  = 1.0f;
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "libgric dictionary WarmMG hits")                 \
     X(".out.n_dict_miss", &o_n_dict_miss, FPTYPE_UINT64, 0,                                      \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "libgric dictionary OOD/chi2 rejections")         \
+    X(".out.n_dict_skip", &o_n_dict_skip, FPTYPE_UINT64, 0,                                      \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "cold frames bypassing dict via chi2(0) gate")    \
     X(".out.dict_dt_us", &o_dict_dt_us, FPTYPE_FLOAT32, 0,                                       \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "last libgric lookup+CircIDW wall time [us]")     \
     X(".out.dict_dist1", &o_dict_dist1, FPTYPE_FLOAT32, 0,                                       \
@@ -318,6 +367,21 @@ static float    o_fish_og_med  = 1.0f;
       "median live reconstructor modal transfer H_reg (1.0 when R_mod=0)")                       \
     X(".out.dt_us", &o_dt_us, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,        \
       "EMA per-frame solve wall time [us]")                                                      \
+    X(".out.gn_c_avg", &o_gn_c_avg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,  \
+      "EMA actual coarse GN iterations executed per frame")                                      \
+    X(".out.gn_f_avg", &o_gn_f_avg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,  \
+      "EMA actual fine GN iterations executed per frame")                                        \
+    X(".out.cg_f_avg", &o_cg_f_avg, FPTYPE_FLOAT32, 0, FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,  \
+      "EMA actual fine CG iterations executed per frame")                                        \
+    X(".out.refine_gn_avg", &o_refine_gn_avg, FPTYPE_FLOAT32, 0,                                 \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
+      "EMA Phase-B inter-frame refinement GN iters completed per frame")                         \
+    X(".out.refine_dt_us", &o_refine_dt_us, FPTYPE_FLOAT32, 0,                                   \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
+      "EMA Phase-B inter-frame refinement wall time [us]")                                       \
+    X(".out.refine_preempt", &o_refine_preempt, FPTYPE_UINT64, 0,                                \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
+      "count of Phase-B refinements preempted by new WFS frame arrival")                         \
     X(".out.sens_updates", &o_fish_updates, FPTYPE_UINT64, 0,                                    \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "completed async live sensitivity updates")       \
     X(".out.sens_dt_us", &o_fish_dt_us, FPTYPE_FLOAT32, 0,                                       \
@@ -718,6 +782,35 @@ static int pywfs_try_attach_shm(const char *sname, IMGID *out, IMAGE *imgarr, lo
     return (out->ID != -1) ? 1 : 0;
 }
 
+typedef struct
+{
+    const IMAGE       *wfs;
+    uint64_t           wfs_cnt0;
+    const IMAGE       *trig;
+    uint64_t           trig_cnt0;
+    const PROCESSINFO *pi;
+} pywfs_preempt_ctx_t;
+
+static int pywfs_check_new_data_arrived(void *vuser)
+{
+    const pywfs_preempt_ctx_t *pc = (const pywfs_preempt_ctx_t *) vuser;
+    if (pc->pi != NULL && processinfo_exit_requested((PROCESSINFO *) pc->pi))
+    {
+        return 1;
+    }
+    if (pc->wfs != NULL && pc->wfs->md != NULL &&
+        __atomic_load_n(&pc->wfs->md->cnt0, __ATOMIC_ACQUIRE) != pc->wfs_cnt0)
+    {
+        return 1;
+    }
+    if (pc->trig != NULL && pc->trig->md != NULL &&
+        __atomic_load_n(&pc->trig->md->cnt0, __ATOMIC_ACQUIRE) != pc->trig_cnt0)
+    {
+        return 1;
+    }
+    return 0;
+}
+
 static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
 {
     DEBUG_TRACE_FSTART();
@@ -961,6 +1054,7 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     o_n_cold      = 0u;
     o_n_dict_hit  = 0u;
     o_n_dict_miss = 0u;
+    o_n_dict_skip = 0u;
     o_dict_dt_us  = 0.0f;
     o_dict_dist1  = 0.0f;
     o_chi2_pred   = 0.0f;
@@ -969,22 +1063,39 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     o_scint_rms = 0.0f;
     o_flux_ph      = 0.0f;
     o_recgain_med  = 1.0f;
-    o_dt_us        = 0.0f;
-    o_fish_updates = 0u;
-    o_fish_dt_us   = 0.0f;
-    o_fish_og_med  = 1.0f;
+    o_dt_us          = 0.0f;
+    o_gn_c_avg       = 0.0f;
+    o_gn_f_avg       = 0.0f;
+    o_cg_f_avg       = 0.0f;
+    o_refine_gn_avg  = 0.0f;
+    o_refine_dt_us   = 0.0f;
+    o_refine_preempt = 0u;
+    o_fish_updates   = 0u;
+    o_fish_dt_us     = 0.0f;
+    o_fish_og_med    = 1.0f;
 
     struct timespec ts_prev_end  = { 0, 0 };
     int             has_prev_end = 0;
     float           idle_ema_us  = 0.0f;
     int             spin_throttled = 0;
 
+    IMGID img_trig = { .ID = -1 };
     MILK_PROCINFO_INIT(self)
+    if (processinfo != NULL && processinfo->triggerstreamname[0] != '\0' &&
+        strcmp(processinfo->triggerstreamname, p_inwfs) != 0)
+    {
+        (void) pywfs_try_attach_shm(processinfo->triggerstreamname, &img_trig, dcimg, dcnimg);
+    }
     MILK_PROCINFO_LOOPSTART(self)
     {
+        uint64_t wfs_cnt0  = __atomic_load_n(&img_wfs.md->cnt0, __ATOMIC_ACQUIRE);
+        uint64_t trig_cnt0 = (img_trig.ID != -1)
+                                 ? __atomic_load_n(&img_trig.md->cnt0, __ATOMIC_ACQUIRE)
+                                 : 0u;
         if (p_reset)
         {
             ctx.has_prev       = 0;
+            ctx.ref_valid      = 0;
             ctx.alpha_ema      = 0.0f;
             ctx.flux_trans_ema = 1.0f;
             ctx.ring_cnt       = 0u;
@@ -1085,6 +1196,7 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         scfg.n_cg_f_cold         = (int) p_n_cg_f_cold;
         scfg.n_gn_rti            = (int) p_n_gn_rti;
         scfg.n_cg_rti            = (int) p_n_cg_rti;
+        scfg.rti_coarse          = (int) p_rti_coarse;
         scfg.lam_lap             = p_lam_lap;
         scfg.lam_null            = p_lam_null;
         scfg.lam_l2              = p_lam_l2;
@@ -1104,6 +1216,10 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         scfg.n_gn_c_warm         = (int) p_n_gn_c_warm;
         scfg.n_gn_f_warm         = (int) p_n_gn_f_warm;
         scfg.dict_max_dist       = p_dict_max_dist;
+        scfg.early_chi2_thr      = p_early_chi2;
+        scfg.early_step_tol      = p_early_step;
+        scfg.coarse_step_tol     = p_coarse_step_tol;
+        scfg.cg_rel_tol          = p_cg_rel_tol;
 
         struct timespec ts0, ts1;
         clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -1230,6 +1346,48 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             processinfo_update_output_stream(processinfo, img_amp.im, img_wfs.im);
         }
 
+        /* Phase B: continuous inter-frame refinement AFTER control handoff until convergence or
+         * new WFS data arrives (strengthens hot-start phi_prev and post-solve residual at zero
+         * added control latency). */
+        if (p_refine_max_gn > 0u)
+        {
+            pywfs_preempt_ctx_t pctx;
+            pctx.wfs       = img_wfs.im;
+            pctx.wfs_cnt0  = wfs_cnt0;
+            pctx.trig      = (img_trig.ID != -1) ? img_trig.im : NULL;
+            pctx.trig_cnt0 = trig_cnt0;
+            pctx.pi        = processinfo;
+
+            pywfs_refine_cfg_t rcfg;
+            rcfg.max_gn    = (int) p_refine_max_gn;
+            rcfg.n_cg      = (int) p_refine_ncg;
+            rcfg.do_coarse = (int) p_refine_coarse;
+            rcfg.n_cg_c    = (int) p_refine_ncg;
+            rcfg.step_tol  = p_refine_step_tol;
+            rcfg.chi2_tol  = p_refine_chi2_tol;
+            rcfg.stop_fn   = pywfs_check_new_data_arrived;
+            rcfg.stop_user = &pctx;
+
+            struct timespec tr0, tr1;
+            clock_gettime(CLOCK_MONOTONIC, &tr0);
+            pywfs_refine_stats_t rstats;
+            pywfs_fft_refine_frame(&ctx, wfs_copy, &scfg, &rcfg, &rstats);
+            clock_gettime(CLOCK_MONOTONIC, &tr1);
+            ts_prev_end = tr1;
+            float rdt_us = (float) (((double) (tr1.tv_sec - tr0.tv_sec) * 1e6) +
+                                    ((double) (tr1.tv_nsec - tr0.tv_nsec) * 1e-3));
+            o_refine_gn_avg = (o_nframes == 0u)
+                                  ? (float) rstats.gn_done
+                                  : (0.95f * o_refine_gn_avg + 0.05f * (float) rstats.gn_done);
+            o_refine_dt_us  = (o_nframes == 0u)
+                                  ? rdt_us
+                                  : (0.95f * o_refine_dt_us + 0.05f * rdt_us);
+            if (rstats.preempted)
+            {
+                o_refine_preempt++;
+            }
+        }
+
         /* Optional 2D signed normalized monochromatic WFS residual (runs AFTER modevalWFS!) */
         if (p_pub_res && img_res.ID != -1 && res_2d != NULL)
         {
@@ -1255,9 +1413,13 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                 {
                     o_n_dict_hit++;
                 }
-                else
+                else if (stats.dict_queried)
                 {
                     o_n_dict_miss++;
+                }
+                else
+                {
+                    o_n_dict_skip++;
                 }
                 if (stats.dict_dt_us > 0.0f)
                 {
@@ -1283,6 +1445,12 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
                                           : (0.95f * o_coh_sr + 0.05f * stats.coh_sr);
         o_recgain_med = stats.recgain_med;
         o_dt_us       = (o_nframes == 1u) ? dt_us : (0.95f * o_dt_us + 0.05f * dt_us);
+        o_gn_c_avg    = (o_nframes == 1u) ? (float) stats.gn_c_done
+                                          : (0.95f * o_gn_c_avg + 0.05f * (float) stats.gn_c_done);
+        o_gn_f_avg    = (o_nframes == 1u) ? (float) stats.gn_f_done
+                                          : (0.95f * o_gn_f_avg + 0.05f * (float) stats.gn_f_done);
+        o_cg_f_avg    = (o_nframes == 1u) ? (float) stats.cg_f_done
+                                          : (0.95f * o_cg_f_avg + 0.05f * (float) stats.cg_f_done);
 
         if (processinfo != NULL && (o_nframes % 50u) == 1u)
         {

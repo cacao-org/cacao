@@ -1560,7 +1560,11 @@ static void pywfs_rnull_solve_avx512_2d(
     const int   nc       = lv->n_chunks;
     float       alpha    = (alpha_io != NULL && use_alpha && lv->has_i_inc) ? *alpha_io : 0.0f;
 
-    lv->ep_use_chi = solve_amp ? 1 : 0;
+    lv->ep_use_chi     = solve_amp ? 1 : 0;
+    lv->last_gn_done   = 0;
+    lv->last_cg_done   = 0;
+    lv->last_step_rms  = 0.0f;
+    lv->last_preempted = 0;
 
     if (reuse_first_fwd != 2)
     {
@@ -1594,12 +1598,21 @@ static void pywfs_rnull_solve_avx512_2d(
         (n_gn > 1 && lam_mod == NULL && rn->r_ones != NULL && rn->r_phi != NULL && rn->r_d != NULL)
             ? 1
             : 0;
-    int has_r_phi = 0;
+    int   has_r_phi       = 0;
+    int   early_fwd_done  = 0;
+    int   have_chi2_final = 0;
+    float chi2_cached     = 0.0f;
 
     for (int it = 0; it < n_gn; it++)
     {
+        if (lv->stop_fn != NULL && lv->stop_fn(lv->stop_user))
+        {
+            lv->last_preempted = 1;
+            break;
+        }
         int do_amp      = (solve_amp && !(skip_amp_iter0 && it == 0));
-        int need_fwd    = (it > 0 || !reuse_first_fwd);
+        int need_fwd    = early_fwd_done ? 0 : (it > 0 || !reuse_first_fwd);
+        early_fwd_done  = 0;
         int need_ialpha = (use_alpha && fit_alpha_inner && lv->has_i_inc);
         int can_fuse_fg = (need_fwd && !need_ialpha);
 
@@ -1676,12 +1689,14 @@ static void pywfs_rnull_solve_avx512_2d(
         ca.gather_v    = (n_cg > 0) ? 1 : 0;
         pywfs_pool_run(pool, nth_fft, pywfs_rn_grad_cg_init_task, &ca);
         for (int p = n_pup; p < npp; p++) rn->v_comp[p] = 0.0f;
-        double rz_old = 0.0;
+        double rz_old  = 0.0;
         for (int t = 0; t < nth_fft; t++) rz_old += pool->reduce_buf[t][0];
+        double rz_init = rz_old;
 
         for (int cg = 0; cg < n_cg; cg++)
         {
             if (rz_old < 1e-20) break;
+            lv->last_cg_done++;
 
             pywfs_level_run_fused5_2d_amp(pool, nth_fft, lv, 1, flux, alpha, ron2, floor_ph,
                                           lv->p_2d, do_amp ? lv->pc_2d : NULL, lv->Ap_2d,
@@ -1701,6 +1716,12 @@ static void pywfs_rnull_solve_avx512_2d(
             double rz_new = 0.0;
             for (int t = 0; t < nth_fft; t++) rz_new += pool->reduce_buf[t][0];
             if (rz_new < 1e-20) break;
+            if (lv->cg_rel_tol2 > 0.0f && rz_new <= (double) lv->cg_rel_tol2 * rz_init) break;
+            if (cg + 1 < n_cg && lv->stop_fn != NULL && lv->stop_fn(lv->stop_user))
+            {
+                lv->last_preempted = 1;
+                break;
+            }
 
             if (cg + 1 < n_cg)
             {
@@ -1755,6 +1776,8 @@ static void pywfs_rnull_solve_avx512_2d(
         {
             has_r_phi = rphi_valid;
         }
+        lv->last_gn_done  = it + 1;
+        lv->last_step_rms = step_rms;
 
         if (do_amp)
         {
@@ -1789,17 +1812,53 @@ static void pywfs_rnull_solve_avx512_2d(
                 _mm512_store_ps(lv->chi_2d + off, _mm512_maskz_mov_ps(ma, nc_));
             }
         }
+
+        if (lv->last_preempted)
+        {
+            break;
+        }
+        if (it + 1 < n_gn && !solve_amp && !any_nan && !any_clamped && !any_bad_unw)
+        {
+            if (lv->early_chi2_thr <= 0.0f && lv->early_step_tol > 0.0f &&
+                step_rms <= lv->early_step_tol)
+            {
+                break;
+            }
+            if (lv->early_chi2_thr > 0.0f &&
+                (lv->early_step_tol <= 0.0f || step_rms <= lv->early_step_tol))
+            {
+                pywfs_pool_run(pool, nth_fft, pywfs_build_ep_2d_task, lv);
+                pywfs_level_run_prop_ex(pool, nth_fft, lv, 0, 1, flux, alpha, ron2, floor_ph, NULL,
+                                        NULL);
+                float c2_now = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+                if (isfinite(c2_now) && c2_now <= lv->early_chi2_thr)
+                {
+                    chi2_cached     = c2_now;
+                    have_chi2_final = 1;
+                    break;
+                }
+                early_fwd_done = 1;
+            }
+        }
     }
 
     if (chi2_out != NULL)
     {
-        pywfs_pool_run(pool, nth_fft, pywfs_build_ep_2d_task, lv);
-        pywfs_level_run_prop_ex(pool, nth_fft, lv, 0, 1, flux, alpha, ron2, floor_ph, NULL, NULL);
-        if (use_alpha && fit_alpha_inner && lv->has_i_inc)
+        if (have_chi2_final)
         {
-            pywfs_level_update_alpha(lv, flux, ron2, floor_ph, 0.85f, &alpha);
+            *chi2_out = chi2_cached;
         }
-        *chi2_out = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+        else if (!lv->last_preempted)
+        {
+            pywfs_pool_run(pool, nth_fft, pywfs_build_ep_2d_task, lv);
+            pywfs_level_run_prop_ex(pool, nth_fft, lv, 0, 1, flux, alpha, ron2, floor_ph, NULL,
+                                    NULL);
+            if (use_alpha && fit_alpha_inner && lv->has_i_inc)
+            {
+                pywfs_level_update_alpha(lv, flux, ron2, floor_ph, 0.85f, &alpha);
+            }
+            *chi2_out = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+        }
     }
 
     for (int p = 0; p < n_pup; p++) lv->phi[p] = lv->phi_2d[lv->pup_2d_i[p]];
@@ -1854,7 +1913,11 @@ void pywfs_rnull_solve_ex(
     const int   n_pad    = lv->n_pup_pad;
     float       alpha    = (alpha_io != NULL && use_alpha && lv->has_i_inc) ? *alpha_io : 0.0f;
 
-    lv->ep_use_chi = solve_amp ? 1 : 0;
+    lv->ep_use_chi     = solve_amp ? 1 : 0;
+    lv->last_gn_done   = 0;
+    lv->last_cg_done   = 0;
+    lv->last_step_rms  = 0.0f;
+    lv->last_preempted = 0;
 
     float lam_mod_avg = 0.0f;
     if (lam_mod != NULL && rn->n_mode > 0)
@@ -1864,10 +1927,21 @@ void pywfs_rnull_solve_ex(
         lam_mod_avg = (float) (s / (double) (n_pup > 0 ? n_pup : 1));
     }
 
+    int   early_fwd_done  = 0;
+    int   have_chi2_final = 0;
+    float chi2_cached     = 0.0f;
+
     for (int it = 0; it < n_gn; it++)
     {
-        int do_amp = (solve_amp && !(skip_amp_iter0 && it == 0));
-        if (it > 0 || !reuse_first_fwd)
+        if (lv->stop_fn != NULL && lv->stop_fn(lv->stop_user))
+        {
+            lv->last_preempted = 1;
+            break;
+        }
+        int do_amp     = (solve_amp && !(skip_amp_iter0 && it == 0));
+        int need_fwd   = early_fwd_done ? 0 : (it > 0 || !reuse_first_fwd);
+        early_fwd_done = 0;
+        if (need_fwd)
         {
             pywfs_level_build_ep(lv);
             pywfs_level_run_prop(pool, nth_fft, lv, 0, flux, alpha, ron2, floor_ph, NULL, NULL);
@@ -1957,9 +2031,11 @@ void pywfs_rnull_solve_ex(
             if (do_amp) { lv->dc_vec[p] = 0.0f; lv->pc_vec[p] = 0.0f; }
         }
 
+        double rz_init = rz_old;
         for (int cg = 0; cg < n_cg; cg++)
         {
             if (rz_old < 1e-20) break;
+            lv->last_cg_done++;
             pywfs_level_run_prop_amp(pool, nth_fft, lv, 1, 0, flux, alpha, ron2, floor_ph,
                                      lv->p_vec, do_amp ? lv->pc_vec : NULL, NULL, NULL);
             pywfs_level_run_prop_amp(pool, nth_fft, lv, 2, 0, flux, alpha, ron2, floor_ph, NULL,
@@ -2015,6 +2091,12 @@ void pywfs_rnull_solve_ex(
                 }
             }
             if (rz_new < 1e-20) break;
+            if (lv->cg_rel_tol2 > 0.0f && rz_new <= (double) lv->cg_rel_tol2 * rz_init) break;
+            if (cg + 1 < n_cg && lv->stop_fn != NULL && lv->stop_fn(lv->stop_user))
+            {
+                lv->last_preempted = 1;
+                break;
+            }
             float beta = (float) (rz_new / rz_old);
             for (int p = 0; p < n_pup; p++)
             {
@@ -2057,6 +2139,8 @@ void pywfs_rnull_solve_ex(
         for (int p = 0; p < n_pup; p++) lv->phi[p] -= mp;
         pywfs_level_unwrap_compact(lv, lv->phi);
         for (int p = n_pup; p < n_pad; p++) lv->phi[p] = 0.0f;
+        lv->last_gn_done  = it + 1;
+        lv->last_step_rms = step_rms;
 
         if (do_amp)
         {
@@ -2081,17 +2165,50 @@ void pywfs_rnull_solve_ex(
             }
             for (int p = n_pup; p < n_pad; p++) lv->chi[p] = 0.0f;
         }
+        if (lv->last_preempted)
+        {
+            break;
+        }
+        if (it + 1 < n_gn && !solve_amp && step_rms <= 1.5f)
+        {
+            if (lv->early_chi2_thr <= 0.0f && lv->early_step_tol > 0.0f &&
+                step_rms <= lv->early_step_tol)
+            {
+                break;
+            }
+            if (lv->early_chi2_thr > 0.0f &&
+                (lv->early_step_tol <= 0.0f || step_rms <= lv->early_step_tol))
+            {
+                pywfs_level_build_ep(lv);
+                pywfs_level_run_prop(pool, nth_fft, lv, 0, flux, alpha, ron2, floor_ph, NULL, NULL);
+                float c2_now = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+                if (isfinite(c2_now) && c2_now <= lv->early_chi2_thr)
+                {
+                    chi2_cached     = c2_now;
+                    have_chi2_final = 1;
+                    break;
+                }
+                early_fwd_done = 1;
+            }
+        }
     }
 
     if (chi2_out != NULL)
     {
-        pywfs_level_build_ep(lv);
-        pywfs_level_run_prop(pool, nth_fft, lv, 0, flux, alpha, ron2, floor_ph, NULL, NULL);
-        if (use_alpha && fit_alpha_inner && lv->has_i_inc)
+        if (have_chi2_final)
         {
-            pywfs_level_update_alpha(lv, flux, ron2, floor_ph, 0.85f, &alpha);
+            *chi2_out = chi2_cached;
         }
-        *chi2_out = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+        else if (!lv->last_preempted)
+        {
+            pywfs_level_build_ep(lv);
+            pywfs_level_run_prop(pool, nth_fft, lv, 0, flux, alpha, ron2, floor_ph, NULL, NULL);
+            if (use_alpha && fit_alpha_inner && lv->has_i_inc)
+            {
+                pywfs_level_update_alpha(lv, flux, ron2, floor_ph, 0.85f, &alpha);
+            }
+            *chi2_out = pywfs_level_compute_chi2(lv, ron2, floor_ph);
+        }
     }
     if (alpha_io != NULL) *alpha_io = alpha;
 }

@@ -253,6 +253,18 @@ typedef struct
     float  var_floor;  /* symmetric bright-star variance floor (<=0 uses floor_ph) */
     float  var_wscale; /* bright-pixel Hessian weight normalization (default 1.0) */
 
+    /* Dynamic convergence early-stopping, proximal V-cycle & non-blocking preemption controls */
+    int    proximal_reg;   /* 1: omit -lam*(L*phi+l2*phi) from RHS (proximal defect-correction) */
+    float  early_chi2_thr; /* >0: stop outer GN early when post-step reduced chi2 <= thr */
+    float  early_step_tol; /* >0: max step_rms [rad] allowed for outer GN early stop */
+    float  cg_rel_tol2;    /* >0: stop inner CG early when rz_new <= cg_rel_tol2 * rz_init */
+    int  (*stop_fn)(void *user); /* optional non-blocking preemption predicate (!=0 aborts) */
+    void  *stop_user;
+    int    last_gn_done;   /* outer GN iterations actually executed in last solve */
+    int    last_cg_done;   /* inner CG iterations actually executed in last solve */
+    float  last_step_rms;  /* final outer GN step RMS [rad] from last solve */
+    int    last_preempted; /* 1 if stop_fn triggered before completing n_gn */
+
     /* Backend selector: 0 = 16-lane AVX-512 Stockham, 1 = portable single-precision FFTW3F */
     int            use_fftw;
     float         *M_2d_re;     /* [N * N] scaled by 1/N^2 (FFTW3F fallback path) */
@@ -666,6 +678,29 @@ typedef struct
     float   *pf_del_cur;
     float   *delta_c;
     uint64_t ring_cnt;
+
+    /* Saved state from last Phase-A solve for continuous inter-frame Phase-B refinement */
+    int   ref_valid;
+    int   ref_use_rnull;
+    int   ref_used_cold;
+    int   ref_did_coarse;
+    int   ref_coarse_packed;
+    int   ref_has_fresh_fwd;
+    int   ref_has_lam_mod;
+    int   ref_solve_amp;
+    float ref_flux_sol;
+    float ref_flux_c;
+    float ref_bright_sc;
+    float ref_alpha_cur;
+    float ref_lam_null;
+    float ref_lam_l2_rnull;
+    float ref_lam_l2_lap;
+    float ref_lam_c;
+    float ref_ron_c;
+    float ref_fscale_c;
+    float ref_lam_lap_amp;
+    float ref_lam_l2_amp;
+    float ref_chi2_final;
 } pywfs_fft_ctx_t;
 
 void pywfs_ctx_init_prolong_table(pywfs_fft_ctx_t *ctx);
@@ -731,6 +766,7 @@ typedef struct
     int   n_cg_f_cold;
     int   n_gn_rti;
     int   n_cg_rti;
+    int   rti_coarse;     /* 1=run 1 coarse-delta V-cycle before fine RTI (eliminates low-order lag) */
     float lam_lap;
     float lam_null;            /* Null-space Laplacian weight (reg_mode=1, default 0.35) */
     float lam_l2;
@@ -747,17 +783,23 @@ typedef struct
     float chi2_cold_thr;  /* Reduced-chi2 threshold to trigger Cold TURBO fallback */
     int   use_dict;       /* 1=query ctx->dict (libgric) before Cold TURBO */
     int   dict_k;         /* Top-k neighbors for CircIDW reconstruction (default 5) */
-    int   n_gn_c_warm;    /* Coarse GN iters for WarmMG from dict (default 1) */
-    int   n_gn_f_warm;    /* Fine GN iters for WarmMG from dict (default 1) */
-    float dict_max_dist;  /* Optional 1-NN distance OOD rejection cap (0=chi2 gate only) */
+    int   n_gn_c_warm;     /* Coarse GN iters for WarmMG from dict (default 1) */
+    int   n_gn_f_warm;     /* Fine GN iters for WarmMG from dict (default 1) */
+    float dict_max_dist;   /* Optional 1-NN distance OOD rejection cap (0=chi2 gate only) */
+    /* Dynamic convergence early-stopping thresholds (0 = fixed iteration counts) */
+    float early_chi2_thr;  /* Fine outer GN early-stop reduced-chi2 ceiling (0=off, e.g. 1.15) */
+    float early_step_tol;  /* Fine outer GN early-stop max step_rms [rad] (0=off, e.g. 0.35) */
+    float coarse_step_tol; /* Coarse outer GN early-stop max step_rms [rad] (0=off, e.g. 0.15) */
+    float cg_rel_tol;      /* Inner CG relative preconditioned residual tol (0=off, e.g. 0.08) */
 } pywfs_solve_cfg_t;
 
 typedef struct
 {
     int   used_cold;
-    int   used_dict;   /* 1 if libgric dictionary warm-start won coarse-chi2 gate */
-    float dict_dist1;  /* 1-NN distance from libgric query (0 if not queried) */
-    float dict_dt_us;  /* Wall time of feature extraction + libgric query + CircIDW [us] */
+    int   used_dict;    /* 1 if libgric dictionary warm-start won coarse-chi2 gate */
+    int   dict_queried; /* 1 if libgric query was actually executed (0 if bypassed by entry gate) */
+    float dict_dist1;   /* 1-NN distance from libgric query (0 if not queried) */
+    float dict_dt_us;   /* Wall time of feature extraction + libgric query + CircIDW [us] */
     float chi2_pred;
     float chi2_final;
     float rms_rad;
@@ -765,7 +807,31 @@ typedef struct
     float flux_ph;
     float coh_sr;      /* 1 - alpha: estimated high-freq coherent Strehl / halo OG */
     float recgain_med; /* Median live modal transfer H_reg[m] (1.0 when R_mod=0) */
+    int   gn_c_done;   /* Actual coarse outer GN iterations executed */
+    int   gn_f_done;   /* Actual fine outer GN iterations executed */
+    int   cg_f_done;   /* Actual fine inner CG iterations executed */
 } pywfs_solve_stats_t;
+
+typedef struct
+{
+    int   max_gn;       /* Max extra fine GN polish iterations in Phase B (0=disabled) */
+    int   n_cg;         /* Inner CG iters per Phase-B fine GN step (<=0: default 2) */
+    int   do_coarse;    /* 1=run 1 coarse-delta V-cycle first when Phase A skipped coarse */
+    int   n_cg_c;       /* Inner CG iters for coarse-delta V-cycle (<=0: default 2) */
+    float step_tol;     /* Converged stop threshold on fine step_rms [rad] (<=0: 0.02) */
+    float chi2_tol;     /* Optional converged stop threshold on reduced chi2 (0=off) */
+    int (*stop_fn)(void *user); /* Non-blocking new-data / exit preemption check */
+    void *stop_user;
+} pywfs_refine_cfg_t;
+
+typedef struct
+{
+    int   gn_done;      /* Extra fine GN iterations completed in Phase B */
+    int   coarse_done;  /* 1 if coarse-delta V-cycle completed */
+    int   preempted;    /* 1 if interrupted by new data arrival */
+    float chi2_after;   /* Final reduced chi2 after refinement (0 if not evaluated) */
+    float last_step_rms;/* Final fine GN step RMS [rad] in Phase B */
+} pywfs_refine_stats_t;
 
 void pywfs_fft_solve_frame_ex(
     pywfs_fft_ctx_t         *ctx,
@@ -792,6 +858,13 @@ static inline void pywfs_fft_solve_frame(
     pywfs_fft_solve_frame_ex(ctx, Y_fine_2d, dm_modes_cur, pf_modes_cur, pf_stat_cur, cfg,
                              out_mval_wfs, NULL, NULL, stats_out);
 }
+
+void pywfs_fft_refine_frame(
+    pywfs_fft_ctx_t          *ctx,
+    const float              *Y_fine_2d,
+    const pywfs_solve_cfg_t  *scfg,
+    const pywfs_refine_cfg_t *rcfg,
+    pywfs_refine_stats_t     *rstats_out);
 
 void pywfs_fft_compute_residual_2d(
     pywfs_fft_ctx_t *ctx,
