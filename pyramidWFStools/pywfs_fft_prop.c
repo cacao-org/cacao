@@ -1847,3 +1847,143 @@ void pywfs_level_unpack_ihat_2d(const pywfs_fft_level_t *lv, float *out_2d)
         }
     }
 }
+
+/* Zero-FFT refresh of I_hat, inv_v, wbuf, wc_re, wc_im from pre-staged unit-flux (Ew, I_coh)
+ * when a new detector frame Y_col arrives (bit-exact parity with forward pass3, ~3-5 us). */
+typedef struct
+{
+    pywfs_fft_level_t *lv;
+    float              flux;
+    float              alpha;
+    float              ron2;
+    float              floor_ph;
+} pywfs_refresh_icoh_arg_t;
+
+static void pywfs_refresh_icoh_task(int tid, int nth, void *varg)
+{
+    const pywfs_refresh_icoh_arg_t *ra     = (const pywfs_refresh_icoh_arg_t *) varg;
+    pywfs_fft_level_t              *lv     = ra->lv;
+    const int                       N      = lv->N;
+    const int                       S      = lv->n_strips;
+    const int                       s0     = (tid * S) / nth;
+    const int                       s1     = ((tid + 1) * S) / nth;
+    const float                     a_inc  = (lv->has_i_inc && ra->alpha > 0.0f) ? ra->alpha : 0.0f;
+    const float                     eff_fl = (lv->var_floor > ra->floor_ph) ? lv->var_floor
+                                                                            : ra->floor_ph;
+    const float                     wsc    = (lv->var_wscale > 0.0f) ? lv->var_wscale : 1.0f;
+    const float                     fc     = ra->flux * (1.0f - a_inc);
+    const float                     fi     = ra->flux * a_inc;
+    const int                       ystep  = (lv->osamp == 2) ? 2 : 1;
+
+#if defined(__AVX512F__)
+    const __m512 vfc   = _mm512_set1_ps(fc);
+    const __m512 vfi   = _mm512_set1_ps(fi);
+    const __m512 vtwo  = _mm512_set1_ps(2.0f);
+    const __m512 vfl   = _mm512_set1_ps(eff_fl);
+    const __m512 vron2 = _mm512_set1_ps(ra->ron2);
+    const __m512 vwsc  = _mm512_set1_ps(wsc);
+    for (int sx = s0; sx < s1; sx++)
+    {
+        const int base  = sx * N * 16;
+        const int nval  = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
+        __mmask16 lmask = (nval == 16) ? (__mmask16) 0xFFFFu : (__mmask16) ((1u << nval) - 1u);
+        for (int y = 0; y < N; y += ystep)
+        {
+            const int off0 = base + y * 16;
+            __m512    ic   = _mm512_load_ps(lv->I_coh + off0);
+            __m512    ih   = _mm512_fmadd_ps(vfc, ic,
+                                             _mm512_mul_ps(vfi, _mm512_load_ps(lv->i_inc_col + off0)));
+            __m512    pg0  = _mm512_load_ps(lv->pg_col + off0);
+            __m512    p2   = _mm512_mul_ps(vtwo, _mm512_mul_ps(vfc, pg0));
+            __m512    iv   = _mm512_maskz_mov_ps(
+                lmask,
+                _mm512_mul_ps(
+                    vwsc, pywfs_avx512_rcp_nr_ps(_mm512_add_ps(_mm512_max_ps(ih, vfl), vron2))));
+            __m512 wb = _mm512_mul_ps(iv, _mm512_sub_ps(ih, _mm512_load_ps(lv->Y_col + off0)));
+            _mm512_store_ps(lv->I_hat + off0, ih);
+            _mm512_store_ps(lv->inv_v + off0, iv);
+            _mm512_store_ps(lv->wbuf + off0, wb);
+            _mm512_store_ps(lv->wc_re + off0, _mm512_mul_ps(p2, _mm512_load_ps(lv->Ew_re + off0)));
+            _mm512_store_ps(lv->wc_im + off0, _mm512_mul_ps(p2, _mm512_load_ps(lv->Ew_im + off0)));
+            if (lv->osamp == 2)
+            {
+                const int off1 = off0 + 16;
+                _mm512_store_ps(lv->I_hat + off1, ih);
+                _mm512_store_ps(lv->inv_v + off1, iv);
+                _mm512_store_ps(lv->wbuf + off1, wb);
+                _mm512_store_ps(lv->wc_re + off1,
+                                _mm512_mul_ps(p2, _mm512_load_ps(lv->Ew_re + off1)));
+                _mm512_store_ps(lv->wc_im + off1,
+                                _mm512_mul_ps(p2, _mm512_load_ps(lv->Ew_im + off1)));
+            }
+        }
+    }
+#else
+    for (int sx = s0; sx < s1; sx++)
+    {
+        const int base = sx * N * 16;
+        const int nval = (sx * 16 + 16 <= N) ? 16 : (N - sx * 16);
+        for (int y = 0; y < N; y += ystep)
+        {
+            const int off0 = base + y * 16;
+            for (int lx = 0; lx < 16; lx++)
+            {
+                const int i0 = off0 + lx;
+                if (lx < nval)
+                {
+                    float ih = fc * lv->I_coh[i0] + fi * lv->i_inc_col[i0];
+                    float p2 = 2.0f * fc * lv->pg_col[i0];
+                    float iv = wsc / (((ih > eff_fl) ? ih : eff_fl) + ra->ron2);
+                    float wb = iv * (ih - lv->Y_col[i0]);
+                    lv->I_hat[i0] = ih;
+                    lv->inv_v[i0] = iv;
+                    lv->wbuf[i0]  = wb;
+                    lv->wc_re[i0] = p2 * lv->Ew_re[i0];
+                    lv->wc_im[i0] = p2 * lv->Ew_im[i0];
+                    if (lv->osamp == 2)
+                    {
+                        const int i1  = i0 + 16;
+                        lv->I_hat[i1] = ih;
+                        lv->inv_v[i1] = iv;
+                        lv->wbuf[i1]  = wb;
+                        lv->wc_re[i1] = p2 * lv->Ew_re[i1];
+                        lv->wc_im[i1] = p2 * lv->Ew_im[i1];
+                    }
+                }
+                else
+                {
+                    lv->I_hat[i0] = 0.0f;
+                    lv->inv_v[i0] = 0.0f;
+                    lv->wbuf[i0]  = 0.0f;
+                    lv->wc_re[i0] = 0.0f;
+                    lv->wc_im[i0] = 0.0f;
+                    if (lv->osamp == 2)
+                    {
+                        const int i1  = i0 + 16;
+                        lv->I_hat[i1] = 0.0f;
+                        lv->inv_v[i1] = 0.0f;
+                        lv->wbuf[i1]  = 0.0f;
+                        lv->wc_re[i1] = 0.0f;
+                        lv->wc_im[i1] = 0.0f;
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+void pywfs_level_refresh_from_icoh(
+    pywfs_fft_pool_t  *pool,
+    int                nth,
+    pywfs_fft_level_t *lv,
+    float              flux,
+    float              alpha,
+    float              ron2,
+    float              floor_ph)
+{
+    int u_nth = (nth > lv->n_strips) ? lv->n_strips : nth;
+    if (u_nth < 1) u_nth = 1;
+    pywfs_refresh_icoh_arg_t ra = { lv, flux, alpha, ron2, floor_ph };
+    pywfs_pool_run(pool, u_nth, pywfs_refresh_icoh_task, &ra);
+}

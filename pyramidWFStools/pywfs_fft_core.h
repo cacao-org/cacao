@@ -680,27 +680,85 @@ typedef struct
     uint64_t ring_cnt;
 
     /* Saved state from last Phase-A solve for continuous inter-frame Phase-B refinement */
-    int   ref_valid;
-    int   ref_use_rnull;
-    int   ref_used_cold;
-    int   ref_did_coarse;
-    int   ref_coarse_packed;
-    int   ref_has_fresh_fwd;
-    int   ref_has_lam_mod;
-    int   ref_solve_amp;
-    float ref_flux_sol;
-    float ref_flux_c;
-    float ref_bright_sc;
-    float ref_alpha_cur;
-    float ref_lam_null;
-    float ref_lam_l2_rnull;
-    float ref_lam_l2_lap;
-    float ref_lam_c;
-    float ref_ron_c;
-    float ref_fscale_c;
-    float ref_lam_lap_amp;
-    float ref_lam_l2_amp;
-    float ref_chi2_final;
+    int    ref_valid;
+    int    ref_use_rnull;
+    int    ref_used_cold;
+    int    ref_did_coarse;
+    int    ref_coarse_packed;
+    int    ref_has_fresh_fwd;
+    int    ref_has_lam_mod;
+    int    ref_solve_amp;
+    int    ref_used_tier2;
+    int    ref_t2_has_coarse_stage;
+    int    ref_t2_has_junc_stage;
+    int    ref_had_dm;
+    int    ref_had_pf;
+    int    ref_had_pfstat;
+    int    ref_want_iv;
+    float  ref_flux_sol;
+    float  ref_flux_c;
+    float  ref_bright_sc;
+    float  ref_i_bar_sol;
+    float  ref_alpha_cur;
+    float  ref_lam_null;
+    float  ref_lam_l2_rnull;
+    float  ref_lam_l2_lap;
+    float  ref_lam_c;
+    float  ref_ron_c;
+    float  ref_fscale_c;
+    float  ref_lam_lap_amp;
+    float  ref_lam_l2_amp;
+    float  ref_chi2_final;
+    float  ref_last_step_rms; /* Last converged GN step RMS [rad] for diagnostics */
+    float  pb_gn_dt_us;       /* Causal EMA wall time [us] of 1 Phase-B fine GN step */
+    float *ref_phi_prev_old;  /* [fine.n_pup_pad] phi_{t-1} for deferred Phase-B Richardson IV */
+
+    /* Tier-1 Phase-B operating-point pre-staging state (allocated lazily on fast_mode >= 1) */
+    int    stage_alloc;
+    int    stage_valid;
+    int    stage_has_fine;
+    int    stage_has_coarse;
+    int    stage_has_junc; /* 0=not staged, 1=junc_eval_out ready, 2=dm_del zero */
+    int    stage_hotstart_mode;
+    int    stage_use_rnull;
+    int    stage_solve_amp;
+    int    stage_had_dm;
+    int    stage_had_pf;
+    int    stage_had_pfstat;
+    int    stage_ws_jacobi;
+    float  stage_gamma;
+    float  stage_gamma_amp;
+    float  stage_ws_ema;
+    float  stage_eof_beta;
+    float  stage_phi_rms;    /* RMS [rad] of stage_phi_pred (0 ns Phase-A linearity gate) */
+    float *stage_dm_del;     /* [n_mode] */
+    float *stage_pf_del;     /* [n_mode] */
+    float *stage_pf_stat;    /* [n_mode] */
+    float *stage_phi_pred;   /* [fine.n_pup_pad] */
+    float *stage_chi_pred;   /* [fine.n_pup_pad] */
+    float *stage_phi_c_pred; /* [coarse.n_pup_pad] */
+    float *stage_c_pred;     /* [n_mode] */
+
+    /* Tier-2 zero-CG exact local-derivative modal inverse state (fast_mode == 2) */
+    int       has_tier2;
+    int       t2_mat_stride; /* Staggered row stride (multiple of 32, avoids pow2 set aliasing) */
+    int       t2_nblk;       /* Coupled marginal H_0^-1 block dim (e.g. 64 or 128) */
+    float    *t2_m2p_f32;    /* [n_mode * t2_mat_stride] FP32 fallback */
+    uint16_t *t2_m2p_f16;    /* [n_mode * t2_mat_stride] row-scaled IEEE FP16 M_m2p */
+    float    *t2_m2p_f16_sc; /* [n_mode] */
+    uint16_t *t2_m2p_bf16;   /* [n_mode * t2_mat_stride] optional BF16 M_m2p */
+    uint16_t *t2_g_bf16;     /* [t2_mat_stride] BF16 scratch gradient */
+    float    *t2_cov_blk;    /* [t2_nblk * t2_nblk] unit-flux marginal H_0^-1 block */
+    float    *t2_nvar;       /* [n_mode] unit-flux marginal diag(H_0^-1) */
+    float    *t2_g_comp;     /* [t2_mat_stride] compact negative gradient -J^T W (I_hat - Y) */
+    float    *t2_g_mod;      /* [n_mode] M_m2p @ (-g_pix) */
+    float    *t2_u_mod;      /* [n_mode] unscaled modal Newton step H_0^-1 @ g_mod */
+    float    *t2_c_tmp;      /* [n_mode] Phase-B converged modal coefficients for s_b update */
+    uint8_t  *t2_mode_bin;   /* [n_mode] radial spatial-frequency bin index in [0..15] */
+    double    t2_bin_num[16];
+    double    t2_bin_den[16];
+    float     t2_bin_s[16];
+    uint64_t  t2_og_cnt;
 } pywfs_fft_ctx_t;
 
 void pywfs_ctx_init_prolong_table(pywfs_fft_ctx_t *ctx);
@@ -708,6 +766,16 @@ void pywfs_ctx_init_lowprec_ex(pywfs_fft_ctx_t *ctx, int gemv_prec);
 void pywfs_ctx_init_lowprec(pywfs_fft_ctx_t *ctx);
 void pywfs_ctx_init_junc_dm(pywfs_fft_ctx_t *ctx, const float *m2p_all_raw);
 void pywfs_ctx_rnull_drop_unused(pywfs_fft_ctx_t *ctx, int gemv_prec);
+int  pywfs_ctx_init_tier2(
+    pywfs_fft_ctx_t *ctx,
+    const float     *m2p_raw,
+    const float     *cmarg_blk,
+    int              nblk,
+    const float     *mnvar_m,
+    const float     *mfish_m,
+    int              gemv_prec);
+void pywfs_ctx_reset_fast(pywfs_fft_ctx_t *ctx);
+void pywfs_ctx_free_fast(pywfs_fft_ctx_t *ctx);
 
 static inline void pywfs_ctx_init_bf16(pywfs_fft_ctx_t *ctx)
 {
@@ -791,25 +859,28 @@ typedef struct
     float early_step_tol;  /* Fine outer GN early-stop max step_rms [rad] (0=off, e.g. 0.35) */
     float coarse_step_tol; /* Coarse outer GN early-stop max step_rms [rad] (0=off, e.g. 0.15) */
     float cg_rel_tol;      /* Inner CG relative preconditioned residual tol (0=off, e.g. 0.08) */
+    int   fast_mode;       /* 0=off, 1=Tier 1 Phase-B pre-stage, 2=Tier 2 zero-CG local-deriv */
 } pywfs_solve_cfg_t;
 
 typedef struct
 {
     int   used_cold;
-    int   used_dict;    /* 1 if libgric dictionary warm-start won coarse-chi2 gate */
-    int   dict_queried; /* 1 if libgric query was actually executed (0 if bypassed by entry gate) */
-    float dict_dist1;   /* 1-NN distance from libgric query (0 if not queried) */
-    float dict_dt_us;   /* Wall time of feature extraction + libgric query + CircIDW [us] */
+    int   used_dict;      /* 1 if libgric dictionary warm-start won coarse-chi2 gate */
+    int   dict_queried;   /* 1 if libgric query was actually executed (0 if bypassed by entry gate) */
+    float dict_dist1;     /* 1-NN distance from libgric query (0 if not queried) */
+    float dict_dt_us;     /* Wall time of feature extraction + libgric query + CircIDW [us] */
     float chi2_pred;
     float chi2_final;
     float rms_rad;
-    float scint_rms;   /* RMS of log-amplitude chi (~0.5 * intensity scintillation RMS) */
+    float scint_rms;      /* RMS of log-amplitude chi (~0.5 * intensity scintillation RMS) */
     float flux_ph;
-    float coh_sr;      /* 1 - alpha: estimated high-freq coherent Strehl / halo OG */
-    float recgain_med; /* Median live modal transfer H_reg[m] (1.0 when R_mod=0) */
-    int   gn_c_done;   /* Actual coarse outer GN iterations executed */
-    int   gn_f_done;   /* Actual fine outer GN iterations executed */
-    int   cg_f_done;   /* Actual fine inner CG iterations executed */
+    float coh_sr;         /* 1 - alpha: estimated high-freq coherent Strehl / halo OG */
+    float recgain_med;    /* Median live modal transfer H_reg[m] (1.0 when R_mod=0) */
+    int   gn_c_done;      /* Actual coarse outer GN iterations executed */
+    int   gn_f_done;      /* Actual fine outer GN iterations executed */
+    int   cg_f_done;      /* Actual fine inner CG iterations executed */
+    int   used_fast_tier; /* 0=standard/cold, 1=Tier 1 pre-stage hit, 2=Tier 2 zero-CG hit */
+    float t2_og_med;      /* Median Tier-2 self-calibrated radial optical-gain factor s_b */
 } pywfs_solve_stats_t;
 
 typedef struct
@@ -819,7 +890,10 @@ typedef struct
     int   do_coarse;    /* 1=run 1 coarse-delta V-cycle first when Phase A skipped coarse */
     int   n_cg_c;       /* Inner CG iters for coarse-delta V-cycle (<=0: default 2) */
     float step_tol;     /* Converged stop threshold on fine step_rms [rad] (<=0: 0.02) */
-    float chi2_tol;     /* Optional converged stop threshold on reduced chi2 (0=off) */
+    float chi2_tol;       /* Optional converged stop threshold on reduced chi2 (0=off) */
+    int   prestage;       /* 1=pre-stage frame t+1 operating point at end of Phase B (fast_mode>=1) */
+    int   need_fresh_ihat;/* 1=ensure post-GN I_hat(phi*) is fresh every frame (e.g. outres active) */
+    float max_refine_us;  /* Optional soft wall budget [us] before prestage (0=unlimited) */
     int (*stop_fn)(void *user); /* Non-blocking new-data / exit preemption check */
     void *stop_user;
 } pywfs_refine_cfg_t;
@@ -829,6 +903,7 @@ typedef struct
     int   gn_done;      /* Extra fine GN iterations completed in Phase B */
     int   coarse_done;  /* 1 if coarse-delta V-cycle completed */
     int   preempted;    /* 1 if interrupted by new data arrival */
+    int   prestaged;    /* 1 if frame t+1 operating point was pre-staged for Tier 1/2 */
     float chi2_after;   /* Final reduced chi2 after refinement (0 if not evaluated) */
     float last_step_rms;/* Final fine GN step RMS [rad] in Phase B */
 } pywfs_refine_stats_t;
@@ -865,6 +940,15 @@ void pywfs_fft_refine_frame(
     const pywfs_solve_cfg_t  *scfg,
     const pywfs_refine_cfg_t *rcfg,
     pywfs_refine_stats_t     *rstats_out);
+
+/* Pre-stage frame t+1 operating point (phi_pred, c_pred, junc_eval_out, unit-flux forward fields)
+ * after frame t convergence & optional residual publication. Returns 1 if staged, 0 if skipped or
+ * preempted via stop_fn. */
+int pywfs_fft_prestage_next(
+    pywfs_fft_ctx_t         *ctx,
+    const pywfs_solve_cfg_t *scfg,
+    int (*stop_fn)(void *user),
+    void *stop_user);
 
 void pywfs_fft_compute_residual_2d(
     pywfs_fft_ctx_t *ctx,

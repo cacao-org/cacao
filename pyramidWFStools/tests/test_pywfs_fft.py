@@ -3012,3 +3012,393 @@ int main(int argc, char **argv) {
     assert vals.get("out.cg_f_avg", 0.0) >= 1.0, f"Expected cg_f_avg >= 1.0, got {vals}\n{fps_txt}"
     assert vals.get("out.refine_gn_avg", 0.0) > 0.0, f"Expected Phase-B refine_gn_avg > 0, got {vals}\n{fps_txt}"
     assert vals.get("out.refine_dt_us", 0.0) > 0.0, f"Expected Phase-B refine_dt_us > 0, got {vals}\n{fps_txt}"
+
+
+def test_tier1_prestage_and_tier2_local_derivative(tmp_path):
+    """Verify Tier-1 Phase-B operating-point pre-staging and Tier-2 zero-CG exact local-derivative
+    Phase A on BOTH AVX-512 (3-island N=96) and portable FFTW3F (3-island N=100) paths:
+      1. Tier 1 (fast_mode=1) with rti_coarse=1 AND rti_coarse=0 achieves exact modal parity
+         (rel_diff < 1e-4) vs fast_mode=0 while reporting used_fast_tier == 1, and falls back
+         cleanly (used_fast_tier == 0, exact parity) when lat_fr < 2.0 with moving DM.
+      2. Tier 2 (fast_mode=2) achieves used_fast_tier == 2 with 0 Phase-A CG/GN iterations,
+         tracks multi-frame perturbations accurately, self-calibrates radial optical-gain s_b in
+         Phase B, triggers Cold TURBO shock fallback on large phase jumps, and degrades safely on
+         Phase-B preemption.
+      3. End-to-end MILK FPS run with .fast_mode=2 populates .out.fast_hits and .out.t2_og_med.
+    """
+    env = make_env(tmp_path)
+    work = tmp_path / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    cals = {}
+    for tag, n_fft, seg3 in (("avx96", 96, True), ("fftw100", 100, True)):
+        n_wf, nact, n_mode = n_fft // 2, 16, 24
+        pup_sep = 0.50
+        yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+        c = 0.5 * (n_wf - 1)
+        rr = np.hypot(xx - c, yy - c)
+        pup = ((rr <= 0.44 * n_wf) & (rr >= 0.16 * n_wf)).astype(np.float64)
+        if seg3:
+            th = np.arctan2(yy - c, xx - c)
+            for a0 in (0.0, 2.0 * np.pi / 3.0, -2.0 * np.pi / 3.0):
+                d = np.abs(np.arctan2(np.sin(th - a0), np.cos(th - a0)))
+                pup[rr * np.sin(np.minimum(d, np.pi / 2.0)) < 1.3] = 0.0
+        wfsref = sim_pywfs_exact(pup, np.zeros((n_wf, n_wf)), n_fft, pup_sep, flux=2e5)
+        cm_dm = make_fourier_dm_modes(nact, n_mode)
+        fits.writeto(work / f"pup_{tag}.fits", pup.astype(np.float32), overwrite=True)
+        fits.writeto(work / f"ref_{tag}.fits", wfsref.astype(np.float32), overwrite=True)
+        fits.writeto(work / f"dm_{tag}.fits", cm_dm.astype(np.float32), overwrite=True)
+        caldir = work / f"cal_{tag}"
+        run_cmd(
+            [
+                str(BIN / "cacao-fpsexec-pywfsfftcal"),
+                "-n", f"fcal_t12_{tag}", "exec",
+                f".inwfsref=ref_{tag}.fits",
+                f".indmmodes=dm_{tag}.fits",
+                f".inpup=pup_{tag}.fits",
+                f".outcaldir=cal_{tag}",
+                ".lambda_um=0.85",
+                f".pup_sep={pup_sep}",
+                ".dm_diam=0.92",
+                ".if_coupling=0.15",
+                ".gain_cal=0",
+            ],
+            env,
+            work,
+        )
+        cals[tag] = (caldir, pup, n_fft, n_wf, pup_sep)
+
+    src_c = work / "test_tier12.c"
+    exe_c = work / "test_tier12"
+    src_c.write_text(
+        r"""
+#define _GNU_SOURCE
+#include <fitsio.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "pywfs_fft_core.h"
+
+static float *ld_f32(const char *p, long *nx, long *ny) {
+    fitsfile *f=NULL; int s=0; if (fits_open_file(&f,p,READONLY,&s)) return NULL;
+    int na=0; long sz[4]={1,1,1,1}; fits_get_img_dim(f,&na,&s); fits_get_img_size(f,4,sz,&s);
+    long x=sz[0], y=(na>=2)?sz[1]:1; float *b=malloc((size_t)x*y*4);
+    long fp[4]={1,1,1,1}; int any=0; fits_read_pix(f,TFLOAT,fp,(LONGLONG)x*y,NULL,b,&any,&s); fits_close_file(f,&s);
+    if(nx)*nx=x; if(ny)*ny=y; return b;
+}
+static uint8_t *ld_u8(const char *p) {
+    fitsfile *f=NULL; int s=0; if (fits_open_file(&f,p,READONLY,&s)) return NULL;
+    int na=0; long sz[4]={1,1,1,1}; fits_get_img_dim(f,&na,&s); fits_get_img_size(f,4,sz,&s);
+    size_t n=(size_t)sz[0]*((na>=2)?sz[1]:1); uint8_t *b=malloc(n);
+    long fp[4]={1,1,1,1}; int any=0; fits_read_pix(f,TBYTE,fp,(LONGLONG)n,NULL,b,&any,&s); fits_close_file(f,&s); return b;
+}
+static void load_ctx(const char *cal, pywfs_fft_ctx_t *ctx) {
+    memset(ctx, 0, sizeof(*ctx));
+    char path[512]; long nf=0, nc=0, pg=0, pp=0, pm=0, bx=0, by=0, cmx=0, cmy=0;
+    snprintf(path,512,"%s/pup_amp_f.fits",cal); float *pf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pup_mask_f.fits",cal); uint8_t *mf=ld_u8(path);
+    snprintf(path,512,"%s/mfoc_re_f.fits",cal); float *mr=ld_f32(path,&nf,0);
+    snprintf(path,512,"%s/mfoc_im_f.fits",cal); float *mi=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pg_f.fits",cal); float *pgf=ld_f32(path,&pg,0);
+    snprintf(path,512,"%s/i_inc_f.fits",cal); float *iif=ld_f32(path,0,0);
+    pywfs_level_init_ex(&ctx->fine,(int)nf,(int)pg,pf,mf,mr,mi,pgf,iif);
+    free(pf);free(mf);free(mr);free(mi);free(pgf);free(iif);
+    snprintf(path,512,"%s/pup_amp_c.fits",cal); pf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pup_mask_c.fits",cal); mf=ld_u8(path);
+    snprintf(path,512,"%s/mfoc_re_c.fits",cal); mr=ld_f32(path,&nc,0);
+    snprintf(path,512,"%s/mfoc_im_c.fits",cal); mi=ld_f32(path,0,0);
+    snprintf(path,512,"%s/pg_c.fits",cal); pgf=ld_f32(path,0,0);
+    snprintf(path,512,"%s/i_inc_c.fits",cal); iif=ld_f32(path,0,0);
+    pywfs_level_init(&ctx->coarse,(int)nc,pf,mf,mr,mi,pgf,iif); ctx->has_coarse=1;
+    free(pf);free(mf);free(mr);free(mi);free(pgf);free(iif);
+    snprintf(path,512,"%s/p2m.fits",cal); float *p2mr=ld_f32(path,&pp,&pm);
+    snprintf(path,512,"%s/m2p.fits",cal); float *m2pr=ld_f32(path,0,0);
+    int nm=(int)pm, np=ctx->fine.n_pup, npp=ctx->fine.n_pup_pad;
+    ctx->n_mode=nm; ctx->n_mode_hot=nm;
+    ctx->p2m=pywfs_aligned_calloc((size_t)nm*npp,4);
+    ctx->m2p=pywfs_aligned_calloc((size_t)nm*npp,4);
+    for(int m=0;m<nm;m++){
+        memcpy(ctx->p2m+(size_t)m*npp,p2mr+(size_t)m*np,(size_t)np*4);
+        memcpy(ctx->m2p+(size_t)m*npp,m2pr+(size_t)m*np,(size_t)np*4);
+    }
+    pywfs_ctx_init_junc_dm(ctx, m2pr);
+    pywfs_ctx_init_prolong_table(ctx);
+    pywfs_ctx_init_lowprec(ctx);
+    snprintf(path,512,"%s/b_null.fits",cal); float *br=ld_f32(path,&bx,&by);
+    snprintf(path,512,"%s/q_dm.fits",cal); float *qr=ld_f32(path,0,0);
+    snprintf(path,512,"%s/rnull_diag.fits",cal); float *rd=ld_f32(path,0,0);
+    snprintf(path,512,"%s/mode_nvar.fits",cal); float *mnv=(access(path,R_OK)==0)?ld_f32(path,0,0):NULL;
+    snprintf(path,512,"%s/mode_fish_m.fits",cal); float *mfm=(access(path,R_OK)==0)?ld_f32(path,0,0):NULL;
+    snprintf(path,512,"%s/mode_cov_marg_blk.fits",cal); float *cm=(access(path,R_OK)==0)?ld_f32(path,&cmx,&cmy):NULL;
+    pywfs_ctx_init_rnull(ctx, br, (int)by, qr, rd, NULL, NULL, mnv, 2);
+    int rc_t2 = pywfs_ctx_init_tier2(ctx, m2pr, cm, (int)cmx, mnv, mfm, 1);
+    if (rc_t2 != 0) { fprintf(stderr, "pywfs_ctx_init_tier2 failed\n"); exit(2); }
+    free(p2mr); free(m2pr); free(br); free(qr); free(rd); free(mnv); free(mfm); free(cm);
+    pywfs_pool_init(&ctx->pool, 2, -2);
+    ctx->flux_trans_ema=1.0f;
+    ctx->phi_prev=pywfs_aligned_calloc(npp,4); ctx->chi_prev=pywfs_aligned_calloc(npp,4);
+    ctx->dm_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->pf_ring=pywfs_aligned_calloc((size_t)PYWFS_FFT_RING_LEN*nm,4);
+    ctx->dm_del_cur=pywfs_aligned_calloc(nm,4); ctx->dm_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->pf_del_cur=pywfs_aligned_calloc(nm,4); ctx->pf_del_prev=pywfs_aligned_calloc(nm,4);
+    ctx->delta_c=pywfs_aligned_calloc(nm,4);
+}
+static double vec_rel_diff(const float *a, const float *b, int n) {
+    double num = 0.0, den = 0.0;
+    for (int i=0;i<n;i++) { double d=(double)a[i]-(double)b[i]; num+=d*d; den+=(double)b[i]*(double)b[i]; }
+    return sqrt(num / (den + 1e-12));
+}
+static void synth_from_modes(pywfs_fft_ctx_t *ctx, const float *c, float *Y) {
+    int np = ctx->fine.n_pup, npp = ctx->fine.n_pup_pad, nm = ctx->n_mode;
+    memset(ctx->fine.phi, 0, (size_t)npp * 4);
+    double mean = 0.0;
+    for (int p=0;p<np;p++) {
+        double v = 0.0;
+        for (int m=0;m<nm;m++) v += (double)c[m] * (double)ctx->m2p[(size_t)m*npp + p];
+        ctx->fine.phi[p] = (float)v; mean += v;
+    }
+    mean /= (double)np;
+    for (int p=0;p<np;p++) ctx->fine.phi[p] -= (float)mean;
+    pywfs_level_build_ep(&ctx->fine);
+    pywfs_level_run_prop(&ctx->pool, 2, &ctx->fine, 0, 120000.0f, 0.0f, 0.25f, 0.25f, NULL, NULL);
+    pywfs_level_unpack_ihat_2d(&ctx->fine, Y);
+}
+static int stop_always(void *u) { (void)u; return 1; }
+
+static void run_suite(const char *tag, const char *cal) {
+    pywfs_fft_ctx_t c0, c1, c2;
+    load_ctx(cal, &c0); load_ctx(cal, &c1); load_ctx(cal, &c2);
+    int nm = c0.n_mode, ncam = c0.fine.N_cam;
+    const int NF = 8;
+    float *c_seq = calloc((size_t)NF * nm, 4);
+    float *dm_seq = calloc((size_t)NF * nm, 4);
+    float *Y_seq = pywfs_aligned_calloc((size_t)NF * ncam * ncam, 4);
+    for (int f=0; f<NF; f++) {
+        for (int m=0; m<nm; m++) {
+            double ang = 0.22 * (f + 1) + 0.55 * (m + 1);
+            float base = (float)(0.20 * sin(ang) / sqrt((double)m + 1.5));
+            c_seq[(size_t)f*nm + m] = base;
+            dm_seq[(size_t)f*nm + m] = 0.5f * base;
+        }
+        synth_from_modes(&c0, c_seq + (size_t)f*nm, Y_seq + (size_t)f*ncam*ncam);
+    }
+    /* Shock frame (big 2.5 rad RMS pupil-phase shock so chi2_pred >> c2_cold_eff) */
+    float *c_shock = calloc(nm, 4), *Y_shock = pywfs_aligned_calloc((size_t)ncam*ncam, 4);
+    for (int m=0; m<nm; m++) c_shock[m] = (float)(12.0 * cos(0.7*(m+1)) / sqrt((double)m + 1.0));
+    synth_from_modes(&c0, c_shock, Y_shock);
+
+    pywfs_solve_cfg_t cfg; memset(&cfg, 0, sizeof(cfg));
+    cfg.hotstart_mode = 1; cfg.reg_mode = 1; cfg.use_alpha = 0; cfg.flux_conserve = 1;
+    cfg.gemv_prec = 1; cfg.n_gn_c = 2; cfg.n_cg_c = 3; cfg.n_gn_f_cold = 2; cfg.n_cg_f_cold = 2;
+    cfg.n_gn_rti = 1; cfg.n_cg_rti = 2; cfg.rti_coarse = 1;
+    cfg.lam_lap = 1.0f; cfg.lam_null = 0.55f; cfg.lam_l2 = 0.002f; cfg.ron_e = 0.5f;
+    cfg.gamma = 0.96f; cfg.lat_fr = 2.50f; cfg.chi2_cold_thr = 2.5f; cfg.ws_jacobi = 2;
+
+    pywfs_refine_cfg_t rcfg; memset(&rcfg, 0, sizeof(rcfg));
+    rcfg.max_gn = 3; rcfg.n_cg = 2; rcfg.do_coarse = 1; rcfg.n_cg_c = 2;
+    rcfg.step_tol = 0.015f; rcfg.chi2_tol = 0.05f;
+
+    float *m0 = calloc(nm, 4), *m1 = calloc(nm, 4), *m2 = calloc(nm, 4);
+
+    /* 1. Tier 1 exact parity vs fast_mode=0 with rti_coarse=1 */
+    double t1_rc1_max_diff = 0.0;
+    int t1_rc1_hits = 0;
+    pywfs_solve_cfg_t cfg0 = cfg; cfg0.fast_mode = 0;
+    pywfs_solve_cfg_t cfg1 = cfg; cfg1.fast_mode = 1;
+    for (int f=0; f<NF; f++) {
+        const float *Yf = Y_seq + (size_t)f*ncam*ncam;
+        const float *dm = dm_seq + (size_t)f*nm;
+        pywfs_solve_stats_t s0, s1;
+        pywfs_fft_solve_frame_ex(&c0, Yf, dm, NULL, NULL, &cfg0, m0, NULL, NULL, &s0);
+        pywfs_fft_refine_frame(&c0, Yf, &cfg0, &rcfg, NULL);
+        pywfs_fft_solve_frame_ex(&c1, Yf, dm, NULL, NULL, &cfg1, m1, NULL, NULL, &s1);
+        pywfs_refine_cfg_t r1 = rcfg; r1.prestage = 1;
+        pywfs_fft_refine_frame(&c1, Yf, &cfg1, &r1, NULL);
+        if (f >= 1) {
+            double rd = vec_rel_diff(m1, m0, nm);
+            if (rd > t1_rc1_max_diff) t1_rc1_max_diff = rd;
+            if (s1.used_fast_tier == 1) t1_rc1_hits++;
+        }
+    }
+
+    /* 2. Tier 1 exact parity vs fast_mode=0 with rti_coarse=0 (fine forward FFT pre-staged!) */
+    c0.has_prev = 0; c0.ring_cnt = 0; pywfs_ctx_reset_fast(&c0);
+    c1.has_prev = 0; c1.ring_cnt = 0; pywfs_ctx_reset_fast(&c1);
+    cfg0.rti_coarse = 0; cfg1.rti_coarse = 0;
+    double t1_rc0_max_diff = 0.0;
+    int t1_rc0_hits = 0;
+    for (int f=0; f<NF; f++) {
+        const float *Yf = Y_seq + (size_t)f*ncam*ncam;
+        const float *dm = dm_seq + (size_t)f*nm;
+        pywfs_solve_stats_t s0, s1;
+        pywfs_fft_solve_frame_ex(&c0, Yf, dm, NULL, NULL, &cfg0, m0, NULL, NULL, &s0);
+        pywfs_fft_refine_frame(&c0, Yf, &cfg0, &rcfg, NULL);
+        pywfs_fft_solve_frame_ex(&c1, Yf, dm, NULL, NULL, &cfg1, m1, NULL, NULL, &s1);
+        pywfs_refine_cfg_t r1 = rcfg; r1.prestage = 1;
+        pywfs_fft_refine_frame(&c1, Yf, &cfg1, &r1, NULL);
+        if (f >= 1) {
+            double rd = vec_rel_diff(m1, m0, nm);
+            if (rd > t1_rc0_max_diff) t1_rc0_max_diff = rd;
+            if (s1.used_fast_tier == 1) t1_rc0_hits++;
+        }
+    }
+
+    /* 3. Graceful fallback when lat_fr < 2.0 with moving DM */
+    c0.has_prev = 0; c0.ring_cnt = 0; pywfs_ctx_reset_fast(&c0);
+    c1.has_prev = 0; c1.ring_cnt = 0; pywfs_ctx_reset_fast(&c1);
+    cfg0.rti_coarse = 1; cfg1.rti_coarse = 1;
+    cfg0.lat_fr = 1.2f;  cfg1.lat_fr = 1.2f;
+    int t1_lowlat_hits = 0; double t1_lowlat_diff = 0.0;
+    for (int f=0; f<4; f++) {
+        const float *Yf = Y_seq + (size_t)f*ncam*ncam;
+        const float *dm = dm_seq + (size_t)f*nm;
+        pywfs_solve_stats_t s0, s1;
+        pywfs_fft_solve_frame_ex(&c0, Yf, dm, NULL, NULL, &cfg0, m0, NULL, NULL, &s0);
+        pywfs_fft_refine_frame(&c0, Yf, &cfg0, &rcfg, NULL);
+        pywfs_fft_solve_frame_ex(&c1, Yf, dm, NULL, NULL, &cfg1, m1, NULL, NULL, &s1);
+        pywfs_refine_cfg_t r1 = rcfg; r1.prestage = 1;
+        pywfs_fft_refine_frame(&c1, Yf, &cfg1, &r1, NULL);
+        if (s1.used_fast_tier != 0) t1_lowlat_hits++;
+        double rd = vec_rel_diff(m1, m0, nm);
+        if (rd > t1_lowlat_diff) t1_lowlat_diff = rd;
+    }
+
+    /* 4. Tier 2 zero-CG Phase A + Phase-B convergence + radial s_b + shock fallback + preemption */
+    pywfs_solve_cfg_t cfg2 = cfg; cfg2.fast_mode = 2; cfg2.lat_fr = 2.50f;
+    int t2_hits = 0, t2_zero_cg_ok = 1;
+    double t2_err_sum = 0.0;
+    float t2_og_final = 1.0f;
+    for (int f=0; f<NF; f++) {
+        const float *Yf = Y_seq + (size_t)f*ncam*ncam;
+        const float *dm = dm_seq + (size_t)f*nm;
+        pywfs_solve_stats_t s2;
+        pywfs_fft_solve_frame_ex(&c2, Yf, dm, NULL, NULL, &cfg2, m2, NULL, NULL, &s2);
+        pywfs_refine_cfg_t r2 = rcfg; r2.prestage = 1;
+        pywfs_fft_refine_frame(&c2, Yf, &cfg2, &r2, NULL);
+        if (f >= 1) {
+            if (s2.used_fast_tier == 2) t2_hits++;
+            if (s2.gn_c_done != 0 || s2.gn_f_done != 0 || s2.cg_f_done != 0) t2_zero_cg_ok = 0;
+            t2_err_sum += vec_rel_diff(m2, c_seq + (size_t)f*nm, nm);
+            t2_og_final = s2.t2_og_med;
+        }
+    }
+    double t2_err_avg = t2_err_sum / (double)(NF - 1);
+
+    /* Shock frame must trigger Cold TURBO fallback (used_cold=1, used_fast_tier=0) */
+    pywfs_solve_stats_t s_shk;
+    pywfs_fft_solve_frame_ex(&c2, Y_shock, dm_seq, NULL, NULL, &cfg2, m2, NULL, NULL, &s_shk);
+    /* Preempted Phase B must leave stage_valid=0 and next frame falls back cleanly */
+    pywfs_refine_cfg_t rpre = rcfg; rpre.prestage = 1; rpre.stop_fn = stop_always;
+    pywfs_refine_stats_t rst_pre;
+    pywfs_fft_refine_frame(&c2, Y_shock, &cfg2, &rpre, &rst_pre);
+    pywfs_solve_stats_t s_after_pre;
+    pywfs_fft_solve_frame_ex(&c2, Y_seq, dm_seq, NULL, NULL, &cfg2, m2, NULL, NULL, &s_after_pre);
+
+    printf("%s use_fftw=%d t1_rc1=%d/%.6f t1_rc0=%d/%.6f lowlat=%d/%.6f "
+           "t2_hits=%d t2_0cg=%d t2_err=%.4f t2_og=%.3f t2_ogcnt=%lu "
+           "shk=%d/%d pre=%d/%d\n",
+           tag, c0.fine.use_fftw,
+           t1_rc1_hits, t1_rc1_max_diff,
+           t1_rc0_hits, t1_rc0_max_diff,
+           t1_lowlat_hits, t1_lowlat_diff,
+           t2_hits, t2_zero_cg_ok, t2_err_avg, t2_og_final, (unsigned long)c2.t2_og_cnt,
+           s_shk.used_cold, s_shk.used_fast_tier,
+           rst_pre.preempted, s_after_pre.used_fast_tier);
+
+    pywfs_ctx_free_fast(&c0); pywfs_ctx_free_fast(&c1); pywfs_ctx_free_fast(&c2);
+    pywfs_pool_free(&c0.pool); pywfs_pool_free(&c1.pool); pywfs_pool_free(&c2.pool);
+    free(c_seq); free(dm_seq); free(Y_seq); free(c_shock); free(Y_shock);
+    free(m0); free(m1); free(m2);
+}
+
+int main(int argc, char **argv) {
+    run_suite("avx96", argv[1]);
+    run_suite("fftw100", argv[2]);
+    return 0;
+}
+""",
+        encoding="utf-8",
+    )
+    inc_cacao = Path(__file__).resolve().parent.parent
+    inc_env = Path(sys.executable).resolve().parent.parent / "include"
+    lib_env = Path(sys.executable).resolve().parent.parent / "lib"
+    lib_inst = INST / "lib"
+    run_cmd(
+        [
+            "gcc", "-O2", "-march=native",
+            f"-I{inc_cacao}", f"-I{inc_env}", f"-I{INST / 'include'}",
+            str(src_c),
+            f"-L{lib_inst}", f"-L{lib_env}",
+            f"-Wl,-rpath,{lib_inst}:{lib_env}",
+            "-lcacaopyramidWFStools", "-lcfitsio", "-lfftw3f", "-lm", "-lpthread",
+            "-o", str(exe_c),
+        ],
+        env,
+        work,
+    )
+    out = run_cmd([str(exe_c), str(cals["avx96"][0]), str(cals["fftw100"][0])], env, work).stdout
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    assert len(lines) == 2, f"Unexpected Tier 1/2 harness output: {out}"
+    for line in lines:
+        toks = line.split()
+        tag = toks[0]
+        kv = dict(t.split("=", 1) for t in toks[1:])
+        h1, d1 = kv["t1_rc1"].split("/")
+        h0, d0 = kv["t1_rc0"].split("/")
+        hl, dl = kv["lowlat"].split("/")
+        assert int(h1) == 7 and float(d1) < 1e-4, f"{tag}: Tier 1 (rti_coarse=1) parity failed: {line}"
+        assert int(h0) == 7 and float(d0) < 1e-4, f"{tag}: Tier 1 (rti_coarse=0) parity failed: {line}"
+        assert int(hl) == 0 and float(dl) < 1e-4, f"{tag}: low-latency fallback failed: {line}"
+        assert int(kv["t2_hits"]) == 7, f"{tag}: Tier 2 hit count mismatch: {line}"
+        assert int(kv["t2_0cg"]) == 1, f"{tag}: Tier 2 Phase A ran CG/GN iterations: {line}"
+        assert float(kv["t2_err"]) < 0.25, f"{tag}: Tier 2 modal accuracy degraded: {line}"
+        assert 0.35 <= float(kv["t2_og"]) <= 3.0 and int(kv["t2_ogcnt"]) == 7, (
+            f"{tag}: Tier 2 radial OG calibration failed: {line}"
+        )
+        assert kv["shk"] == "1/0", f"{tag}: Tier 2 shock fallback failed: {line}"
+        assert kv["pre"] == "1/0", f"{tag}: Tier 2 preemption safety failed: {line}"
+
+    # End-to-end MILK FPS check for fast_mode=2 telemetry (.out.fast_hits, .out.t2_og_med)
+    caldir, pup, n_fft, n_wf, pup_sep = cals["avx96"]
+    yy, xx = np.indices((n_wf, n_wf), dtype=np.float64)
+    c = 0.5 * (n_wf - 1)
+    u = (xx - c) / (0.44 * n_wf)
+    v = (yy - c) / (0.44 * n_wf)
+    phi_f = np.where(pup > 0.5, 0.20 * u - 0.15 * v, 0.0)
+    wfs_f = sim_pywfs_exact(pup, phi_f, n_fft, pup_sep, flux=2e5)
+    fits.writeto(work / "fft_t2_in.fits", wfs_f.astype(np.float32), overwrite=True)
+    init_cmd = (
+        f"iofits.loadfits fft_t2_in.fits @S:t2_wfs0 1; "
+        f"cacao-fpsexec-pywfsfft -n fft_t2 fpsinit "
+        f".inwfs=t2_wfs0 .outcoeff=t2_coeff .caldir={caldir.name} "
+        f".nthreads=2 .base_cpu=-2 .hotstart_mode=3 .use_alpha=OFF "
+        f".n_gn_rti=1 .n_cg_rti=2 .chi2_cold_thr=2.5 .fast_mode=2 "
+        f".refine_max_gn=3 .refine_ncg=2 .refine_coarse=ON .refine_step_tol=0.02; "
+        f"milk-fps-set -q fft_t2.procinfo.loopcntMax=4 fft_t2.procinfo.triggermode=0"
+    )
+    run_cmd([str(BIN / "milk-cli"), "-q", "-e", "-o", "-c", init_cmd], env, work)
+    run_cmd([str(BIN / "cacao-fpsexec-pywfsfft"), "-n", "fft_t2", "run"], env, work)
+    fps_txt = run_cmd([str(BIN / "milk-fps-info"), "fft_t2"], env, work).stdout
+    run_cmd(
+        [
+            str(BIN / "milk-cli"), "-q", "-e", "-o", "-c",
+            "milk-fps-rm -f -q --ignore-missing fft_t2; "
+            "milk-stream-rm -q --ignore-missing t2_wfs0 t2_coeff",
+        ],
+        env,
+        work,
+    )
+    import re
+    clean_txt = re.sub(r"\x1b\[[0-9;]*m", "", fps_txt)
+    vals = {}
+    for key in ("out.fast_hits", "out.t2_og_med", "out.gn_f_avg", "out.cg_f_avg"):
+        for ln in clean_txt.splitlines():
+            toks = ln.split()
+            if key in toks:
+                idx = toks.index(key)
+                if idx + 2 < len(toks):
+                    vals[key] = float(toks[idx + 2])
+    assert vals.get("out.fast_hits", 0.0) >= 3.0, f"Expected fast_hits >= 3, got {vals}\n{fps_txt}"
+    assert 0.35 <= vals.get("out.t2_og_med", 0.0) <= 3.0, f"Bad t2_og_med: {vals}\n{fps_txt}"

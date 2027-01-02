@@ -98,6 +98,7 @@ static uint32_t p_refine_ncg        = 2;
 static int64_t  p_refine_coarse     = 1;
 static float    p_refine_step_tol   = 0.025f;
 static float    p_refine_chi2_tol   = 1.05f;
+static int32_t  p_fast_mode         = 1; /* 0=standard, 1=Tier 1 pre-stage (default), 2=Tier 2 zero-CG */
 static int64_t  p_pub_phi           = 0;
 static int64_t  p_solve_amp         = 0;
 static int64_t  p_pub_amp           = 0;
@@ -139,6 +140,8 @@ static float    o_cg_f_avg       = 0.0f;
 static float    o_refine_gn_avg  = 0.0f;
 static float    o_refine_dt_us   = 0.0f;
 static uint64_t o_refine_preempt = 0;
+static uint64_t o_fast_hits      = 0;
+static float    o_t2_og_med      = 1.0f;
 static uint64_t o_fish_updates   = 0;
 static float    o_fish_dt_us   = 0.0f;
 static float    o_fish_og_med  = 1.0f;
@@ -287,6 +290,9 @@ static float    o_fish_og_med  = 1.0f;
     X(".refine_chi2_tol", &p_refine_chi2_tol, FPTYPE_FLOAT32, 0,                                 \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
       "Phase-B refinement converged stop threshold on reduced chi2 (0=off, default 1.05)")       \
+    X(".fast_mode", &p_fast_mode, FPTYPE_INT32, 0,                                               \
+      FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN,                                 \
+      "0=standard, 1=Tier 1 Phase-B pre-stage, 2=Tier 2 zero-CG local-derivative Phase A")       \
     X(".pub_phi", &p_pub_phi, FPTYPE_ONOFF, 0,                                                   \
       FPFLAG_DEFAULT_INPUT | FPFLAG_CLI_INPUT | FPFLAG_WRITERUN, "publish 2D outphi stream")     \
     X(".solve_amp", &p_solve_amp, FPTYPE_ONOFF, 0,                                               \
@@ -382,6 +388,12 @@ static float    o_fish_og_med  = 1.0f;
     X(".out.refine_preempt", &o_refine_preempt, FPTYPE_UINT64, 0,                                \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
       "count of Phase-B refinements preempted by new WFS frame arrival")                         \
+    X(".out.fast_hits", &o_fast_hits, FPTYPE_UINT64, 0,                                          \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
+      "frames served by Tier 1/2 pre-staged fast path")                                          \
+    X(".out.t2_og_med", &o_t2_og_med, FPTYPE_FLOAT32, 0,                                         \
+      FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN,                                                   \
+      "median Tier-2 self-calibrated radial optical-gain factor s_b")                            \
     X(".out.sens_updates", &o_fish_updates, FPTYPE_UINT64, 0,                                    \
       FPFLAG_DEFAULT_OUTPUT | FPFLAG_WRITERUN, "completed async live sensitivity updates")       \
     X(".out.sens_dt_us", &o_fish_dt_us, FPTYPE_FLOAT32, 0,                                       \
@@ -621,8 +633,45 @@ static int pywfs_ctx_load_caldir(
     }
     pywfs_ctx_init_junc_dm(ctx, m2p_raw);
     free(p2m_raw);
-    free(m2p_raw);
     pywfs_ctx_init_lowprec_ex(ctx, (int) p_gemv_prec);
+
+    /* Optionally initialize Tier-2 zero-CG local-derivative modal tables (only when fast_mode==2) */
+    if (p_fast_mode == 2)
+    {
+        float *t2_cm   = NULL;
+        float *t2_nv   = NULL;
+        float *t2_fm   = NULL;
+        long   cmx = 0, cmy = 0, nvx = 0, nvy = 0, fmx = 0, fmy = 0;
+        int    cm_dim = 0;
+        snprintf(path, sizeof(path), "%s/mode_cov_marg_blk.fits", caldir);
+        if (access(path, R_OK) == 0)
+        {
+            t2_cm = pywfs_load_fits_f32(path, &cmx, &cmy);
+            if (t2_cm != NULL && cmx == cmy && cmx > 0) cm_dim = (int) cmx;
+            else { free(t2_cm); t2_cm = NULL; }
+        }
+        snprintf(path, sizeof(path), "%s/mode_nvar.fits", caldir);
+        if (access(path, R_OK) == 0)
+        {
+            t2_nv = pywfs_load_fits_f32(path, &nvx, &nvy);
+            if (t2_nv != NULL && nvx * nvy < nm) { free(t2_nv); t2_nv = NULL; }
+        }
+        snprintf(path, sizeof(path), "%s/mode_fish_m.fits", caldir);
+        if (access(path, R_OK) == 0)
+        {
+            t2_fm = pywfs_load_fits_f32(path, &fmx, &fmy);
+            if (t2_fm != NULL && fmx * fmy < nm) { free(t2_fm); t2_fm = NULL; }
+        }
+        if (pywfs_ctx_init_tier2(ctx, m2p_raw, t2_cm, cm_dim, t2_nv, t2_fm, (int) p_gemv_prec) != 0)
+        {
+            fprintf(stderr,
+                    "[pyWFSfft] WARNING: Tier-2 init failed (missing Fisher tables); falling back to Tier 1\n");
+        }
+        free(t2_cm);
+        free(t2_nv);
+        free(t2_fm);
+    }
+    free(m2p_raw);
 
     /* Optionally load null-space regularizer R_null (B_null or Q-factorized) & Fisher tables */
     char bpath[FUNCTION_PARAMETER_STRMAXLEN + 64];
@@ -724,6 +773,7 @@ static void pywfs_ctx_free(pywfs_fft_ctx_t *ctx)
         pywfs_level_free(&ctx->coarse);
     }
     pywfs_ctx_free_rnull(ctx);
+    pywfs_ctx_free_fast(ctx);
     free(ctx->prol_i);
     free(ctx->prol_w);
     free(ctx->p2m);
@@ -1070,14 +1120,22 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
     o_refine_gn_avg  = 0.0f;
     o_refine_dt_us   = 0.0f;
     o_refine_preempt = 0u;
+    o_fast_hits      = 0u;
+    o_t2_og_med      = 1.0f;
     o_fish_updates   = 0u;
     o_fish_dt_us     = 0.0f;
     o_fish_og_med    = 1.0f;
 
-    struct timespec ts_prev_end  = { 0, 0 };
-    int             has_prev_end = 0;
-    float           idle_ema_us  = 0.0f;
-    int             spin_throttled = 0;
+    struct timespec ts_prev_end         = { 0, 0 };
+    struct timespec ts_prev_start       = { 0, 0 };
+    int             has_prev_end        = 0;
+    int             has_prev_start      = 0;
+    float           idle_ema_us         = 0.0f;
+    float           frame_period_ema_us = 0.0f;
+    float           prestage_ema_us     = 0.0f;
+    float           outres_ema_us       = 0.0f;
+    int             slow_per_streak     = 0;
+    int             spin_throttled      = 0;
 
     IMGID img_trig = { .ID = -1 };
     MILK_PROCINFO_INIT(self)
@@ -1099,6 +1157,11 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             ctx.alpha_ema      = 0.0f;
             ctx.flux_trans_ema = 1.0f;
             ctx.ring_cnt       = 0u;
+            pywfs_ctx_reset_fast(&ctx);
+            frame_period_ema_us = 0.0f;
+            prestage_ema_us     = 0.0f;
+            outres_ema_us       = 0.0f;
+            slow_per_streak     = 0;
             memset(ctx.fine.chi, 0, (size_t) ctx.fine.n_pup_pad * sizeof(float));
             if (ctx.chi_prev != NULL)
             {
@@ -1220,9 +1283,40 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         scfg.early_step_tol      = p_early_step;
         scfg.coarse_step_tol     = p_coarse_step_tol;
         scfg.cg_rel_tol          = p_cg_rel_tol;
+        scfg.fast_mode           = (int) p_fast_mode;
 
         struct timespec ts0, ts1;
         clock_gettime(CLOCK_MONOTONIC, &ts0);
+        if (has_prev_start)
+        {
+            float per_us = (float) (((double) (ts0.tv_sec - ts_prev_start.tv_sec) * 1e6) +
+                                    ((double) (ts0.tv_nsec - ts_prev_start.tv_nsec) * 1e-3));
+            if (per_us >= 100.0f && per_us <= 200000.0f)
+            {
+                if (frame_period_ema_us <= 1.0f)
+                {
+                    frame_period_ema_us = per_us;
+                    slow_per_streak     = 0;
+                }
+                else if (per_us < 1.5f * frame_period_ema_us)
+                {
+                    float a = (per_us < frame_period_ema_us) ? 0.20f : 0.08f;
+                    frame_period_ema_us += a * (per_us - frame_period_ema_us);
+                    slow_per_streak = 0;
+                }
+                else
+                {
+                    slow_per_streak++;
+                    if (slow_per_streak >= 4)
+                    {
+                        frame_period_ema_us = per_us;
+                        slow_per_streak     = 0;
+                    }
+                }
+            }
+        }
+        ts_prev_start  = ts0;
+        has_prev_start = 1;
         if (has_prev_end)
         {
             float idle_us = (float) (((double) (ts0.tv_sec - ts_prev_end.tv_sec) * 1e6) +
@@ -1347,25 +1441,39 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
         }
 
         /* Phase B: continuous inter-frame refinement AFTER control handoff until convergence or
-         * new WFS data arrives (strengthens hot-start phi_prev and post-solve residual at zero
-         * added control latency). */
-        if (p_refine_max_gn > 0u)
-        {
-            pywfs_preempt_ctx_t pctx;
-            pctx.wfs       = img_wfs.im;
-            pctx.wfs_cnt0  = wfs_cnt0;
-            pctx.trig      = (img_trig.ID != -1) ? img_trig.im : NULL;
-            pctx.trig_cnt0 = trig_cnt0;
-            pctx.pi        = processinfo;
+         * new WFS data arrives (strengthens hot-start phi_prev, updates Tier-2 radial optical gain,
+         * and converges post-solve residual at zero added control latency). */
+        pywfs_preempt_ctx_t pctx;
+        pctx.wfs       = img_wfs.im;
+        pctx.wfs_cnt0  = wfs_cnt0;
+        pctx.trig      = (img_trig.ID != -1) ? img_trig.im : NULL;
+        pctx.trig_cnt0 = trig_cnt0;
+        pctx.pi        = processinfo;
 
+        float rdt_us_tot   = 0.0f;
+        int   r_gn_done    = 0;
+        int   r_preempted  = 0;
+        float r_chi2_after = 0.0f;
+        int   do_refine_pb = (p_refine_max_gn > 0u || (p_fast_mode == 2 && ctx.has_tier2)) ? 1 : 0;
+        if (do_refine_pb)
+        {
             pywfs_refine_cfg_t rcfg;
-            rcfg.max_gn    = (int) p_refine_max_gn;
+            rcfg.max_gn    = (p_refine_max_gn > 0u) ? (int) p_refine_max_gn : 2;
             rcfg.n_cg      = (int) p_refine_ncg;
-            rcfg.do_coarse = (int) p_refine_coarse;
+            rcfg.do_coarse = (p_refine_max_gn > 0u) ? (int) p_refine_coarse : 1;
             rcfg.n_cg_c    = (int) p_refine_ncg;
-            rcfg.step_tol  = p_refine_step_tol;
-            rcfg.chi2_tol  = p_refine_chi2_tol;
-            rcfg.stop_fn   = pywfs_check_new_data_arrived;
+            rcfg.step_tol        = p_refine_step_tol;
+            rcfg.chi2_tol        = p_refine_chi2_tol;
+            rcfg.prestage        = 0; /* pre-staging runs right after optional outres below */
+            rcfg.need_fresh_ihat = (p_pub_res && img_res.ID != -1 && res_2d != NULL) ? 1 : 0;
+            rcfg.max_refine_us   = 0.0f;
+            if (p_fast_mode >= 1 && frame_period_ema_us > 100.0f && prestage_ema_us > 10.0f)
+            {
+                float reserve_us   = 1.10f * prestage_ema_us + outres_ema_us + 80.0f;
+                float bud_us       = 0.90f * frame_period_ema_us - dt_us - reserve_us;
+                rcfg.max_refine_us = (bud_us > 100.0f) ? bud_us : 100.0f;
+            }
+            rcfg.stop_fn         = pywfs_check_new_data_arrived;
             rcfg.stop_user = &pctx;
 
             struct timespec tr0, tr1;
@@ -1374,23 +1482,19 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             pywfs_fft_refine_frame(&ctx, wfs_copy, &scfg, &rcfg, &rstats);
             clock_gettime(CLOCK_MONOTONIC, &tr1);
             ts_prev_end = tr1;
-            float rdt_us = (float) (((double) (tr1.tv_sec - tr0.tv_sec) * 1e6) +
-                                    ((double) (tr1.tv_nsec - tr0.tv_nsec) * 1e-3));
-            o_refine_gn_avg = (o_nframes == 0u)
-                                  ? (float) rstats.gn_done
-                                  : (0.95f * o_refine_gn_avg + 0.05f * (float) rstats.gn_done);
-            o_refine_dt_us  = (o_nframes == 0u)
-                                  ? rdt_us
-                                  : (0.95f * o_refine_dt_us + 0.05f * rdt_us);
-            if (rstats.preempted)
-            {
-                o_refine_preempt++;
-            }
+            rdt_us_tot += (float) (((double) (tr1.tv_sec - tr0.tv_sec) * 1e6) +
+                                   ((double) (tr1.tv_nsec - tr0.tv_nsec) * 1e-3));
+            r_gn_done    = rstats.gn_done;
+            r_preempted  = rstats.preempted;
+            r_chi2_after = rstats.chi2_after;
         }
 
-        /* Optional 2D signed normalized monochromatic WFS residual (runs AFTER modevalWFS!) */
+        /* Optional 2D signed normalized monochromatic WFS residual (runs AFTER Phase-B convergence
+         * and BEFORE next-frame pre-staging so I_hat reflects frame t's converged solution!) */
         if (p_pub_res && img_res.ID != -1 && res_2d != NULL)
         {
+            struct timespec to0, to1;
+            clock_gettime(CLOCK_MONOTONIC, &to0);
             const float *rmask =
                 (img_resmask.ID != -1 && img_resmask.md->datatype == _DATATYPE_FLOAT &&
                  (size_t) img_resmask.md->nelement >= npix)
@@ -1401,9 +1505,66 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             img_res.md->write = 1;
             memcpy(img_res.im->array.F, res_2d, npix * sizeof(float));
             processinfo_update_output_stream(processinfo, img_res.im, img_wfs.im);
+            clock_gettime(CLOCK_MONOTONIC, &to1);
+            float ores_us = (float) (((double) (to1.tv_sec - to0.tv_sec) * 1e6) +
+                                     ((double) (to1.tv_nsec - to0.tv_nsec) * 1e-3));
+            outres_ema_us =
+                (outres_ema_us <= 1.0f) ? ores_us : (0.90f * outres_ema_us + 0.10f * ores_us);
+        }
+
+        /* Phase B pre-staging of frame t+1 operating point (Tier 1 & Tier 2) */
+        if (p_fast_mode >= 1 && !r_preempted)
+        {
+            struct timespec tp0, tp1;
+            clock_gettime(CLOCK_MONOTONIC, &tp0);
+            int staged =
+                pywfs_fft_prestage_next(&ctx, &scfg, pywfs_check_new_data_arrived, &pctx);
+            clock_gettime(CLOCK_MONOTONIC, &tp1);
+            ts_prev_end = tp1;
+            float pre_us = (float) (((double) (tp1.tv_sec - tp0.tv_sec) * 1e6) +
+                                    ((double) (tp1.tv_nsec - tp0.tv_nsec) * 1e-3));
+            rdt_us_tot += pre_us;
+            if (staged)
+            {
+                if (prestage_ema_us <= 1.0f)
+                {
+                    /* Seed EMA once steady-state (skip first-frame cpet calibration spike if >3ms) */
+                    if (pre_us < 3000.0f) prestage_ema_us = pre_us;
+                }
+                else if (pre_us < 2.5f * prestage_ema_us)
+                {
+                    prestage_ema_us = 0.85f * prestage_ema_us + 0.15f * pre_us;
+                }
+            }
+            if (!staged && pywfs_check_new_data_arrived(&pctx))
+            {
+                r_preempted = 1;
+            }
+        }
+
+        if (do_refine_pb || p_fast_mode >= 1)
+        {
+            o_refine_gn_avg = (o_nframes == 0u)
+                                  ? (float) r_gn_done
+                                  : (0.95f * o_refine_gn_avg + 0.05f * (float) r_gn_done);
+            o_refine_dt_us  = (o_nframes == 0u)
+                                  ? rdt_us_tot
+                                  : (0.95f * o_refine_dt_us + 0.05f * rdt_us_tot);
+            if (r_preempted)
+            {
+                o_refine_preempt++;
+            }
         }
 
         o_nframes++;
+        if (stats.used_fast_tier > 0)
+        {
+            o_fast_hits++;
+        }
+        if (ctx.has_tier2)
+        {
+            o_t2_og_med = stats.t2_og_med;
+        }
         if (stats.used_cold)
         {
             o_n_cold++;
@@ -1433,8 +1594,20 @@ static MILK_HOT errno_t pyWFSfft_compute(const MILK_RUNNABLE *self)
             o_chi2_pred = (o_chi2_pred <= 0.0f) ? stats.chi2_pred
                                                 : (0.98f * o_chi2_pred + 0.02f * stats.chi2_pred);
         }
-        o_chi2      = (o_nframes == 1u) ? stats.chi2_final
-                                        : (0.98f * o_chi2 + 0.02f * stats.chi2_final);
+        if (stats.used_fast_tier == 2)
+        {
+            if (r_chi2_after > 0.0f && isfinite(r_chi2_after))
+            {
+                o_chi2 = (o_nframes == 1u || o_chi2 <= 0.0f)
+                             ? r_chi2_after
+                             : (0.98f * o_chi2 + 0.02f * r_chi2_after);
+            }
+        }
+        else
+        {
+            o_chi2 = (o_nframes == 1u) ? stats.chi2_final
+                                       : (0.98f * o_chi2 + 0.02f * stats.chi2_final);
+        }
         o_rms_rad   = (o_nframes == 1u) ? stats.rms_rad
                                         : (0.95f * o_rms_rad + 0.05f * stats.rms_rad);
         o_scint_rms = (o_nframes == 1u) ? stats.scint_rms

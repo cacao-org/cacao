@@ -58,6 +58,17 @@ void pywfs_level_iv_proj(
     double                  *d1_out,
     double                  *d0_out);
 
+/* Zero-FFT refresh of I_hat, inv_v, wbuf, wc_re, wc_im from pre-staged unit-flux (Ew, I_coh)
+ * after a new frame Y_col has been packed (exact parity with forward pass3, osamp=1/2, AVX512/scalar). */
+void pywfs_level_refresh_from_icoh(
+    pywfs_fft_pool_t  *pool,
+    int                nth,
+    pywfs_fft_level_t *lv,
+    float              flux,
+    float              alpha,
+    float              ron2,
+    float              floor_ph);
+
 /* ============================================================================
  * Unwrap, Laplacian & 2D pupil tasks (pywfs_fft_solve_lap.c)
  * ============================================================================ */
